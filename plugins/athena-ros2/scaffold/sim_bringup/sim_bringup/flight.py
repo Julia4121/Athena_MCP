@@ -31,6 +31,28 @@ class Pose:
             raise ValueError("Pose yaw must be finite when supplied.")
 
 
+def pose_from_forward_right(
+    forward_m: float,
+    right_m: float,
+    up_m: float,
+    launch_heading_rad: float,
+    yaw_rad: float | None = None,
+) -> Pose:
+    """Convert launch-facing coordinates to PX4's local North/East/Up frame."""
+
+    if not math.isfinite(launch_heading_rad):
+        raise ValueError("Launch heading must be finite.")
+    if not all(math.isfinite(value) for value in (forward_m, right_m, up_m)):
+        raise ValueError("Forward, right, and up coordinates must be finite.")
+    cosine, sine = math.cos(launch_heading_rad), math.sin(launch_heading_rad)
+    return Pose(
+        forward_m * cosine - right_m * sine,
+        forward_m * sine + right_m * cosine,
+        up_m,
+        yaw_rad,
+    )
+
+
 def _wrap(angle: float) -> float:
     return (angle + math.pi) % (2.0 * math.pi) - math.pi
 
@@ -53,6 +75,30 @@ def _route_lengths(points: Sequence[tuple[float, float, float]]) -> list[float]:
             )
         lengths.append(lengths[-1] + length)
     return lengths
+
+
+def estimate_path_budget(
+    points: Sequence[Pose], *, mode: str, speed_mps: float
+) -> dict[str, float]:
+    """Give a geometric lower bound and a conservative SITL path budget."""
+
+    if mode not in {"offboard", "position", "altitude", "stabilized"}:
+        raise ValueError(f"Unsupported PX4 mode {mode!r}.")
+    if not math.isfinite(speed_mps) or speed_mps <= 0:
+        raise ValueError("speed_mps must be positive and finite.")
+    if len(points) < 2:
+        raise ValueError("A path needs at least two poses.")
+    length_m = _route_lengths(
+        [(point.north_m, point.east_m, point.up_m) for point in points]
+    )[-1]
+    # Manual-mode stick input often yields substantially less ground speed than
+    # the requested path speed, especially around turns and altitude changes.
+    efficiency = 0.8 if mode == "offboard" else 0.35
+    return {
+        "length_m": length_m,
+        "minimum_seconds": length_m / speed_mps + 2.0,
+        "recommended_seconds": length_m / (speed_mps * efficiency) + 10.0,
+    }
 
 
 def _route_pose(
@@ -172,6 +218,7 @@ class FlightSession:
         self._position_received_ns = 0
         self._land_received_ns = 0
         self._origin: tuple[float, float, float] | None = None
+        self._launch_heading_rad: float | None = None
         self._held_yaw = 0.0
         self._mode: str | None = None
         self._manual_stream: Any | None = None
@@ -303,6 +350,7 @@ class FlightSession:
             ):
                 p = self._position
                 self._origin = (float(p.x), float(p.y), float(p.z))
+                self._launch_heading_rad = float(p.heading)
                 self._held_yaw = float(p.heading)
                 return self._snapshot()
             self._spin(deadline)
@@ -363,6 +411,19 @@ class FlightSession:
         self._require_ready()
         x, y, z = self._origin
         return (x + pose.north_m, y + pose.east_m, z - pose.up_m)
+
+    def forward_right_pose(
+        self, forward_m: float, right_m: float, up_m: float,
+        yaw_rad: float | None = None,
+    ) -> Pose:
+        """Return a launch-relative pose using the heading captured by wait_ready."""
+
+        self._require_ready()
+        if self._launch_heading_rad is None:
+            raise RuntimeError("Launch heading is unavailable; call wait_ready first.")
+        return pose_from_forward_right(
+            forward_m, right_m, up_m, self._launch_heading_rad, yaw_rad
+        )
 
     def _position_tuple(self) -> tuple[float, float, float]:
         p = self._position
@@ -584,11 +645,19 @@ class FlightSession:
         if not (
             self._fresh(self._status_received_ns) and self._status.nav_state == expected
         ):
-            self._command(
-                self._types["command"].VEHICLE_CMD_DO_SET_MODE,
-                (1.0, self._mode_params[mode]),
-                deadline,
-            )
+            for _ in range(2):
+                try:
+                    self._command(
+                        self._types["command"].VEHICLE_CMD_DO_SET_MODE,
+                        (1.0, self._mode_params[mode]),
+                        deadline,
+                    )
+                    break
+                except TimeoutError:
+                    # A short lived DDS command can be missed. Retry once only
+                    # if PX4 still has not entered the requested mode.
+                    if self._fresh(self._status_received_ns) and self._status.nav_state == expected:
+                        break
             self._wait_state(
                 lambda status: status.nav_state == expected, deadline, f"{mode} mode"
             )
@@ -672,6 +741,8 @@ class FlightSession:
         progress = 0.0
         max_error = 0.0
         started = time.monotonic()
+        last_progress_m = 0.0
+        last_progress_at = started
         last_position_ns = self._position_received_ns
         settled_since: float | None = None
         try:
@@ -723,6 +794,21 @@ class FlightSession:
                     + sample.vy * sample.vy
                     + sample.vz * sample.vz
                 )
+                now = time.monotonic()
+                if progress >= last_progress_m + 0.1:
+                    last_progress_m = progress
+                    last_progress_at = now
+                elif (
+                    now - last_progress_at >= 12.0
+                    and progress < total - tolerance_m
+                    and endpoint_error > max(tolerance_m, 0.4)
+                ):
+                    raise TimeoutError(
+                        f"Flight path stalled for {now - last_progress_at:.1f}s; "
+                        f"{self._state(points[-1], progress)}, length_m={total:.2f}, "
+                        f"endpoint_error_m={endpoint_error:.2f}, "
+                        f"speed_mps={velocity:.2f}, cross_track_error_m={cross_track:.2f}"
+                    )
                 yaw_error = abs(_wrap(yaws[-1] - sample.heading))
                 settled = (
                     target_progress >= total - 1e-6
@@ -856,7 +942,7 @@ class FlightSession:
         up_m: float,
         *,
         speed_mps: float = 0.7,
-        timeout_seconds: float = 35,
+        timeout_seconds: float | None = None,
         mode: str | None = None,
     ) -> dict[str, Any]:
         """Arm if necessary, then climb relative to wait_ready in the selected mode."""
@@ -865,6 +951,14 @@ class FlightSession:
             raise ValueError("takeoff up_m must be positive and finite.")
         if mode is not None and mode not in self._mode_states:
             raise ValueError(f"Unsupported PX4 mode {mode!r}.")
+        if timeout_seconds is None:
+            # Manual-mode climbs in this SITL model can be much slower than the
+            # requested speed. Scale the default with height; explicit limits win.
+            timeout_seconds = (
+                max(35.0, 20.0 + 12.0 * up_m)
+                if (mode or self._mode) in {"position", "altitude", "stabilized"}
+                else 35.0
+            )
         deadline = self._deadline(timeout_seconds)
         if mode is None:
             if (
@@ -1024,10 +1118,24 @@ class FlightSession:
         self._neutral_manual()
         if self._manual_stream is not None:
             self._prime(self._manual_stream, 12, deadline)
-        self._command(self._types["command"].VEHICLE_CMD_NAV_LAND, (), deadline)
+        observation_deadline = deadline
+        try:
+            self._command(self._types["command"].VEHICLE_CMD_NAV_LAND, (), deadline)
+        except TimeoutError:
+            # PX4 can enter Auto Land even when its command acknowledgement is
+            # lost. Accept only a fresh observed transition, never the send alone.
+            observation_deadline = min(deadline, time.monotonic() + 5.0)
         self._wait_state(
-            lambda status: status.nav_state == status_type.NAVIGATION_STATE_AUTO_LAND,
-            deadline,
+            lambda status: (
+                status.nav_state == status_type.NAVIGATION_STATE_AUTO_LAND
+                or (
+                    status.arming_state == status_type.ARMING_STATE_DISARMED
+                    and self._land is not None
+                    and self._fresh(self._land_received_ns)
+                    and self._land.landed
+                )
+            ),
+            observation_deadline,
             "Auto Land",
         )
         self._mode = None

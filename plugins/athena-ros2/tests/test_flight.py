@@ -26,6 +26,32 @@ def test_pose_uses_launch_relative_neu_and_rejects_nonfinite_values() -> None:
         flight.Pose(math.nan, 0, 1)
 
 
+def test_forward_right_pose_uses_captured_launch_heading() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._origin = (0.0, 0.0, 0.0)
+    session._closed = False
+    session._launch_heading_rad = math.pi / 2
+    session._held_yaw = 0.0  # A later turn must not rotate the route frame.
+
+    pose = session.forward_right_pose(4.0, 1.0, 3.0)
+
+    assert (pose.north_m, pose.east_m, pose.up_m) == pytest.approx((-1.0, 4.0, 3.0))
+    with pytest.raises(ValueError, match="heading"):
+        flight.pose_from_forward_right(1.0, 0.0, 1.0, math.nan)
+
+
+def test_path_budget_accounts_for_manual_mode_and_route_length() -> None:
+    points = [flight.Pose(0, 0, 2), flight.Pose(3, 4, 2)]
+    manual = flight.estimate_path_budget(points, mode="position", speed_mps=0.7)
+    offboard = flight.estimate_path_budget(points, mode="offboard", speed_mps=0.7)
+
+    assert manual["length_m"] == pytest.approx(5.0)
+    assert manual["minimum_seconds"] == pytest.approx(5 / 0.7 + 2)
+    assert manual["recommended_seconds"] > offboard["recommended_seconds"]
+    with pytest.raises(ValueError, match="different positions"):
+        flight.estimate_path_budget([points[0], points[0]], mode="position", speed_mps=0.7)
+
+
 def test_path_projection_cannot_jump_to_later_leg_at_crossing() -> None:
     points = [(-1.0, -1.0, 0.0), (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0), (1.0, -1.0, 0.0)]
     lengths = flight._route_lengths(points)
@@ -142,13 +168,82 @@ def test_failed_mode_confirmation_keeps_previous_mode() -> None:
     session._ensure_manual_stream = Mock()
     session._neutral_manual = Mock()
     session._prime = Mock()
-    session._command = Mock()
+    session._command = Mock(side_effect=TimeoutError("No mode command acknowledgement"))
     session._wait_state = Mock(side_effect=TimeoutError("mode not confirmed"))
     session._stop_offboard = Mock()
     with pytest.raises(TimeoutError, match="mode not confirmed"):
         session.set_mode("altitude")
     assert session._mode == "offboard"
+    assert session._command.call_count == 2
     session._stop_offboard.assert_not_called()
+
+
+def test_mode_change_accepts_fresh_state_when_ack_is_missing() -> None:
+    class Status:
+        NAVIGATION_STATE_ALTCTL = 1
+
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._origin = (0.0, 0.0, 0.0)
+    session._closed = False
+    session._mode = "offboard"
+    session._types = {
+        "status": Status,
+        "command": SimpleNamespace(VEHICLE_CMD_DO_SET_MODE=176),
+    }
+    session._status = SimpleNamespace(nav_state=14)
+    session._status_received_ns = 1
+    session._fresh = Mock(return_value=True)
+    session._manual_stream = SimpleNamespace(cycles_sent=0)
+    session._ensure_manual_stream = Mock()
+    session._neutral_manual = Mock()
+    session._prime = Mock()
+    session._stop_offboard = Mock()
+    session._snapshot = Mock(return_value={"nav_state": 1})
+
+    def missing_ack(*_args):
+        session._status.nav_state = Status.NAVIGATION_STATE_ALTCTL
+        raise TimeoutError("No mode command acknowledgement")
+
+    session._command = Mock(side_effect=missing_ack)
+    result = session.set_mode("altitude")
+
+    assert result["nav_state"] == Status.NAVIGATION_STATE_ALTCTL
+    assert session._mode == "altitude"
+    session._stop_offboard.assert_called_once()
+
+
+def test_mode_change_retries_when_command_is_lost() -> None:
+    class Status:
+        NAVIGATION_STATE_ALTCTL = 1
+
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._origin = (0.0, 0.0, 0.0)
+    session._closed = False
+    session._mode = "offboard"
+    session._types = {
+        "status": Status,
+        "command": SimpleNamespace(VEHICLE_CMD_DO_SET_MODE=176),
+    }
+    session._status = SimpleNamespace(nav_state=14)
+    session._status_received_ns = 1
+    session._fresh = Mock(return_value=True)
+    session._manual_stream = SimpleNamespace(cycles_sent=0)
+    session._ensure_manual_stream = Mock()
+    session._neutral_manual = Mock()
+    session._prime = Mock()
+    session._stop_offboard = Mock()
+    session._snapshot = Mock(return_value={"nav_state": 1})
+
+    def command(*_args):
+        if session._command.call_count == 1:
+            raise TimeoutError("First mode command was lost")
+        session._status.nav_state = Status.NAVIGATION_STATE_ALTCTL
+
+    session._command = Mock(side_effect=command)
+    session.set_mode("altitude")
+
+    assert session._command.call_count == 2
+    assert session._mode == "altitude"
 
 
 def test_takeoff_without_mode_keeps_legacy_arming_and_navigation() -> None:
@@ -157,6 +252,7 @@ def test_takeoff_without_mode_keeps_legacy_arming_and_navigation() -> None:
 
     session = flight.FlightSession.__new__(flight.FlightSession)
     session._status = SimpleNamespace(arming_state=Status.ARMING_STATE_ARMED)
+    session._mode = "position"
     session._types = {"status": Status}
     session.arm = Mock()
     session.goto = Mock(return_value={"mode": "position"})
@@ -176,6 +272,7 @@ def test_takeoff_without_mode_arms_with_legacy_offboard_helper() -> None:
 
     session = flight.FlightSession.__new__(flight.FlightSession)
     session._status = SimpleNamespace(arming_state=1)
+    session._mode = None
     session._types = {"status": Status}
     session.arm = Mock()
     session.goto = Mock(return_value={})
@@ -232,6 +329,101 @@ def test_takeoff_explicit_mode_is_selected_before_arming_and_liftoff() -> None:
     ]
     session.set_mode.assert_called_once()
     assert session.set_mode.call_args.args == ("position",)
+
+
+def test_manual_takeoff_default_deadline_scales_with_height() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._status = SimpleNamespace(arming_state=2, pre_flight_checks_pass=True)
+    session._status_received_ns = 1
+    session._types = {"status": SimpleNamespace(ARMING_STATE_ARMED=2)}
+    session._fresh = Mock(return_value=True)
+    session._mode = "position"
+    session._deadline = Mock(return_value=100.0)
+    session._remaining = Mock(return_value=90.0)
+    session.set_mode = Mock()
+    session._manual_takeoff_until_liftoff = Mock()
+    session.goto = Mock(return_value={})
+
+    session.takeoff(3.0, mode="position")
+
+    session._deadline.assert_called_once_with(56.0)
+    session.goto.assert_called_once()
+
+    session._deadline.reset_mock()
+    session.takeoff(3.0)
+    session._deadline.assert_called_once_with(56.0)
+
+    session._deadline.reset_mock()
+    session.takeoff(3.0, mode="position", timeout_seconds=25.0)
+    session._deadline.assert_called_once_with(25.0)
+
+
+def test_landing_accepts_fresh_auto_land_when_ack_is_missing() -> None:
+    class Status:
+        ARMING_STATE_ARMED = 2
+        ARMING_STATE_DISARMED = 1
+        NAVIGATION_STATE_AUTO_LAND = 18
+
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._origin = (0.0, 0.0, 0.0)
+    session._closed = False
+    session._status = SimpleNamespace(arming_state=2, nav_state=2)
+    session._land = SimpleNamespace(landed=False)
+    session._status_received_ns = 1
+    session._land_received_ns = 1
+    session._types = {
+        "status": Status,
+        "command": SimpleNamespace(VEHICLE_CMD_NAV_LAND=21),
+    }
+    session._mode = "position"
+    session._manual_stream = None
+    session._fresh = Mock(return_value=True)
+    session._neutral_manual = Mock()
+    session._stop_offboard = Mock()
+    session._stop_manual = Mock()
+    session._snapshot = Mock(return_value={"nav_state": 18})
+
+    def missing_ack(*_args):
+        session._status.nav_state = Status.NAVIGATION_STATE_AUTO_LAND
+        raise TimeoutError("No landing command acknowledgement")
+
+    def observe_transition(predicate, _deadline, _label):
+        assert predicate(session._status)
+
+    def finish_landing(_deadline):
+        session._land.landed = True
+        session._status.arming_state = Status.ARMING_STATE_DISARMED
+
+    session._command = Mock(side_effect=missing_ack)
+    session._wait_state = Mock(side_effect=observe_transition)
+    session._spin = Mock(side_effect=finish_landing)
+
+    result = session.land()
+
+    assert result["landed"] and result["disarmed"]
+    session._stop_manual.assert_called_once()
+
+
+def test_landing_rejects_missing_ack_without_observed_transition() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._origin = (0.0, 0.0, 0.0)
+    session._closed = False
+    session._status = SimpleNamespace(arming_state=2, nav_state=2)
+    session._status_received_ns = 1
+    session._land = None
+    session._types = {
+        "status": SimpleNamespace(ARMING_STATE_DISARMED=1, NAVIGATION_STATE_AUTO_LAND=18),
+        "command": SimpleNamespace(VEHICLE_CMD_NAV_LAND=21),
+    }
+    session._mode = "position"
+    session._manual_stream = None
+    session._fresh = Mock(return_value=True)
+    session._neutral_manual = Mock()
+    session._command = Mock(side_effect=TimeoutError("No acknowledgement"))
+    session._wait_state = Mock(side_effect=TimeoutError("Auto Land not observed"))
+
+    with pytest.raises(TimeoutError, match="Auto Land not observed"):
+        session.land()
 
 
 def test_manual_takeoff_waits_for_fresh_preflight_after_mode_selection() -> None:
@@ -477,3 +669,31 @@ def test_path_timeout_reports_target_and_progress() -> None:
             tolerance_m=0.25,
             deadline=flight.time.monotonic() + 1,
         )
+
+
+def test_path_stall_fails_before_full_deadline(monkeypatch) -> None:
+    now = 0.0
+    monkeypatch.setattr(flight, "time", SimpleNamespace(monotonic=lambda: now))
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._position_received_ns = 0
+    session._mode = "position"
+    session._require_active = Mock()
+    session._position_tuple = Mock(return_value=(0.0, 0.0, 0.0))
+    session._control = Mock()
+    session._state = Mock(return_value="PX4 state")
+    session._neutral_manual = Mock()
+
+    def next_position(_previous_ns, _deadline):
+        nonlocal now
+        now += 1.0
+        session._position_received_ns += 1
+        return SimpleNamespace(vx=0.0, vy=0.0, vz=0.0, heading=0.0)
+
+    session._next_position = next_position
+    with pytest.raises(TimeoutError, match="Flight path stalled.*endpoint_error_m=1.00"):
+        session._navigate(
+            [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)],
+            [0.0, 0.0], speed_mps=0.7, tolerance_m=0.25, deadline=30.0,
+        )
+    assert now < 30.0
+    session._neutral_manual.assert_called_once()

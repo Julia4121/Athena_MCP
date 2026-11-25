@@ -22,12 +22,16 @@ from pydantic import BaseModel, Field, field_validator
 from simulation import config
 from simulation.evidence import (
     contact_topics,
-    list_topics,
+    list_topics_with_status,
     select_topics,
     wait_for_recording,
 )
 
 SIMULATION_LOCK_PATH = Path("/tmp/athena-ros2-simulation.lock")
+RENDERING_SENSOR_TYPES = {
+    "camera", "depth_camera", "rgbd_camera", "segmentation_camera",
+    "thermal_camera", "wide_angle_camera", "lidar", "gpu_lidar",
+}
 
 
 class SpawnPose(BaseModel):
@@ -238,6 +242,74 @@ def _effective_drone_sdf(drone: Path, world: Path, run_dir: Path) -> tuple[Path,
     return effective, True
 
 
+def _collision_geometry(root: ET.Element) -> list[tuple[str | None, str, str]]:
+    return [
+        (collision.get("name"), ET.canonicalize(ET.tostring(geometry), strip_text=True),
+         (collision.findtext("pose") or "").strip())
+        for collision in root.findall(".//collision")
+        if (geometry := collision.find("geometry")) is not None
+    ]
+
+
+def _nonvisual_sdfs(drone: Path, world: Path, run_dir: Path) -> tuple[Path, Path]:
+    """Remove only rendering sensors, leaving flight sensors and collisions intact."""
+
+    drone_tree = ET.parse(drone)
+    world_tree = ET.parse(world)
+    drone_root, world_root = drone_tree.getroot(), world_tree.getroot()
+    drone_collisions = _collision_geometry(drone_root)
+    world_collisions = _collision_geometry(world_root)
+    flight_sensors = [
+        ET.canonicalize(ET.tostring(sensor), strip_text=True)
+        for sensor in drone_root.findall(".//sensor")
+        if (sensor.get("type") or "").lower() not in RENDERING_SENSOR_TYPES
+    ]
+    world_element = world_root.find("world")
+    if world_element is None:
+        raise ValueError("The room SDF needs a world named 'environment'.")
+    for root in (drone_root, world_root):
+        for parent in root.iter():
+            for sensor in list(parent.findall("sensor")):
+                if (sensor.get("type") or "").lower() in RENDERING_SENSOR_TYPES:
+                    parent.remove(sensor)
+    # The Gazebo Sensors system exists for rendering sensors. PX4's IMU,
+    # magnetometer, pressure, and GPS use their separate world systems.
+    for parent in (drone_root.find("model"), world_element):
+        if parent is not None:
+            for plugin in list(parent.findall("plugin")):
+                if plugin.get("filename") == "gz-sim-sensors-system":
+                    parent.remove(plugin)
+    observed_flight_sensors = [
+        ET.canonicalize(ET.tostring(sensor), strip_text=True)
+        for sensor in drone_root.findall(".//sensor")
+    ]
+    if (
+        drone_collisions != _collision_geometry(drone_root)
+        or world_collisions != _collision_geometry(world_root)
+        or flight_sensors != observed_flight_sensors
+    ):
+        raise RuntimeError("Nonvisual SDF preparation changed flight sensors or collision geometry.")
+    effective_drone = run_dir / "nonvisual_drone.sdf"
+    effective_world = run_dir / "nonvisual_world.sdf"
+    for tree, destination in ((drone_tree, effective_drone), (world_tree, effective_world)):
+        ET.indent(tree, space="  ")
+        tree.write(destination, encoding="utf-8", xml_declaration=True)
+        with destination.open("ab") as stream:
+            stream.write(b"\n")
+    written_drone = ET.parse(effective_drone).getroot()
+    written_world = ET.parse(effective_world).getroot()
+    if (
+        _collision_geometry(written_drone) != drone_collisions
+        or _collision_geometry(written_world) != world_collisions
+        or [
+            ET.canonicalize(ET.tostring(sensor), strip_text=True)
+            for sensor in written_drone.findall(".//sensor")
+        ] != flight_sensors
+    ):
+        raise RuntimeError("Nonvisual SDF output changed flight sensors or collision geometry.")
+    return effective_drone, effective_world
+
+
 def _preflight(workspace: Path, drone: Path, world: Path, timeout_seconds: int) -> None:
     if not workspace.is_dir() or not (workspace / "install/setup.bash").is_file():
         raise ValueError("Build the ROS workspace with colcon first; install/setup.bash is required.")
@@ -281,6 +353,14 @@ def _validate_px4_parameters(values: dict[str, int | float] | None) -> dict[str,
 
 def _result_path(run_dir: Path) -> Path:
     return run_dir / "result.json"
+
+
+def _log_tail(path: Path, limit: int = 1500) -> str:
+    if not path.is_file():
+        return ""
+    with path.open("rb") as stream:
+        stream.seek(max(0, path.stat().st_size - limit))
+        return stream.read().decode("utf-8", errors="replace").strip()
 
 
 def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict[str, object]) -> None:
@@ -383,12 +463,13 @@ def run_test(
     drone_sdf: str,
     world_sdf: str,
     spawn_pose: SpawnPose,
-    application_launch: ApplicationLaunch,
-    test_argv: list[str],
+    application_launch: ApplicationLaunch | None,
+    test_argv: list[str] | None,
     timeout_seconds: int = config.TEST_TIMEOUT_SECONDS,
     record_topics: list[str] | None = None,
     px4_parameters: dict[str, int | float] | None = None,
     source_repository_path: str | None = None,
+    disable_rendering_sensors: bool = False,
 ) -> dict[str, object]:
     """Return observed execution facts and artifacts, without a causal verdict."""
 
@@ -406,6 +487,7 @@ def run_test(
         "run_id": run_id,
         "artifact_dir": str(run_dir),
         "last_phase": "preflight",
+        "phase_seconds": {},
         "readiness": {},
         "process_exit_codes": {},
         "test_exit_code": None,
@@ -418,6 +500,15 @@ def run_test(
     processes: dict[str, subprocess.Popen[bytes]] = {}
     logs: list[object] = []
     lock = None
+    phase_started = time.monotonic()
+
+    def enter_phase(name: str) -> None:
+        nonlocal phase_started
+        now = time.monotonic()
+        result["phase_seconds"][result["last_phase"]] = round(now - phase_started, 3)
+        result["last_phase"] = name
+        phase_started = now
+
     startup_status_path = run_dir / "startup_status.json"
     try:
         if not test_argv or any(not isinstance(part, str) or not part for part in test_argv):
@@ -427,7 +518,7 @@ def run_test(
         parameters = _validate_px4_parameters(px4_parameters)
         _preflight(workspace, drone, world, timeout_seconds)
         result["source_revision"] = _source_revision(workspace, source_repository_path)
-        if source_repository_path is not None:
+        if source_repository_path is not None and application_launch is not None:
             _require_application_in_source(source_repository_path, application_launch.package)
         # PX4, XRCE, and the Gazebo service names are shared across workspaces.
         lock = SIMULATION_LOCK_PATH.open("w")
@@ -435,41 +526,53 @@ def run_test(
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError("Another Athena simulation run is active in this container.") from exc
-        effective_drone, normalized = _effective_drone_sdf(drone, world, run_dir)
+        prepared_drone, effective_world = (
+            _nonvisual_sdfs(drone, world, run_dir)
+            if disable_rendering_sensors else (drone, world)
+        )
+        effective_drone, normalized = _effective_drone_sdf(
+            prepared_drone, effective_world, run_dir
+        )
         result["preparation"] = {
             "effective_drone_sdf": str(effective_drone),
+            "effective_world_sdf": str(effective_world),
+            "disable_rendering_sensors": disable_rendering_sensors,
             "removed_duplicate_sensors_plugin": normalized,
         }
-        if normalized:
+        if normalized or disable_rendering_sensors:
             result["artifacts"]["effective_drone_sdf"] = str(effective_drone)
+        if disable_rendering_sensors:
+            result["artifacts"]["effective_world_sdf"] = str(effective_world)
         result["inputs"] = {
             "drone_sdf": str(drone),
             "drone_sha256": _sha256(drone),
             "world_sdf": str(world),
             "world_sha256": _sha256(world),
             "spawn_pose": spawn_pose.model_dump(),
-            "application_launch": application_launch.model_dump(),
+            "application_launch": None if application_launch is None else application_launch.model_dump(),
             "test_argv": test_argv,
             "timeout_seconds": timeout_seconds,
             "record_topics": record_topics or [],
             "px4_parameters": parameters,
+            "disable_rendering_sensors": disable_rendering_sensors,
         }
         base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
-        result["last_phase"] = "application_build"
-        application_build = subprocess.run(
-            [
-                "colcon", "--log-base", str(run_dir / "application_colcon_logs"),
-                "build", "--base-paths", str(workspace / "src"),
-                "--packages-up-to", application_launch.package,
-            ],
-            cwd=workspace, env=base_env, capture_output=True, text=True,
-            timeout=600, check=False,
-        )
-        application_build_log = run_dir / "application_build.log"
-        application_build_log.write_text(application_build.stdout + application_build.stderr, encoding="utf-8")
-        result["artifacts"]["application_build_log"] = str(application_build_log)
-        if application_build.returncode:
-            raise RuntimeError(f"Application colcon build exited {application_build.returncode}; see application_build.log.")
+        if application_launch is not None:
+            enter_phase("application_build")
+            application_build = subprocess.run(
+                [
+                    "colcon", "--log-base", str(run_dir / "application_colcon_logs"),
+                    "build", "--base-paths", str(workspace / "src"),
+                    "--packages-up-to", application_launch.package,
+                ],
+                cwd=workspace, env=base_env, capture_output=True, text=True,
+                timeout=600, check=False,
+            )
+            application_build_log = run_dir / "application_build.log"
+            application_build_log.write_text(application_build.stdout + application_build.stderr, encoding="utf-8")
+            result["artifacts"]["application_build_log"] = str(application_build_log)
+            if application_build.returncode:
+                raise RuntimeError(f"Application colcon build exited {application_build.returncode}; see application_build.log.")
         base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
         px4_msgs = subprocess.run(
             ["ros2", "pkg", "prefix", "px4_msgs"], env=base_env,
@@ -477,9 +580,10 @@ def run_test(
         )
         if px4_msgs.returncode:
             raise RuntimeError("px4_msgs is unavailable in the ROS workspace; build it with colcon before running a PX4 test.")
-        result["last_phase"] = "application_preflight"
-        _validate_application_launch(application_launch, workspace, base_env)
-        result["last_phase"] = "scaffold_build"
+        if application_launch is not None:
+            enter_phase("application_preflight")
+            _validate_application_launch(application_launch, workspace, base_env)
+        enter_phase("scaffold_build")
         build_command = [
             "colcon", "--log-base", str(run_dir / "scaffold_colcon_logs"),
             "build", "--base-paths", str(_sim_bringup_source(workspace)),
@@ -503,10 +607,10 @@ def run_test(
         run_env["ATHENA_SIMULATION_RUN_DIR"] = str(run_dir)
         if not Path("/dev/dri").exists():
             run_env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
-        result["last_phase"] = "bringup"
+        enter_phase("bringup")
         bringup_command = [
             "ros2", "launch", "sim_bringup", "simulation.launch.py",
-            f"world_sdf:={world}", f"drone_sdf:={effective_drone}",
+            f"world_sdf:={effective_world}", f"drone_sdf:={effective_drone}",
             f"spawn_x:={spawn_pose.x_m}", f"spawn_y:={spawn_pose.y_m}",
             f"spawn_z:={spawn_pose.z_m}", f"spawn_yaw:={spawn_pose.yaw_rad}",
             f"log_dir:={run_dir / 'process_logs'}", f"status_file:={startup_status_path}",
@@ -536,8 +640,8 @@ def run_test(
             result["timed_out"] = True
             result["timeout_phase"] = "bringup"
             raise TimeoutError("sim_bringup did not become ready before the startup deadline.")
-        result["last_phase"] = "evidence_recording"
-        available = list_topics(run_env)
+        enter_phase("evidence_recording")
+        available = list_topics_with_status(run_env)
         contacts = contact_topics(effective_drone)
         topics, missing = select_topics(available, record_topics or [])
         result["recording"] = {"ready": False, "topics": topics, "not_discovered_at_start": missing}
@@ -571,19 +675,20 @@ def run_test(
                 time.sleep(0.25)
             if not contact_ready.is_file():
                 raise RuntimeError("Contact monitor did not become ready; see contact_monitor.log.")
-        result["last_phase"] = "application_launch"
-        app_command = [
-            "ros2", "launch", application_launch.package, application_launch.file,
-            *[f"{key}:={value}" for key, value in application_launch.arguments.items()],
-        ]
-        app, log = _start(app_command, env=run_env, cwd=workspace, log_path=run_dir / "application.log")
-        processes["application"] = app
-        logs.append(log)
-        result["artifacts"]["application_log"] = str(run_dir / "application.log")
-        time.sleep(1)
-        if app.poll() is not None:
-            raise RuntimeError(f"Application launch exited before the test started ({app.returncode}).")
-        result["last_phase"] = "test"
+        if application_launch is not None:
+            enter_phase("application_launch")
+            app_command = [
+                "ros2", "launch", application_launch.package, application_launch.file,
+                *[f"{key}:={value}" for key, value in application_launch.arguments.items()],
+            ]
+            app, log = _start(app_command, env=run_env, cwd=workspace, log_path=run_dir / "application.log")
+            processes["application"] = app
+            logs.append(log)
+            result["artifacts"]["application_log"] = str(run_dir / "application.log")
+            time.sleep(1)
+            if app.poll() is not None:
+                raise RuntimeError(f"Application launch exited before the test started ({app.returncode}).")
+        enter_phase("test")
         test, log = _start(test_argv, env=run_env, cwd=workspace, log_path=run_dir / "test.log")
         processes["test"] = test
         logs.append(log)
@@ -593,9 +698,11 @@ def run_test(
             test_code = test.poll()
             if test_code is not None:
                 result["test_exit_code"] = test_code
-                result["last_phase"] = "test_finished"
+                enter_phase("test_finished")
                 break
             for name in ("bringup", "application"):
+                if name not in processes:
+                    continue
                 code = processes[name].poll()
                 if code is not None:
                     raise RuntimeError(f"{name} exited while the test was running ({code}).")
@@ -612,6 +719,10 @@ def run_test(
             result["timeout_phase"] = result["last_phase"]
     finally:
         try:
+            result["phase_seconds"][result["last_phase"]] = round(
+                time.monotonic() - phase_started, 3
+            )
+            finalization_started = time.monotonic()
             result["process_exit_codes"] = {name: process.poll() for name, process in processes.items()}
             cleanup_codes = {name: _stop(process) for name, process in reversed(list(processes.items()))}
             result["cleanup_exit_codes"] = dict(reversed(list(cleanup_codes.items())))
@@ -640,7 +751,21 @@ def run_test(
             _result_path(run_dir).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             if result["recording"]["metadata_written"] and "run_env" in locals():
                 _generate_flight_report(run_dir, run_env, result)
-                _result_path(run_dir).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            if result["diagnostics"] or result["test_exit_code"] not in (None, 0):
+                reason = (
+                    f"Test exited {result['test_exit_code']}"
+                    if result["test_exit_code"] not in (None, 0)
+                    else result["diagnostics"][0]
+                )
+                result["failure_summary"] = {
+                    "phase": result["last_phase"],
+                    "reason": reason,
+                    "test_log_tail": _log_tail(run_dir / "test.log"),
+                }
+            result["phase_seconds"]["finalization"] = round(
+                time.monotonic() - finalization_started, 3
+            )
+            _result_path(run_dir).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         finally:
             if lock is not None:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

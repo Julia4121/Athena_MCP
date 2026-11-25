@@ -337,18 +337,17 @@ class BatteryFeed:
         self.close()
 
 
-def write_step_completed(
-    step: str, failsafe_flags: Any, flag_name: str, vehicle_status: Any,
-    *, path: str | Path | None = None,
+def write_step_event(
+    step: str, vehicle_status: Any, *, result: dict[str, Any] | None = None,
+    path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Record a named observed PX4 fault and integer navigation state."""
+    """Record a completed step with its observed PX4 navigation state."""
 
     if not step or not isinstance(step, str):
         raise ValueError("Step name must be a nonempty string.")
-    observed = getattr(failsafe_flags, flag_name, None)
     state = getattr(vehicle_status, "nav_state", None)
-    if not isinstance(observed, bool) or isinstance(state, bool) or not isinstance(state, int):
-        raise TypeError("Expected an observed boolean failsafe flag and integer PX4 nav_state.")
+    if isinstance(state, bool) or not isinstance(state, int):
+        raise TypeError("Expected an integer PX4 nav_state.")
     if path is None:
         run_dir = os.environ.get("ATHENA_SIMULATION_RUN_DIR")
         if not run_dir:
@@ -358,8 +357,23 @@ def write_step_completed(
     destination.parent.mkdir(parents=True, exist_ok=True)
     event = {"event": "step_completed", "step": step, "step_id": step,
              "wall_time_ns": time.time_ns(),
-             "result": {"failsafe_flag": flag_name, "failsafe_active": observed,
-                        "nav_state": state}}
+             "result": {**(result or {}), "nav_state": state}}
     with destination.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(event, sort_keys=True) + "\n")
     return event
+
+
+def write_step_completed(
+    step: str, failsafe_flags: Any, flag_name: str, vehicle_status: Any,
+    *, path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Record a named observed PX4 fault and integer navigation state."""
+
+    observed = getattr(failsafe_flags, flag_name, None)
+    if not isinstance(observed, bool):
+        raise TypeError("Expected an observed boolean failsafe flag.")
+    return write_step_event(
+        step, vehicle_status,
+        result={"failsafe_flag": flag_name, "failsafe_active": observed},
+        path=path,
+    )

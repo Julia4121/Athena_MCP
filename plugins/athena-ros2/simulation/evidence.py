@@ -23,6 +23,7 @@ DEFAULT_TOPIC_BASES = (
     "/fmu/in/trajectory_setpoint",
     "/fmu/in/manual_control_input",
 )
+STATUS_TOPIC = re.compile(r"/fmu/out/vehicle_status(?:_v\d+)?\Z")
 
 
 def contact_topics(drone_sdf: Path) -> list[str]:
@@ -40,14 +41,16 @@ def select_topics(available: set[str], extra: list[str]) -> tuple[list[str], lis
     selected: list[str] = []
     missing: list[str] = []
     for base in DEFAULT_TOPIC_BASES:
-        if base in available:
+        matches = sorted(
+            (name for name in available if re.fullmatch(re.escape(base) + r"_v\d+", name)),
+            key=lambda name: int(name.rsplit("_v", 1)[1]),
+        )
+        if matches:
+            topic = matches[-1]
+        elif base in available:
             topic = base
         else:
-            matches = sorted(
-                (name for name in available if re.fullmatch(re.escape(base) + r"_v\d+", name)),
-                key=lambda name: int(name.rsplit("_v", 1)[1]),
-            )
-            topic = matches[-1] if matches else None
+            topic = None
         if topic is None:
             missing.append(base)
             topic = base  # Rosbag discovers a publisher started by the application later.
@@ -67,6 +70,19 @@ def list_topics(env: dict[str, str]) -> set[str]:
     if result.returncode:
         raise RuntimeError("Unable to list ROS topics for recording: " + (result.stderr or result.stdout)[-500:])
     return set(result.stdout.splitlines())
+
+
+def list_topics_with_status(env: dict[str, str], seconds: float = 10) -> set[str]:
+    """Wait for PX4's actual status name before choosing recorder topics."""
+
+    deadline = time.monotonic() + seconds
+    while True:
+        available = list_topics(env)
+        if any(STATUS_TOPIC.fullmatch(topic) for topic in available):
+            return available
+        if time.monotonic() >= deadline:
+            raise RuntimeError("PX4 vehicle status topic was not discovered for recording.")
+        time.sleep(0.25)
 
 
 def wait_for_recording(process: subprocess.Popen[bytes], status_topic: str, env: dict[str, str], seconds: float = 20) -> bool:

@@ -81,12 +81,13 @@ def run_simulation_test(
     drone_sdf: str,
     world_sdf: str,
     spawn_pose: SpawnPose,
-    application_launch: ApplicationLaunch,
-    test_argv: list[str],
+    application_launch: ApplicationLaunch | None = None,
+    test_argv: list[str] | None = None,
     timeout_seconds: int = config.TEST_TIMEOUT_SECONDS,
     record_topics: list[str] | None = None,
     px4_parameters: dict[str, int | float] | None = None,
     source_repository_path: str | None = None,
+    disable_rendering_sensors: bool = False,
 ) -> dict[str, object]:
     """Run a Codex-authored test with Gazebo, PX4, and ROS; return observed evidence."""
 
@@ -101,6 +102,7 @@ def run_simulation_test(
         record_topics,
         px4_parameters,
         source_repository_path,
+        disable_rendering_sensors,
     )
 
 

@@ -111,3 +111,21 @@ def test_step_event_records_observed_fault_and_integer_state(support, monkeypatc
     with pytest.raises(TypeError, match="observed boolean"):
         support.write_step_completed("bad", SimpleNamespace(), "gcs_connection_lost",
                                      SimpleNamespace(nav_state="LAND"))
+
+
+def test_general_step_event_uses_report_checkpoint_format(support, monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("ATHENA_SIMULATION_RUN_DIR", str(tmp_path))
+    monkeypatch.setattr(support.time, "time_ns", lambda: 987654321)
+
+    event = support.write_step_event(
+        "crossing_hover", SimpleNamespace(nav_state=3),
+        result={"duration_seconds": 3.1, "nav_state": 99},
+    )
+
+    assert event["event"] == "step_completed"
+    assert event["step"] == "crossing_hover"
+    assert event["wall_time_ns"] == 987654321
+    assert event["result"] == {"duration_seconds": 3.1, "nav_state": 3}
+    assert json.loads((tmp_path / "scenario_events.jsonl").read_text()) == event
+    with pytest.raises(TypeError, match="integer"):
+        support.write_step_event("invalid", SimpleNamespace(nav_state=True))

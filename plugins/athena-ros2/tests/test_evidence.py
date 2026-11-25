@@ -5,7 +5,9 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from simulation import evidence
 from simulation.evidence import contact_topics, select_topics
 from simulation.runner import _validate_px4_parameters
 
@@ -15,6 +17,7 @@ class EvidenceTests(unittest.TestCase):
         available = {
             "/clock",
             "/fmu/out/vehicle_status_v1",
+            "/fmu/out/vehicle_status",
             "/fmu/out/vehicle_local_position",
             "/fmu/out/failsafe_flags_v1",
             "/fmu/out/battery_status",
@@ -28,6 +31,26 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("/fmu/in/telemetry_status", missing)
         requested, _ = select_topics(available, ["/fmu/out/battery_status"])
         self.assertIn("/fmu/out/battery_status", requested)
+
+    def test_recorder_waits_for_observed_status_topic(self) -> None:
+        with (
+            patch.object(evidence, "list_topics", side_effect=[
+                {"/clock"}, {"/clock", "/fmu/out/vehicle_status_v1"},
+            ]) as discover,
+            patch.object(evidence.time, "sleep") as sleep,
+        ):
+            available = evidence.list_topics_with_status({}, seconds=10)
+        self.assertIn("/fmu/out/vehicle_status_v1", available)
+        self.assertEqual(discover.call_count, 2)
+        sleep.assert_called_once()
+
+    def test_recorder_fails_before_bag_when_status_is_absent(self) -> None:
+        with (
+            patch.object(evidence, "list_topics", return_value={"/clock"}),
+            patch.object(evidence.time, "monotonic", side_effect=[0.0, 11.0]),
+            self.assertRaisesRegex(RuntimeError, "status topic was not discovered"),
+        ):
+            evidence.list_topics_with_status({}, seconds=10)
 
     def test_contact_topics_come_from_drone_sdf(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

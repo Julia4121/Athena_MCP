@@ -37,6 +37,10 @@ so a return to the same location cannot reuse an earlier hover. Without
 events, each target is searched over the full bag; use that only for a
 one-off diagnostic or a unique location.
 
+Use `sim_bringup.test_support.write_step_event(step, vehicle_status)` for a
+normal checkpoint. It writes the required event name, timestamp, and observed
+integer navigation state to the current simulation run directory.
+
     source /opt/ros/jazzy/setup.bash
     source /workspace/install/setup.bash
     ros2 run sim_bringup flight_report /workspace/agent/athena/simulation/RUN_ID \
