@@ -14,5 +14,8 @@ near the floor.
 For Offboard-loss tests, keep the setpoint stream paused while observing PX4's configured response. Resume only when the task requests recovery or after the safe outcome is recorded; resuming setpoints can return PX4 to Offboard.
 
 For a geofence Return, send outbound movement only until the recorded boundary crossing. Keep the Position-mode manual stream active with neutral inputs after PX4 takes over, until disarm; do not send another movement, Land, or mode command. Observe PX4's geofence flag, Return navigation state, route home, and landing. Keep the `FlightSession` context open through the response so its neutral stream is recorded.
+For this model's Return touchdown, set `MPC_LAND_SPEED=0.6` in
+`px4_parameters` before startup. This is PX4's supported minimum and reduces
+landing-rail contact speed.
 
 Record the observed fault and navigation state with `write_step_completed(step, failsafe_flags, flag_name, vehicle_status)`. The helper writes `scenario_events.jsonl` in the run directory with a wall timestamp, the actual boolean flag, and integer `nav_state`. Wait for a fresh true flag and the resulting PX4 status before writing this event. Inspect the returned `flight_report` path, summary, and any generation error before claiming success. Report the measured fault timing and resulting PX4 state.
