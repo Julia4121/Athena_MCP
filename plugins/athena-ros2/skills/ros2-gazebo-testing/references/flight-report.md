@@ -12,6 +12,10 @@ The runner's compact summary includes the maximum first-contact speed measured
 for a landing-rail-to-floor interval when that telemetry is available.
 That number is diagnostic; compare the first near-ground contact with the
 scenario's speed limit and landed/disarmed evidence before deciding to rerun.
+For the standard simulation collision check, a landing-rail contact at or
+below 1 m/s is bounded when near-ground and landed/disarmed evidence is present.
+The default 0.7 m/s Auto Land touchdown needs no speed-only rerun unless the
+scenario requests a tighter limit.
 
 For hover measurements, write a small JSON checkpoint file based on the
 requested scenario. Coordinates are launch-facing forward, right, and
