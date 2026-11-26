@@ -1177,6 +1177,9 @@ class FlightSession:
         self._neutral_manual()
         if self._manual_stream is not None:
             self._prime(self._manual_stream, 12, deadline)
+            # PX4 treats even centered manual samples as pilot takeover after
+            # Auto Land starts, so stop the stream before requesting Land.
+            self._stop_manual()
         observation_deadline = deadline
         missing_land_ack = False
         try:

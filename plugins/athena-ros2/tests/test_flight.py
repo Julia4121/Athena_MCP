@@ -580,14 +580,19 @@ def test_landing_accepts_fresh_auto_land_when_ack_is_missing() -> None:
         "command": SimpleNamespace(VEHICLE_CMD_NAV_LAND=21),
     }
     session._mode = "position"
-    session._manual_stream = None
+    session._manual_stream = SimpleNamespace(cycles_sent=0)
     session._fresh = Mock(return_value=True)
     session._neutral_manual = Mock()
+    session._prime = Mock()
     session._stop_offboard = Mock()
-    session._stop_manual = Mock()
+    def stop_manual() -> None:
+        session._manual_stream = None
+
+    session._stop_manual = Mock(side_effect=stop_manual)
     session._snapshot = Mock(return_value={"nav_state": 18})
 
     def missing_ack(*_args):
+        assert session._manual_stream is None
         session._status.nav_state = Status.NAVIGATION_STATE_AUTO_LAND
         raise TimeoutError("No landing command acknowledgement")
 
@@ -606,7 +611,7 @@ def test_landing_accepts_fresh_auto_land_when_ack_is_missing() -> None:
 
     assert result["landed"] and result["disarmed"]
     assert session._command.call_count == 1
-    session._stop_manual.assert_called_once()
+    assert session._stop_manual.call_count == 2
 
 
 def test_landing_requests_auto_land_mode_after_missing_ack_and_state() -> None:
