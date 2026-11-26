@@ -576,6 +576,32 @@ def test_px4_takeover_keeps_manual_stream_alive_and_neutral() -> None:
     assert session._manual_stream.closed is False
 
 
+def test_recovered_manual_mode_accepts_user_takeover_flag() -> None:
+    class Status:
+        ARMING_STATE_ARMED = 2
+        NAVIGATION_STATE_POSCTL = 2
+
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._mode = "position"
+    session._types = {"status": Status}
+    session._clock = SimpleNamespace(observe=Mock())
+    session._neutral_manual = Mock()
+    session._require_ready = Mock()
+    session._fresh = Mock(return_value=True)
+    session._valid_position = Mock(return_value=True)
+    status = SimpleNamespace(
+        nav_state=Status.NAVIGATION_STATE_POSCTL,
+        arming_state=Status.ARMING_STATE_ARMED,
+        failsafe=False,
+        failsafe_and_user_took_over=True,
+    )
+
+    session._on_status(status)
+    session._require_active()
+
+    session._neutral_manual.assert_not_called()
+
+
 def test_path_requires_endpoint_to_remain_settled(monkeypatch) -> None:
     now = 0.0
     monkeypatch.setattr(flight, "time", SimpleNamespace(monotonic=lambda: now))

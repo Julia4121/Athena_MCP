@@ -283,7 +283,6 @@ class FlightSession:
                 message.nav_state != expected
                 or message.arming_state != self._types["status"].ARMING_STATE_ARMED
                 or message.failsafe
-                or message.failsafe_and_user_took_over
             ):
                 self._neutral_manual()
 
@@ -396,11 +395,12 @@ class FlightSession:
             if self._mode
             else None
         )
+        # PX4 may retain the user-took-over flag after recovery; current
+        # failsafe and nav state decide whether manual control can continue.
         if (
             status.arming_state != self._types["status"].ARMING_STATE_ARMED
             or status.nav_state != expected
             or status.failsafe
-            or status.failsafe_and_user_took_over
         ):
             self._neutral_manual()
             raise RuntimeError(
