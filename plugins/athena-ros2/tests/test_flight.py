@@ -432,6 +432,7 @@ def test_stabilized_takeoff_holds_minimum_throttle_until_armed() -> None:
     session._set_manual.assert_called_once_with(throttle=-1.0)
     assert session._prime.call_args.args[:2] == (session._manual_stream, 12)
     assert session._arming_stabilized is False
+    assert session.goto.call_args.kwargs["tolerance_m"] == 0.1
 
 
 def test_stabilized_arming_input_survives_disarmed_status_only() -> None:

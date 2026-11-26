@@ -1043,6 +1043,7 @@ class FlightSession:
         return self.goto(
             Pose(0.0, 0.0, up_m),
             speed_mps=speed_mps,
+            tolerance_m=0.1 if (mode or self._mode) == "stabilized" else 0.25,
             timeout_seconds=self._remaining(deadline),
         )
 
