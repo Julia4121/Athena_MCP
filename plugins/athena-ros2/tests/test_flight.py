@@ -687,8 +687,16 @@ def test_manual_takeoff_preflight_wait_stops_on_failsafe() -> None:
     session._neutral_manual.assert_called_once()
 
 
-def test_manual_takeoff_ramps_bounded_input_until_liftoff_is_measured() -> None:
+@pytest.mark.parametrize(
+    ("mode", "input_limit"),
+    [("position", 0.5), ("stabilized", 0.3)],
+)
+def test_manual_takeoff_ramps_bounded_input_until_liftoff_is_measured(
+    mode: str, input_limit: float
+) -> None:
     session = flight.FlightSession.__new__(flight.FlightSession)
+    session._mode = mode
+    session._manual_takeoff_ramp_seconds = 1e-6
     session._position = SimpleNamespace(z=0.0)
     session._position_received_ns = 10
     session._require_active = Mock()
@@ -708,7 +716,8 @@ def test_manual_takeoff_ramps_bounded_input_until_liftoff_is_measured() -> None:
     assert climbed_m == pytest.approx(0.71)
     throttle = [call.kwargs["throttle"] for call in session._set_manual.call_args_list]
     assert throttle == sorted(throttle)
-    assert all(0 <= value <= session._manual_input_limit for value in throttle)
+    assert all(0 <= value <= input_limit for value in throttle)
+    assert max(throttle) == pytest.approx(input_limit)
     session._neutral_manual.assert_not_called()
 
 
@@ -724,6 +733,7 @@ def test_manual_takeoff_ramps_bounded_input_until_liftoff_is_measured() -> None:
 )
 def test_manual_takeoff_stops_and_neutralizes_on_px4_failure(error: Exception) -> None:
     session = flight.FlightSession.__new__(flight.FlightSession)
+    session._mode = "position"
     session._position = SimpleNamespace(z=0.0)
     session._position_received_ns = 10
     session._require_active = Mock()

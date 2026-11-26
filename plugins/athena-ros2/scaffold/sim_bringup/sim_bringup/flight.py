@@ -175,6 +175,7 @@ class FlightSession:
         "stabilized": 7.0,
     }
     _manual_input_limit: ClassVar[float] = 0.5
+    _stabilized_takeoff_input_limit: ClassVar[float] = 0.3
     _manual_takeoff_ramp_seconds: ClassVar[float] = 1.0
     # Keep bounded takeoff input past the rail-clearance threshold so a short
     # estimator dip does not send the climb back below 0.5 m AGL.
@@ -950,6 +951,11 @@ class FlightSession:
 
         try:
             self._require_active()
+            input_limit = (
+                self._stabilized_takeoff_input_limit
+                if self._mode == "stabilized"
+                else self._manual_input_limit
+            )
             start_z = float(self._position.z)
             last_position_ns = self._position_received_ns
             started = time.monotonic()
@@ -963,7 +969,7 @@ class FlightSession:
                     1.0,
                     max(0.0, (time.monotonic() - started) / self._manual_takeoff_ramp_seconds),
                 )
-                self._set_manual(throttle=ramp * self._manual_input_limit)
+                self._set_manual(throttle=ramp * input_limit)
             raise TimeoutError(
                 f"PX4 position did not confirm liftoff before deadline; {self._state()}"
             )
