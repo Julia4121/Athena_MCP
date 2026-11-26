@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_b
 
 from sim_bringup.flight_report import (
     PositionSample,
+    _contact_context,
     _topic_gap_summaries,
     build_report,
     longest_stable_hold,
@@ -129,6 +130,16 @@ def test_report_handles_optional_battery_and_manual_data(tmp_path: Path) -> None
         "failsafe_activation_wall_time_ns": None,
         "topics": {},
     }
+
+
+def test_contact_onset_uses_closest_position_sample() -> None:
+    contact = [{"first_wall_time_ns": 1_010_000_000, "last_wall_time_ns": 2_000_000_000}]
+    positions = [
+        PositionSample(1_000_000_000, 0.0, 0.0, 0.1, 0.7),
+        PositionSample(1_012_000_000, 0.0, 0.0, 0.1, 1.5),
+    ]
+    context = _contact_context(contact, 1_000_000_000, [], positions)[0]["time_context"]
+    assert context["position_at_start"]["speed_m_s"] == 1.5
 
 
 def test_topic_gap_summary_reports_largest_receive_time_gaps() -> None:

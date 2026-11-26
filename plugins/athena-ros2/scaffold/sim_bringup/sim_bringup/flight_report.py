@@ -360,7 +360,15 @@ def _contact_context(
         end = int(contact["last_wall_time_ns"])
         start_state = _latest_at_or_before(statuses, start)
         end_state = _latest_at_or_before(statuses, end)
-        start_position = _latest_at_or_before(position_records, start)
+        # Match the evaluator's onset sample: the first post-contact position
+        # can carry the touchdown impulse that the preceding sample misses.
+        start_position = min(
+            position_records,
+            key=lambda sample: abs(sample["wall_time_ns"] - start),
+            default=None,
+        )
+        if start_position and abs(start_position["wall_time_ns"] - start) > int(0.5e9):
+            start_position = None
         end_position = _latest_at_or_before(position_records, end)
         contextual.append({
             **contact,

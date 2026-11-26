@@ -71,8 +71,8 @@ limits before counting the required first hover duration. Stabilized mode can
 need about two extra seconds before that measured hold begins.
 Topic summaries include sample count, first and last timestamps,
 and the largest observed gaps. Failsafe flag and navigation/arming changes
-include their timestamps. Contact intervals include their time from bag start
-and the most recent recorded status and position at each end. Battery readings
+include their timestamps. Contact intervals include their time from bag start,
+the nearest recorded position at onset, and the latest status and end position. Battery readings
 and manual-control samples after a recorded PX4 failsafe state are included
 when those topics were recorded. Add optional topics with `record_topics` when
 the task needs other evidence.
