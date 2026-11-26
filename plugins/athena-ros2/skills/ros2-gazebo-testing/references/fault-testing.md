@@ -6,6 +6,8 @@ PX4 1.16 uses one `COM_LOW_BAT_ACT` for critical and emergency battery actions. 
 
 For a ROS GCS or control-stream interruption, use the existing `ControlStream.pause()` for a monotonic timed interval. Measure the last input before the interruption, the PX4 loss flag, and at least five seconds of response after the requested outage. When recovery is requested, call `resume()` and measure the first input afterward. Genuine MAVLink GCS loss requires a MAVLink heartbeat sender; inspect PX4's recorded link state and the ULog telemetry when available.
 
+For GCS loss, keep observing after the requested outage: PX4 can report data-link loss only after heartbeat expiry plus `COM_DL_LOSS_T`. Record the loss flag and navigation state during the following response window.
+
 For Offboard-loss tests, keep the setpoint stream paused while observing PX4's configured response. Resume only when the task requests recovery or after the safe outcome is recorded; resuming setpoints can return PX4 to Offboard.
 
 For a geofence Return, send outbound movement only until the recorded boundary crossing. Stop the control input and observe PX4's geofence flag, Return navigation state, route home, and landing without sending a competing Land or mode command. Keep the test alive long enough to capture the completed response.
