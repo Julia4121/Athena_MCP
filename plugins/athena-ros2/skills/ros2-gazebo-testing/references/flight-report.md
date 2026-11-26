@@ -82,3 +82,6 @@ different from landing gear touching the floor. Check touchdown height and
 speed at the first near-ground gear-to-floor contact, then require
 landed/disarmed telemetry; the position estimate can drift after disarm. Store
 structured observed values and evidence timestamps in the scenario result.
+Gear-to-floor contact before the planned landing is an early touchdown even if
+the local position estimate still reports flight altitude. Compare its onset
+with the route events and repeat the requested mode in a fresh PX4 run.
