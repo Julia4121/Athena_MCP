@@ -6,6 +6,8 @@ PX4 1.16 uses one `COM_LOW_BAT_ACT` for critical and emergency battery actions. 
 
 For an RC/manual-control interruption, time the requested gap from `ControlStream.pause()` to `resume()` using a monotonic clock. Observe and record the fresh PX4 loss flag during the gap, then resume promptly when the requested five seconds have elapsed. Do not add five seconds after the flag: PX4's RC-loss timeout is already part of the requested gap. Measure the last input before the pause and the first input after resuming. Keep neutral manual input active during recovery.
 
+When a recoverable fault is followed by a requested return leg, check the aircraft's measured position after PX4 clears failsafe. Its safe action may have moved it away from the pre-fault waypoint. In Position mode, return to that waypoint and record its arrival before flying the requested return leg; then measure the return hover and landing. Keep movement input neutral until failsafe clears.
+
 For a ROS GCS stream interruption, use `ControlStream.pause()` for a monotonic timed interval. Genuine MAVLink GCS loss requires a MAVLink heartbeat sender; inspect PX4's recorded link state and the ULog telemetry when available.
 
 For GCS loss, keep heartbeats paused for at least the requested outage, then wait for the recorded PX4 loss flag and Hold state before starting the response timer. PX4 can report loss after heartbeat expiry plus `COM_DL_LOSS_T`, so allow more than one second beyond a six-second pause. Observe the configured response for a full five seconds after the flag before reconnecting.
