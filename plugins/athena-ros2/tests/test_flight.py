@@ -172,7 +172,7 @@ def test_active_check_uses_bounded_status_age_with_fresh_position(
         session._neutral_manual.assert_not_called()
 
 
-def test_failed_mode_confirmation_keeps_previous_mode() -> None:
+def test_failed_mode_confirmation_restores_offboard_stream() -> None:
     class Status:
         NAVIGATION_STATE_ALTCTL = 1
 
@@ -188,17 +188,38 @@ def test_failed_mode_confirmation_keeps_previous_mode() -> None:
     session._status_received_ns = 1
     session._fresh = Mock(return_value=True)
     session._manual_stream = SimpleNamespace(cycles_sent=0)
+    session._offboard_stream = object()
     session._ensure_manual_stream = Mock()
     session._neutral_manual = Mock()
     session._prime = Mock()
-    session._command = Mock(side_effect=TimeoutError("No mode command acknowledgement"))
-    session._wait_state = Mock(side_effect=TimeoutError("mode not confirmed"))
-    session._stop_offboard = Mock()
+    calls: list[str] = []
+
+    def missing_ack(*_args: object) -> None:
+        calls.append("command")
+        raise TimeoutError("No mode command acknowledgement")
+
+    def no_confirmation(*_args: object) -> None:
+        calls.append("wait")
+        raise TimeoutError("mode not confirmed")
+
+    session._command = Mock(side_effect=missing_ack)
+    session._wait_state = Mock(side_effect=no_confirmation)
+    def stop_offboard() -> None:
+        session._offboard_stream = None
+        calls.append("stop")
+
+    def restore_stream(_deadline: float) -> None:
+        session._offboard_stream = object()
+        calls.append("restore")
+
+    session._stop_offboard = Mock(side_effect=stop_offboard)
+    session._ensure_offboard_stream = Mock(side_effect=restore_stream)
     with pytest.raises(TimeoutError, match="mode not confirmed"):
         session.set_mode("altitude")
     assert session._mode == "offboard"
+    assert session._offboard_stream is not None
     assert session._command.call_count == 2
-    session._stop_offboard.assert_not_called()
+    assert calls == ["stop", "command", "command", "wait", "restore"]
 
 
 def test_mode_change_accepts_fresh_state_when_ack_is_missing() -> None:
@@ -258,6 +279,7 @@ def test_mode_change_retries_when_command_is_lost() -> None:
     session._snapshot = Mock(return_value={"nav_state": 1})
 
     def command(*_args):
+        assert session._stop_offboard.call_count == 1
         if session._command.call_count == 1:
             raise TimeoutError("First mode command was lost")
         session._status.nav_state = Status.NAVIGATION_STATE_ALTCTL

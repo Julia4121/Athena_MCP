@@ -672,34 +672,41 @@ class FlightSession:
             raise ValueError(f"Unsupported PX4 mode {mode!r}.")
         deadline = self._deadline(timeout_seconds)
         self._ensure_manual_stream(deadline)
+        restore_offboard = mode != "offboard" and getattr(self, "_offboard_stream", None) is not None
         if mode == "offboard":
             self._ensure_offboard_stream(deadline)
         else:
             self._neutral_manual()
             self._prime(self._manual_stream, 12, deadline)
-        expected = getattr(self._types["status"], self._mode_states[mode])
-        if not (
-            self._fresh(self._status_received_ns) and self._status.nav_state == expected
-        ):
-            for _ in range(2):
-                try:
-                    self._command(
-                        self._types["command"].VEHICLE_CMD_DO_SET_MODE,
-                        (1.0, self._mode_params[mode]),
-                        deadline,
-                    )
-                    break
-                except TimeoutError:
-                    # A short lived DDS command can be missed. Retry once only
-                    # if PX4 still has not entered the requested mode.
-                    if self._fresh(self._status_received_ns) and self._status.nav_state == expected:
-                        break
-            self._wait_state(
-                lambda status: status.nav_state == expected, deadline, f"{mode} mode"
-            )
-        self._mode = mode
-        if mode != "offboard":
+            # PX4 can acknowledge a manual mode request yet retain Offboard
+            # while its control heartbeat is still active.
             self._stop_offboard()
+        expected = getattr(self._types["status"], self._mode_states[mode])
+        try:
+            if not (
+                self._fresh(self._status_received_ns) and self._status.nav_state == expected
+            ):
+                for _ in range(2):
+                    try:
+                        self._command(
+                            self._types["command"].VEHICLE_CMD_DO_SET_MODE,
+                            (1.0, self._mode_params[mode]),
+                            deadline,
+                        )
+                        break
+                    except TimeoutError:
+                        # A short lived DDS command can be missed. Retry once only
+                        # if PX4 still has not entered the requested mode.
+                        if self._fresh(self._status_received_ns) and self._status.nav_state == expected:
+                            break
+                self._wait_state(
+                    lambda status: status.nav_state == expected, deadline, f"{mode} mode"
+                )
+        except Exception:
+            if restore_offboard:
+                self._ensure_offboard_stream(self._deadline(5))
+            raise
+        self._mode = mode
         return self._snapshot()
 
     def _control(
