@@ -678,14 +678,12 @@ class FlightSession:
         else:
             self._neutral_manual()
             self._prime(self._manual_stream, 12, deadline)
-            # PX4 can acknowledge a manual mode request yet retain Offboard
-            # while its control heartbeat is still active.
-            self._stop_offboard()
         expected = getattr(self._types["status"], self._mode_states[mode])
+        def confirmed() -> bool:
+            return self._fresh(self._status_received_ns) and self._status.nav_state == expected
+
         try:
-            if not (
-                self._fresh(self._status_received_ns) and self._status.nav_state == expected
-            ):
+            if not confirmed():
                 for _ in range(2):
                     try:
                         self._command(
@@ -695,10 +693,19 @@ class FlightSession:
                         )
                         break
                     except TimeoutError:
-                        # A short lived DDS command can be missed. Retry once only
-                        # if PX4 still has not entered the requested mode.
-                        if self._fresh(self._status_received_ns) and self._status.nav_state == expected:
+                        if confirmed():
                             break
+                else:
+                    if restore_offboard:
+                        # Keep Offboard healthy if DDS lost both mode commands.
+                        raise TimeoutError(
+                            f"PX4 did not acknowledge {mode} mode; {self._state()}"
+                        )
+            if restore_offboard:
+                # Request the manual mode before removing Offboard's heartbeat;
+                # otherwise its loss failsafe can take over during DDS discovery.
+                self._stop_offboard()
+            if not confirmed():
                 self._wait_state(
                     lambda status: status.nav_state == expected, deadline, f"{mode} mode"
                 )

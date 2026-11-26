@@ -194,16 +194,16 @@ def test_failed_mode_confirmation_restores_offboard_stream() -> None:
     session._prime = Mock()
     calls: list[str] = []
 
-    def missing_ack(*_args: object) -> None:
+    def accepted(*_args: object) -> None:
         calls.append("command")
-        raise TimeoutError("No mode command acknowledgement")
 
     def no_confirmation(*_args: object) -> None:
         calls.append("wait")
         raise TimeoutError("mode not confirmed")
 
-    session._command = Mock(side_effect=missing_ack)
+    session._command = Mock(side_effect=accepted)
     session._wait_state = Mock(side_effect=no_confirmation)
+
     def stop_offboard() -> None:
         session._offboard_stream = None
         calls.append("stop")
@@ -218,8 +218,42 @@ def test_failed_mode_confirmation_restores_offboard_stream() -> None:
         session.set_mode("altitude")
     assert session._mode == "offboard"
     assert session._offboard_stream is not None
+    assert session._command.call_count == 1
+    assert calls == ["command", "stop", "wait", "restore"]
+
+
+def test_missing_mode_ack_keeps_offboard_stream_active() -> None:
+    class Status:
+        NAVIGATION_STATE_ALTCTL = 1
+
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._origin = (0.0, 0.0, 0.0)
+    session._closed = False
+    session._mode = "offboard"
+    session._types = {
+        "status": Status,
+        "command": SimpleNamespace(VEHICLE_CMD_DO_SET_MODE=176),
+    }
+    session._status = SimpleNamespace(nav_state=14)
+    session._status_received_ns = 1
+    session._fresh = Mock(return_value=True)
+    session._manual_stream = SimpleNamespace(cycles_sent=0)
+    session._offboard_stream = object()
+    session._ensure_manual_stream = Mock()
+    session._neutral_manual = Mock()
+    session._prime = Mock()
+    session._command = Mock(side_effect=TimeoutError("No mode command acknowledgement"))
+    session._state = Mock(return_value="nav_state=14")
+    session._stop_offboard = Mock()
+    session._ensure_offboard_stream = Mock()
+
+    with pytest.raises(TimeoutError, match="did not acknowledge altitude"):
+        session.set_mode("altitude")
+
     assert session._command.call_count == 2
-    assert calls == ["stop", "command", "command", "wait", "restore"]
+    session._stop_offboard.assert_not_called()
+    assert session._offboard_stream is not None
+    assert session._mode == "offboard"
 
 
 def test_mode_change_accepts_fresh_state_when_ack_is_missing() -> None:
@@ -238,6 +272,7 @@ def test_mode_change_accepts_fresh_state_when_ack_is_missing() -> None:
     session._status_received_ns = 1
     session._fresh = Mock(return_value=True)
     session._manual_stream = SimpleNamespace(cycles_sent=0)
+    session._offboard_stream = object()
     session._ensure_manual_stream = Mock()
     session._neutral_manual = Mock()
     session._prime = Mock()
@@ -272,6 +307,7 @@ def test_mode_change_retries_when_command_is_lost() -> None:
     session._status_received_ns = 1
     session._fresh = Mock(return_value=True)
     session._manual_stream = SimpleNamespace(cycles_sent=0)
+    session._offboard_stream = object()
     session._ensure_manual_stream = Mock()
     session._neutral_manual = Mock()
     session._prime = Mock()
@@ -279,7 +315,7 @@ def test_mode_change_retries_when_command_is_lost() -> None:
     session._snapshot = Mock(return_value={"nav_state": 1})
 
     def command(*_args):
-        assert session._stop_offboard.call_count == 1
+        assert session._stop_offboard.call_count == 0
         if session._command.call_count == 1:
             raise TimeoutError("First mode command was lost")
         session._status.nav_state = Status.NAVIGATION_STATE_ALTCTL
