@@ -357,6 +357,39 @@ def test_takeoff_explicit_mode_is_selected_before_arming_and_liftoff() -> None:
     assert session.set_mode.call_args.args == ("position",)
 
 
+@pytest.mark.parametrize("armed_without_ack", [False, True])
+def test_arm_recovers_from_missing_ack(armed_without_ack: bool) -> None:
+    class Status:
+        ARMING_STATE_ARMED = 2
+
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._types = {
+        "status": Status,
+        "command": SimpleNamespace(VEHICLE_CMD_COMPONENT_ARM_DISARM=400),
+    }
+    session._status = SimpleNamespace(arming_state=1)
+    session._status_received_ns = 1
+    session._fresh = Mock(return_value=True)
+
+    def command(*_args) -> None:
+        if session._command.call_count == 1:
+            if armed_without_ack:
+                session._status.arming_state = Status.ARMING_STATE_ARMED
+            raise TimeoutError("arm acknowledgment missing")
+        session._status.arming_state = Status.ARMING_STATE_ARMED
+
+    session._command = Mock(side_effect=command)
+    def confirm_state(predicate, _deadline, _label) -> None:
+        assert predicate(session._status)
+
+    session._wait_state = Mock(side_effect=confirm_state)
+
+    session._arm_until_confirmed(flight.time.monotonic() + 2)
+
+    assert session._command.call_count == (1 if armed_without_ack else 2)
+    session._wait_state.assert_called_once()
+
+
 def test_stabilized_takeoff_holds_minimum_throttle_until_armed() -> None:
     class Status:
         ARMING_STATE_ARMED = 2

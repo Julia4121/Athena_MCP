@@ -497,6 +497,26 @@ class FlightSession:
             f"PX4 pre-arm checks did not pass after mode selection; {self._state()}"
         )
 
+    def _arm_until_confirmed(self, deadline: float) -> None:
+        def armed(status: Any) -> bool:
+            return status.arming_state == self._types["status"].ARMING_STATE_ARMED
+
+        for attempt in range(2):
+            try:
+                self._command(
+                    self._types["command"].VEHICLE_CMD_COMPONENT_ARM_DISARM,
+                    (1.0,),
+                    deadline,
+                )
+                break
+            except TimeoutError:
+                # A lost command acknowledgment can follow a successful arm.
+                if self._fresh(self._status_received_ns) and armed(self._status):
+                    break
+                if attempt == 1:
+                    raise
+        self._wait_state(armed, deadline, "arming")
+
     def _command(
         self, command: int, parameters: Sequence[float], deadline: float
     ) -> None:
@@ -639,16 +659,7 @@ class FlightSession:
         self.set_mode("offboard", timeout_seconds=self._remaining(deadline))
         if not self._status.pre_flight_checks_pass:
             raise RuntimeError(f"PX4 pre-arm checks are not passing; {self._state()}")
-        self._command(
-            self._types["command"].VEHICLE_CMD_COMPONENT_ARM_DISARM, (1.0,), deadline
-        )
-        self._wait_state(
-            lambda status: (
-                status.arming_state == self._types["status"].ARMING_STATE_ARMED
-            ),
-            deadline,
-            "arming",
-        )
+        self._arm_until_confirmed(deadline)
         self._anchor_origin_at_arming()
         return self._snapshot()
 
@@ -1010,16 +1021,7 @@ class FlightSession:
                         self._set_manual(throttle=-1.0)
                         self._prime(self._manual_stream, 12, deadline)
                     self._wait_preflight_checks(deadline)
-                    self._command(
-                        self._types["command"].VEHICLE_CMD_COMPONENT_ARM_DISARM,
-                        (1.0,),
-                        deadline,
-                    )
-                    self._wait_state(
-                        lambda status: status.arming_state == status_type.ARMING_STATE_ARMED,
-                        deadline,
-                        "arming",
-                    )
+                    self._arm_until_confirmed(deadline)
                 except Exception:
                     self._neutral_manual()
                     raise
