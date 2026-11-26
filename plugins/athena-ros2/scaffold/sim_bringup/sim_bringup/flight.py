@@ -319,7 +319,7 @@ class FlightSession:
         )
 
     def wait_ready(self, timeout_seconds: float = 30) -> dict[str, Any]:
-        """Discover PX4 telemetry and capture the launch-relative origin."""
+        """Discover PX4 telemetry and capture the initial launch pose."""
 
         if self._closed:
             raise RuntimeError("FlightSession is closed.")
@@ -411,6 +411,13 @@ class FlightSession:
         self._require_ready()
         x, y, z = self._origin
         return (x + pose.north_m, y + pose.east_m, z - pose.up_m)
+
+    def _anchor_origin_at_arming(self) -> None:
+        # PX4's local estimate can shift during preflight. Flight measurements
+        # start when arming, so use the position at that boundary for routes.
+        if not self._valid_position():
+            raise RuntimeError(f"PX4 position is invalid at arming; {self._state()}")
+        self._origin = self._position_tuple()
 
     def forward_right_pose(
         self, forward_m: float, right_m: float, up_m: float,
@@ -626,6 +633,7 @@ class FlightSession:
             deadline,
             "arming",
         )
+        self._anchor_origin_at_arming()
         return self._snapshot()
 
     def set_mode(self, mode: str, timeout_seconds: float = 15) -> dict[str, Any]:
@@ -994,6 +1002,7 @@ class FlightSession:
                     deadline,
                     "arming",
                 )
+                self._anchor_origin_at_arming()
             if mode in {"position", "altitude", "stabilized"}:
                 self._manual_takeoff_until_liftoff(deadline)
         return self.goto(

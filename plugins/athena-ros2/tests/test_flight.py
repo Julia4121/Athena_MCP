@@ -40,6 +40,22 @@ def test_forward_right_pose_uses_captured_launch_heading() -> None:
         flight.pose_from_forward_right(1.0, 0.0, 1.0, math.nan)
 
 
+def test_origin_anchors_at_arming_without_changing_route_heading() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._origin = (0.0, 0.0, 0.0)
+    session._launch_heading_rad = math.pi / 2
+    session._closed = False
+    session._position = SimpleNamespace(x=0.2, y=-0.1, z=0.35)
+    session._valid_position = Mock(return_value=True)
+
+    session._anchor_origin_at_arming()
+
+    assert session._absolute(flight.Pose(0.0, 0.0, 2.0)) == pytest.approx(
+        (0.2, -0.1, -1.65)
+    )
+    assert session.forward_right_pose(1.0, 0.0, 2.0).east_m == pytest.approx(1.0)
+
+
 def test_path_budget_accounts_for_manual_mode_and_route_length() -> None:
     points = [flight.Pose(0, 0, 2), flight.Pose(3, 4, 2)]
     manual = flight.estimate_path_budget(points, mode="position", speed_mps=0.7)
@@ -314,6 +330,7 @@ def test_takeoff_explicit_mode_is_selected_before_arming_and_liftoff() -> None:
     )
     session._command = Mock(side_effect=lambda *_args: calls.append("arm_command"))
     session._wait_state = Mock(side_effect=wait_state)
+    session._anchor_origin_at_arming = Mock(side_effect=lambda: calls.append("anchor"))
     session._manual_takeoff_until_liftoff = Mock(side_effect=lambda _deadline: calls.append("liftoff"))
     session.goto = Mock(side_effect=lambda *_args, **_kwargs: calls.append("goto") or {})
 
@@ -324,6 +341,7 @@ def test_takeoff_explicit_mode_is_selected_before_arming_and_liftoff() -> None:
         "preflight",
         "arm_command",
         "armed",
+        "anchor",
         "liftoff",
         "goto",
     ]
