@@ -694,7 +694,7 @@ def test_manual_takeoff_ramps_bounded_input_until_liftoff_is_measured() -> None:
     session._require_active = Mock()
     session._set_manual = Mock()
     session._neutral_manual = Mock()
-    altitude_updates = iter((0.0, -0.03, -0.1, -0.16, -0.35, -0.51))
+    altitude_updates = iter((0.0, -0.03, -0.1, -0.16, -0.35, -0.51, -0.71))
 
     def next_position(_previous_ns: int, _deadline: float) -> SimpleNamespace:
         session._position_received_ns += 1
@@ -705,7 +705,7 @@ def test_manual_takeoff_ramps_bounded_input_until_liftoff_is_measured() -> None:
 
     climbed_m = session._manual_takeoff_until_liftoff(flight.time.monotonic() + 2)
 
-    assert climbed_m == pytest.approx(0.51)
+    assert climbed_m == pytest.approx(0.71)
     throttle = [call.kwargs["throttle"] for call in session._set_manual.call_args_list]
     assert throttle == sorted(throttle)
     assert all(0 <= value <= session._manual_input_limit for value in throttle)
