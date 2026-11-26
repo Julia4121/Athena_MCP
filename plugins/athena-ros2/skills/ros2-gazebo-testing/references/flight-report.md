@@ -44,6 +44,9 @@ normal checkpoint. It writes the required event name, timestamp, and observed
 integer navigation state to the current simulation run directory.
 
     source /opt/ros/jazzy/setup.bash
+    if [ -f /opt/sim-eval-px4-msgs/install/setup.bash ]; then
+      source /opt/sim-eval-px4-msgs/install/setup.bash
+    fi
     source /workspace/install/setup.bash
     ros2 run sim_bringup flight_report /workspace/agent/athena/simulation/RUN_ID \
       --checkpoints /workspace/checkpoints.json \
