@@ -689,7 +689,7 @@ def test_manual_takeoff_preflight_wait_stops_on_failsafe() -> None:
 
 @pytest.mark.parametrize(
     ("mode", "input_limit"),
-    [("position", 0.5), ("stabilized", 0.3)],
+    [("position", 0.5), ("stabilized", 0.5)],
 )
 def test_manual_takeoff_ramps_bounded_input_until_liftoff_is_measured(
     mode: str, input_limit: float
@@ -839,6 +839,43 @@ def test_path_requires_endpoint_to_remain_settled(monkeypatch) -> None:
     )
     assert result["endpoint_error_m"] == 0
     assert result["duration_seconds"] >= 1.5
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_z"),
+    [("stabilized", -1.4), ("altitude", -0.77)],
+)
+def test_stabilized_climb_leads_incoming_vertical_motion(
+    monkeypatch, mode: str, expected_z: float
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(flight, "time", SimpleNamespace(monotonic=lambda: now))
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._position_received_ns = 0
+    session._mode = mode
+    session._require_active = Mock()
+    session._position_tuple = Mock(return_value=(0.0, 0.0, -0.7))
+    session._neutral_manual = Mock()
+    targets = []
+
+    def next_position(_previous_ns, _deadline):
+        nonlocal now
+        now += 0.1
+        session._position_received_ns += 1
+        return SimpleNamespace(vx=0.0, vy=0.0, vz=-1.5, heading=0.0)
+
+    def control(target, _yaw, _speed):
+        targets.append(target)
+        raise StopIteration
+
+    session._next_position = next_position
+    session._control = control
+    with pytest.raises(StopIteration):
+        session._navigate(
+            [(0.0, 0.0, -0.7), (0.0, 0.0, -2.0)],
+            [0.0, 0.0], speed_mps=0.7, tolerance_m=0.25, deadline=2.0,
+        )
+    assert targets[0][2] == pytest.approx(expected_z)
 
 
 def test_position_path_corrects_endpoint_after_route_progress_finishes(monkeypatch) -> None:

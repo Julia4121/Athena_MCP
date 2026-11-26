@@ -175,7 +175,7 @@ class FlightSession:
         "stabilized": 7.0,
     }
     _manual_input_limit: ClassVar[float] = 0.5
-    _stabilized_takeoff_input_limit: ClassVar[float] = 0.3
+    _stabilized_takeoff_input_limit: ClassVar[float] = 0.5
     _manual_takeoff_ramp_seconds: ClassVar[float] = 1.0
     # Keep bounded takeoff input past the rail-clearance threshold so a short
     # estimator dip does not send the climb back below 0.5 m AGL.
@@ -807,6 +807,10 @@ class FlightSession:
                 max_error = max(max_error, cross_track)
                 scheduled = min(total, speed_mps * (time.monotonic() - started))
                 target_progress = min(total, scheduled, progress + lookahead)
+                if self._mode == "stabilized" and points[0][2] - points[-1][2] >= 0.5:
+                    # The takeoff ramp can leave the vehicle climbing quickly.
+                    # Lead that climb so the new path does not command a descent.
+                    target_progress = min(total, progress + max(lookahead, 0.7))
                 target, yaw = _route_pose(points, yaws, lengths, target_progress)
                 remaining = max(0.0, total - progress)
                 local_speed = min(
