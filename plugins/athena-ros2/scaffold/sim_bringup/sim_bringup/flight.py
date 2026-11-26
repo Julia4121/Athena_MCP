@@ -1119,14 +1119,16 @@ class FlightSession:
         if self._manual_stream is not None:
             self._prime(self._manual_stream, 12, deadline)
         observation_deadline = deadline
+        missing_land_ack = False
         try:
             self._command(self._types["command"].VEHICLE_CMD_NAV_LAND, (), deadline)
         except TimeoutError:
             # PX4 can enter Auto Land even when its command acknowledgement is
             # lost. Accept only a fresh observed transition, never the send alone.
+            missing_land_ack = True
             observation_deadline = min(deadline, time.monotonic() + 5.0)
-        self._wait_state(
-            lambda status: (
+        def landed_or_landing(status: Any) -> bool:
+            return (
                 status.nav_state == status_type.NAVIGATION_STATE_AUTO_LAND
                 or (
                     status.arming_state == status_type.ARMING_STATE_DISARMED
@@ -1134,10 +1136,24 @@ class FlightSession:
                     and self._fresh(self._land_received_ns)
                     and self._land.landed
                 )
-            ),
-            observation_deadline,
-            "Auto Land",
-        )
+            )
+
+        try:
+            self._wait_state(landed_or_landing, observation_deadline, "Auto Land")
+        except TimeoutError:
+            if not missing_land_ack:
+                raise
+            # A recovered manual takeover can also lose NAV_LAND entirely.
+            # Request Auto Land once by mode, then still require PX4 telemetry.
+            try:
+                self._command(
+                    self._types["command"].VEHICLE_CMD_DO_SET_MODE,
+                    (1.0, 4.0, 6.0),
+                    deadline,
+                )
+            except TimeoutError:
+                pass
+            self._wait_state(landed_or_landing, deadline, "Auto Land")
         self._mode = None
         self._stop_offboard()
         while time.monotonic() < deadline:

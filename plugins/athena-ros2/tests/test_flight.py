@@ -401,7 +401,57 @@ def test_landing_accepts_fresh_auto_land_when_ack_is_missing() -> None:
     result = session.land()
 
     assert result["landed"] and result["disarmed"]
+    assert session._command.call_count == 1
     session._stop_manual.assert_called_once()
+
+
+def test_landing_requests_auto_land_mode_after_missing_ack_and_state() -> None:
+    class Status:
+        ARMING_STATE_ARMED = 2
+        ARMING_STATE_DISARMED = 1
+        NAVIGATION_STATE_AUTO_LAND = 18
+
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._origin = (0.0, 0.0, 0.0)
+    session._closed = False
+    session._status = SimpleNamespace(arming_state=2, nav_state=2)
+    session._land = SimpleNamespace(landed=False)
+    session._status_received_ns = 1
+    session._land_received_ns = 1
+    session._types = {
+        "status": Status,
+        "command": SimpleNamespace(VEHICLE_CMD_NAV_LAND=21, VEHICLE_CMD_DO_SET_MODE=176),
+    }
+    session._mode = "position"
+    session._manual_stream = None
+    session._fresh = Mock(return_value=True)
+    session._neutral_manual = Mock()
+    session._stop_offboard = Mock()
+    session._stop_manual = Mock()
+    session._snapshot = Mock(return_value={})
+
+    def command(value, _parameters, _deadline):
+        if value == 21:
+            raise TimeoutError("No NAV_LAND acknowledgement")
+        session._status.nav_state = Status.NAVIGATION_STATE_AUTO_LAND
+
+    def wait_state(predicate, _deadline, _label):
+        if not predicate(session._status):
+            raise TimeoutError("Auto Land not observed")
+
+    def finish_landing(_deadline):
+        session._land.landed = True
+        session._status.arming_state = Status.ARMING_STATE_DISARMED
+
+    session._command = Mock(side_effect=command)
+    session._wait_state = Mock(side_effect=wait_state)
+    session._spin = Mock(side_effect=finish_landing)
+
+    result = session.land()
+
+    assert result["landed"] and result["disarmed"]
+    assert [call.args[0] for call in session._command.call_args_list] == [21, 176]
+    assert session._command.call_args_list[1].args[1] == (1.0, 4.0, 6.0)
 
 
 def test_landing_rejects_missing_ack_without_observed_transition() -> None:
@@ -413,7 +463,7 @@ def test_landing_rejects_missing_ack_without_observed_transition() -> None:
     session._land = None
     session._types = {
         "status": SimpleNamespace(ARMING_STATE_DISARMED=1, NAVIGATION_STATE_AUTO_LAND=18),
-        "command": SimpleNamespace(VEHICLE_CMD_NAV_LAND=21),
+        "command": SimpleNamespace(VEHICLE_CMD_NAV_LAND=21, VEHICLE_CMD_DO_SET_MODE=176),
     }
     session._mode = "position"
     session._manual_stream = None
@@ -424,6 +474,8 @@ def test_landing_rejects_missing_ack_without_observed_transition() -> None:
 
     with pytest.raises(TimeoutError, match="Auto Land not observed"):
         session.land()
+
+    assert session._command.call_count == 2
 
 
 def test_manual_takeoff_waits_for_fresh_preflight_after_mode_selection() -> None:
