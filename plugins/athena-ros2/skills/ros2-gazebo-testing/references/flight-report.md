@@ -61,6 +61,7 @@ when those topics were recorded. Add optional topics with `record_topics` when
 the task needs other evidence.
 
 Inspect collision names against the drone SDF: body-to-floor contact is
-different from landing gear touching the floor. Use the measured state and
-position context, including first-contact speed, to write the task's own touchdown assertion. Store structured
-observed values and evidence timestamps in the scenario result.
+different from landing gear touching the floor. Check touchdown height and
+speed at the first near-ground gear-to-floor contact, then require
+landed/disarmed telemetry; the position estimate can drift after disarm. Store
+structured observed values and evidence timestamps in the scenario result.
