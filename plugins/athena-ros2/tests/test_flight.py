@@ -314,7 +314,7 @@ def test_takeoff_explicit_mode_is_selected_before_arming_and_liftoff() -> None:
     session = flight.FlightSession.__new__(flight.FlightSession)
     session._status = SimpleNamespace(
         arming_state=Status.ARMING_STATE_DISARMED,
-        pre_flight_checks_pass=True,
+        pre_flight_checks_pass=False,
     )
     session._status_received_ns = 1
     session._types = {
@@ -325,6 +325,7 @@ def test_takeoff_explicit_mode_is_selected_before_arming_and_liftoff() -> None:
 
     def set_mode(mode: str, *, timeout_seconds: float) -> None:
         calls.append(f"mode:{mode}")
+        session._status.pre_flight_checks_pass = True
 
     def wait_state(predicate, _deadline, _label) -> None:
         calls.append("armed")

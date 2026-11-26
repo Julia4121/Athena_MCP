@@ -990,14 +990,11 @@ class FlightSession:
                 status_fresh
                 and self._status.arming_state == status_type.ARMING_STATE_ARMED
             )
-            if not already_armed and not (
-                status_fresh and self._status.pre_flight_checks_pass
-            ):
-                raise RuntimeError(f"PX4 pre-arm checks are not passing; {self._state()}")
+            if not status_fresh:
+                raise RuntimeError(f"PX4 status is stale before mode selection; {self._state()}")
             self.set_mode(mode, timeout_seconds=self._remaining(deadline))
             if not already_armed:
-                if mode in {"position", "altitude", "stabilized"}:
-                    self._wait_preflight_checks(deadline)
+                self._wait_preflight_checks(deadline)
                 self._command(
                     self._types["command"].VEHICLE_CMD_COMPONENT_ARM_DISARM,
                     (1.0,),
