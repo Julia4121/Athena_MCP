@@ -418,6 +418,10 @@ class FlightSession:
         if not self._valid_position():
             raise RuntimeError(f"PX4 position is invalid at arming; {self._state()}")
         self._origin = self._position_tuple()
+        if self._offboard_stream is not None:
+            self._offboard_stream.update(
+                1, self._offboard_setpoint(self._origin, self._held_yaw)
+            )
 
     def forward_right_pose(
         self, forward_m: float, right_m: float, up_m: float,

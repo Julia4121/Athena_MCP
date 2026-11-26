@@ -47,6 +47,9 @@ def test_origin_anchors_at_arming_without_changing_route_heading() -> None:
     session._closed = False
     session._position = SimpleNamespace(x=0.2, y=-0.1, z=0.35)
     session._valid_position = Mock(return_value=True)
+    session._held_yaw = math.pi / 2
+    session._offboard_stream = Mock()
+    session._offboard_setpoint = Mock(return_value="stationary setpoint")
 
     session._anchor_origin_at_arming()
 
@@ -54,6 +57,10 @@ def test_origin_anchors_at_arming_without_changing_route_heading() -> None:
         (0.2, -0.1, -1.65)
     )
     assert session.forward_right_pose(1.0, 0.0, 2.0).east_m == pytest.approx(1.0)
+    session._offboard_setpoint.assert_called_once_with(
+        (0.2, -0.1, 0.35), math.pi / 2
+    )
+    session._offboard_stream.update.assert_called_once_with(1, "stationary setpoint")
 
 
 def test_path_budget_accounts_for_manual_mode_and_route_length() -> None:
