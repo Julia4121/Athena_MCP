@@ -17,5 +17,7 @@ For a geofence Return, send outbound movement only until the recorded boundary c
 For this model's Return touchdown, set `MPC_LAND_SPEED=0.6` in
 `px4_parameters` before startup. This is PX4's supported minimum and reduces
 landing-rail contact speed.
+For a vertical 5 m Land geofence, set `GF_MAX_VER_DIST=5` and `GF_ACTION=5`
+before PX4 startup, then verify those applied values in the PX4 log.
 
 Record the observed fault and navigation state with `write_step_completed(step, failsafe_flags, flag_name, vehicle_status)`. The helper writes `scenario_events.jsonl` in the run directory with a wall timestamp, the actual boolean flag, and integer `nav_state`. Write one event when a fresh PX4 fault flag first becomes true, with the current nav state. If the configured action starts later, write a second event when that nav state appears. Inspect the returned `flight_report` path, summary, and any generation error before claiming success. Report the measured fault timing and resulting PX4 state.
