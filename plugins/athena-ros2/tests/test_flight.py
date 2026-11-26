@@ -357,6 +357,92 @@ def test_takeoff_explicit_mode_is_selected_before_arming_and_liftoff() -> None:
     assert session.set_mode.call_args.args == ("position",)
 
 
+def test_stabilized_takeoff_holds_minimum_throttle_until_armed() -> None:
+    class Status:
+        ARMING_STATE_ARMED = 2
+        ARMING_STATE_DISARMED = 1
+
+    calls: list[str] = []
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._status = SimpleNamespace(arming_state=Status.ARMING_STATE_DISARMED)
+    session._status_received_ns = 1
+    session._types = {
+        "status": Status,
+        "command": SimpleNamespace(VEHICLE_CMD_COMPONENT_ARM_DISARM=400),
+    }
+    session._manual_stream = Mock(cycles_sent=0)
+    session._fresh = Mock(return_value=True)
+    session.set_mode = Mock(side_effect=lambda *_args, **_kwargs: calls.append("mode"))
+    session._set_manual = Mock(side_effect=lambda **_kwargs: calls.append("low_throttle"))
+    session._prime = Mock(side_effect=lambda *_args: calls.append("primed"))
+    session._wait_preflight_checks = Mock(
+        side_effect=lambda *_args: calls.append("preflight")
+    )
+    session._command = Mock(side_effect=lambda *_args: calls.append("arm_command"))
+
+    def confirm_arming(predicate, _deadline, _label) -> None:
+        assert session._arming_stabilized
+        session._status.arming_state = Status.ARMING_STATE_ARMED
+        assert predicate(session._status)
+        calls.append("armed")
+
+    session._wait_state = Mock(side_effect=confirm_arming)
+    session._anchor_origin_at_arming = Mock()
+    session._manual_takeoff_until_liftoff = Mock()
+    session.goto = Mock(return_value={})
+
+    session.takeoff(1.0, mode="stabilized")
+
+    assert calls == [
+        "mode", "low_throttle", "primed", "preflight", "arm_command", "armed"
+    ]
+    session._set_manual.assert_called_once_with(throttle=-1.0)
+    assert session._prime.call_args.args[:2] == (session._manual_stream, 12)
+    assert session._arming_stabilized is False
+
+
+def test_stabilized_arming_input_survives_disarmed_status_only() -> None:
+    class Status:
+        ARMING_STATE_ARMED = 2
+        NAVIGATION_STATE_STAB = 15
+
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._mode = "stabilized"
+    session._arming_stabilized = True
+    session._types = {"status": Status}
+    session._clock = SimpleNamespace(observe=Mock())
+    session._neutral_manual = Mock()
+
+    session._on_status(SimpleNamespace(
+        nav_state=Status.NAVIGATION_STATE_STAB,
+        arming_state=1,
+        failsafe=False,
+    ))
+    session._neutral_manual.assert_not_called()
+
+    session._on_status(SimpleNamespace(
+        nav_state=Status.NAVIGATION_STATE_STAB,
+        arming_state=1,
+        failsafe=True,
+    ))
+    session._neutral_manual.assert_called_once()
+
+
+def test_manual_message_allows_minimum_arming_throttle() -> None:
+    class Manual:
+        SOURCE_MAVLINK_0 = 2
+
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._types = {"manual": Manual}
+
+    low = session._manual_message(roll=1.0, throttle=-1.0)
+    high = session._manual_message(throttle=1.0)
+
+    assert low.roll == 0.5
+    assert low.throttle == -1.0
+    assert high.throttle == 0.5
+
+
 def test_manual_takeoff_default_deadline_scales_with_height() -> None:
     session = flight.FlightSession.__new__(flight.FlightSession)
     session._status = SimpleNamespace(arming_state=2, pre_flight_checks_pass=True)
@@ -637,6 +723,7 @@ def test_px4_takeover_keeps_manual_stream_alive_and_neutral() -> None:
 
     session = flight.FlightSession.__new__(flight.FlightSession)
     session._mode = "position"
+    session._arming_stabilized = False
     session._types = {"status": Status}
     session._clock = SimpleNamespace(observe=Mock())
     session._manual_stream = Stream()

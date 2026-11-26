@@ -223,6 +223,7 @@ class FlightSession:
         self._launch_heading_rad: float | None = None
         self._held_yaw = 0.0
         self._mode: str | None = None
+        self._arming_stabilized = False
         self._manual_stream: Any | None = None
         self._offboard_stream: Any | None = None
         self._manual_publisher: Any | None = None
@@ -286,7 +287,13 @@ class FlightSession:
                 or message.arming_state != self._types["status"].ARMING_STATE_ARMED
                 or message.failsafe
             ):
-                self._neutral_manual()
+                if not (
+                    self._arming_stabilized
+                    and message.arming_state != self._types["status"].ARMING_STATE_ARMED
+                    and message.nav_state == expected
+                    and not message.failsafe
+                ):
+                    self._neutral_manual()
 
     def _on_position(self, message: Any) -> None:
         self._position = message
@@ -522,10 +529,13 @@ class FlightSession:
         message = self._types["manual"]()
         message.valid = True
         message.data_source = self._types["manual"].SOURCE_MAVLINK_0
-        message.roll, message.pitch, message.yaw, message.throttle = (
+        message.roll, message.pitch, message.yaw = (
             _clamp(float(value), self._manual_input_limit)
-            for value in (roll, pitch, yaw, throttle)
+            for value in (roll, pitch, yaw)
         )
+        # Stabilized arming requires minimum throttle, below the normal flight
+        # input bound. Keep positive flight input bounded as before.
+        message.throttle = max(-1.0, min(self._manual_input_limit, float(throttle)))
         message.sticks_moving = any(
             abs(value) > 1e-4
             for value in (message.roll, message.pitch, message.yaw, message.throttle)
@@ -994,17 +1004,27 @@ class FlightSession:
                 raise RuntimeError(f"PX4 status is stale before mode selection; {self._state()}")
             self.set_mode(mode, timeout_seconds=self._remaining(deadline))
             if not already_armed:
-                self._wait_preflight_checks(deadline)
-                self._command(
-                    self._types["command"].VEHICLE_CMD_COMPONENT_ARM_DISARM,
-                    (1.0,),
-                    deadline,
-                )
-                self._wait_state(
-                    lambda status: status.arming_state == status_type.ARMING_STATE_ARMED,
-                    deadline,
-                    "arming",
-                )
+                try:
+                    if mode == "stabilized":
+                        self._arming_stabilized = True
+                        self._set_manual(throttle=-1.0)
+                        self._prime(self._manual_stream, 12, deadline)
+                    self._wait_preflight_checks(deadline)
+                    self._command(
+                        self._types["command"].VEHICLE_CMD_COMPONENT_ARM_DISARM,
+                        (1.0,),
+                        deadline,
+                    )
+                    self._wait_state(
+                        lambda status: status.arming_state == status_type.ARMING_STATE_ARMED,
+                        deadline,
+                        "arming",
+                    )
+                except Exception:
+                    self._neutral_manual()
+                    raise
+                finally:
+                    self._arming_stabilized = False
                 self._anchor_origin_at_arming()
             if mode in {"position", "altitude", "stabilized"}:
                 self._manual_takeoff_until_liftoff(deadline)
