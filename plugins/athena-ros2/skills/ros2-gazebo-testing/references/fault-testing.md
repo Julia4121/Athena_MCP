@@ -18,10 +18,10 @@ near the floor.
 For Offboard-loss tests, keep the setpoint stream paused while observing PX4's configured response. Resume only when the task requests recovery or after the safe outcome is recorded; resuming setpoints can return PX4 to Offboard.
 
 For a geofence Return, send outbound movement only until the recorded boundary crossing. Keep the Position-mode manual stream active with neutral inputs after PX4 takes over, until disarm; do not send another movement, Land, or mode command. Observe PX4's geofence flag, Return navigation state, route home, and landing. Keep the `FlightSession` context open through the response so its neutral stream is recorded.
-For this model's Return touchdown, set `MPC_LAND_SPEED=0.6` and
-`MPC_LAND_CRWL=0.1` in `px4_parameters` before startup. These are PX4's
-supported minima and reduce landing-rail contact speed, including in the final
-meter.
+For PX4's battery, geofence, and other native landing responses, set
+`MPC_LAND_SPEED=0.3` and `MPC_LAND_CRWL=0.1` in `px4_parameters` before startup.
+Check first contact speed in every recorded flight; a later bounded landing does
+not undo an earlier hard contact in the same capture.
 For a vertical 5 m Land geofence, set `GF_MAX_VER_DIST=5` and `GF_ACTION=5`
 before PX4 startup, then verify those applied values in the PX4 log.
 
