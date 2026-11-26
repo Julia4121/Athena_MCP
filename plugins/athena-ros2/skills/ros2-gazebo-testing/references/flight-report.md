@@ -52,7 +52,9 @@ The report's longest_stable_seconds uses bag reception timestamps and breaks a
 hold when the drone leaves the supplied position or speed limits, or when
 position telemetry has a gap of more than 0.5 seconds. It records the measured
 duration and requested minimum separately; the scenario test owns the
-assertion. Topic summaries include sample count, first and last timestamps,
+assertion. Keep timed holds slightly longer than the requested minimum so bag
+sample boundaries do not shorten a measured five-second hold to 4.99 seconds.
+Topic summaries include sample count, first and last timestamps,
 and the largest observed gaps. Failsafe flag and navigation/arming changes
 include their timestamps. Contact intervals include their time from bag start
 and the most recent recorded status and position at each end. Battery readings
