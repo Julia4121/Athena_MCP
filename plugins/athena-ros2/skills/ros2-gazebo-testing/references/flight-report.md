@@ -10,6 +10,8 @@ post-failsafe manual-control samples. It reports observations and does not
 decide whether a scenario passed.
 The runner's compact summary includes the maximum first-contact speed measured
 for a landing-rail-to-floor interval when that telemetry is available.
+That number is diagnostic; compare the first near-ground contact with the
+scenario's speed limit and landed/disarmed evidence before deciding to rerun.
 
 For hover measurements, write a small JSON checkpoint file based on the
 requested scenario. Coordinates are launch-facing forward, right, and
