@@ -21,6 +21,9 @@ For hover measurements, write a small JSON checkpoint file based on the
 requested scenario. Coordinates are launch-facing forward, right, and
 height above the starting PX4 position, in metres. Tolerances and maximum
 speed are chosen for that feature; they are not fixed by Athena.
+The report uses the bag's first valid position for every checkpoint. In a bag
+with repeated flights, convert each flight's checkpoint to that shared report
+frame; keep flight commands relative to the current flight's launch position.
 
     {
       "checkpoints": [
