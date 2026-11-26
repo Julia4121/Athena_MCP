@@ -176,7 +176,9 @@ class FlightSession:
     }
     _manual_input_limit: ClassVar[float] = 0.5
     _manual_takeoff_ramp_seconds: ClassVar[float] = 1.0
-    _manual_takeoff_liftoff_m: ClassVar[float] = 0.15
+    # Keep the bounded takeoff input until the landing rails are clear; at
+    # 0.15 m, the normal Position stick demand can stall against floor contact.
+    _manual_takeoff_liftoff_m: ClassVar[float] = 0.5
     # PX4's state topic is slower than local position; bound loss without
     # requiring a new state sample for every fresh position update.
     _status_max_age_seconds: ClassVar[float] = 15.0
