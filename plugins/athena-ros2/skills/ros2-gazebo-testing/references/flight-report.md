@@ -66,6 +66,8 @@ position telemetry has a gap of more than 0.5 seconds. It records the measured
 duration and requested minimum separately; the scenario test owns the
 assertion. Keep timed holds slightly longer than the requested minimum so bag
 sample boundaries do not shorten a measured five-second hold to 4.99 seconds.
+After manual takeoff, allow the vehicle to settle inside the position and speed
+limits before counting the required first hover duration.
 Topic summaries include sample count, first and last timestamps,
 and the largest observed gaps. Failsafe flag and navigation/arming changes
 include their timestamps. Contact intervals include their time from bag start
