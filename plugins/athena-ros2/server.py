@@ -78,9 +78,9 @@ def build_world(
 @mcp.tool()
 def run_simulation_test(
     workspace_path: str,
-    drone_sdf: str,
     world_sdf: str,
     spawn_pose: SpawnPose,
+    drone_sdf: str | None = None,
     application_launch: ApplicationLaunch | None = None,
     test_argv: list[str] | None = None,
     timeout_seconds: int = config.TEST_TIMEOUT_SECONDS,
@@ -88,8 +88,13 @@ def run_simulation_test(
     px4_parameters: dict[str, int | float] | None = None,
     source_repository_path: str | None = None,
     disable_rendering_sensors: bool = False,
+    drone_model: config.DroneModel = "x500",
 ) -> dict[str, object]:
-    """Run a Codex-authored test with Gazebo, PX4, and ROS; return observed evidence."""
+    """Run a Gazebo, PX4, and ROS test and return observed evidence.
+
+    Supply drone_sdf for the default X500-compatible model, or select
+    drone_model="dev_drone" to use the bundled Dev model.
+    """
 
     return run_test(
         workspace_path,
@@ -103,6 +108,7 @@ def run_simulation_test(
         px4_parameters,
         source_repository_path,
         disable_rendering_sensors,
+        drone_model=drone_model,
     )
 
 

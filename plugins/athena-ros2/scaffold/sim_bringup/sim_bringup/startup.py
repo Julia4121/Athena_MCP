@@ -43,9 +43,14 @@ def _sensor_bridges(drone_sdf: Path) -> list[str]:
     }
     for sensor in root.findall(".//sensor"):
         topic = (sensor.findtext("topic") or "").strip()
-        mapping = SENSOR_BRIDGES.get((sensor.get("type") or "").lower())
+        sensor_type = (sensor.get("type") or "").lower()
+        mapping = SENSOR_BRIDGES.get(sensor_type)
         if topic and mapping:
             topics[topic] = mapping
+        if sensor_type == "camera":
+            camera_info_topic = (sensor.findtext("camera/camera_info_topic") or "").strip()
+            if camera_info_topic:
+                topics[camera_info_topic] = ("gz.msgs.CameraInfo", "sensor_msgs/msg/CameraInfo")
     return [f"{topic}@{ros_type}[{gz_type}" for topic, (gz_type, ros_type) in topics.items()]
 
 

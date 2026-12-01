@@ -1,0 +1,756 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sdf version="1.9">
+  <model name="drone">
+    <!--Model origin is 58 mm above the CAD landing plane.-->
+    <pose>0 0 0.058 0 0 0</pose>
+    <self_collide>false</self_collide>
+    <link name="base_link">
+      <!--Mass distribution estimated for a 1 kg ready-to-fly vehicle.-->
+      <inertial>
+        <pose>0 0 0.021875 0 0 0</pose>
+        <mass>0.96</mass>
+        <inertia>
+          <ixx>0.00658316</ixx>
+          <ixy>0</ixy>
+          <ixz>0</ixz>
+          <iyy>0.00505593</iyy>
+          <iyz>0</iyz>
+          <izz>0.01018784</izz>
+        </inertia>
+      </inertial>
+      <visual name="carbon_frame">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/frame.dae</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>1 1 1 1</ambient>
+          <diffuse>1 1 1 1</diffuse>
+          <pbr>
+            <metal>
+              <albedo_map>model://x500_base/materials/textures/CF.png</albedo_map>
+              <roughness>0.42</roughness>
+              <metalness>0</metalness>
+            </metal>
+          </pbr>
+        </material>
+      </visual>
+      <visual name="motor_housings">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/motor_housings.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.04 0.04 0.045 1</ambient>
+          <diffuse>0.04 0.04 0.045 1</diffuse>
+          <pbr>
+            <metal>
+              <roughness>0.36</roughness>
+              <metalness>0.12</metalness>
+            </metal>
+          </pbr>
+        </material>
+      </visual>
+      <visual name="pi_enclosure">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/pi_enclosure.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.9 0.9 0.9 1</ambient>
+          <diffuse>0.9 0.9 0.9 1</diffuse>
+          <pbr>
+            <metal>
+              <roughness>0.8</roughness>
+              <metalness>0</metalness>
+            </metal>
+          </pbr>
+        </material>
+      </visual>
+      <visual name="printed_mounts">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/printed_mounts.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.023 0.025 0.027 1</ambient>
+          <diffuse>0.023 0.025 0.027 1</diffuse>
+          <pbr>
+            <metal>
+              <roughness>0.85</roughness>
+              <metalness>0</metalness>
+            </metal>
+          </pbr>
+        </material>
+      </visual>
+      <!-- The inner holes shift outward slightly from the carbon plate to the top mount. -->
+      <visual name="top_mount_standoff_front_left">
+        <pose>0.040902 0.0282515 0.061 -0.0139391 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.002</radius>
+            <length>0.050205</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.034 0.036 0.04 1</ambient>
+          <diffuse>0.034 0.036 0.04 1</diffuse>
+        </material>
+      </visual>
+      <visual name="top_mount_standoff_front_right">
+        <pose>0.040902 -0.0282515 0.061 0.0139391 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.002</radius>
+            <length>0.050205</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.034 0.036 0.04 1</ambient>
+          <diffuse>0.034 0.036 0.04 1</diffuse>
+        </material>
+      </visual>
+      <visual name="top_mount_standoff_rear_left">
+        <pose>-0.024027 0.025983 0.061 -0.0106796 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.002</radius>
+            <length>0.050203</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.034 0.036 0.04 1</ambient>
+          <diffuse>0.034 0.036 0.04 1</diffuse>
+        </material>
+      </visual>
+      <visual name="top_mount_standoff_rear_right">
+        <pose>-0.024027 -0.025983 0.061 0.0106796 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.002</radius>
+            <length>0.050203</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.034 0.036 0.04 1</ambient>
+          <diffuse>0.034 0.036 0.04 1</diffuse>
+        </material>
+      </visual>
+      <visual name="top_mount_screw_front_left">
+        <pose>0.040902 0.0286 0.0916 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.00265</radius>
+            <length>0.0014</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.12 0.125 0.13 1</ambient>
+          <diffuse>0.12 0.125 0.13 1</diffuse>
+        </material>
+      </visual>
+      <visual name="top_mount_screw_front_right">
+        <pose>0.040902 -0.0286 0.0916 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.00265</radius>
+            <length>0.0014</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.12 0.125 0.13 1</ambient>
+          <diffuse>0.12 0.125 0.13 1</diffuse>
+        </material>
+      </visual>
+      <visual name="top_mount_screw_rear_left">
+        <pose>-0.024027 0.02625 0.0916 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.00265</radius>
+            <length>0.0014</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.12 0.125 0.13 1</ambient>
+          <diffuse>0.12 0.125 0.13 1</diffuse>
+        </material>
+      </visual>
+      <visual name="top_mount_screw_rear_right">
+        <pose>-0.024027 -0.02625 0.0916 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.00265</radius>
+            <length>0.0014</length>
+          </cylinder>
+        </geometry>
+        <material>
+          <ambient>0.12 0.125 0.13 1</ambient>
+          <diffuse>0.12 0.125 0.13 1</diffuse>
+        </material>
+      </visual>
+      <visual name="camera_mount">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/camera_mount.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.92 0.75 0.014 1</ambient>
+          <diffuse>0.92 0.75 0.014 1</diffuse>
+          <pbr>
+            <metal>
+              <roughness>0.8</roughness>
+              <metalness>0</metalness>
+            </metal>
+          </pbr>
+        </material>
+      </visual>
+      <visual name="camera">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/camera.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.018 0.019 0.021 1</ambient>
+          <diffuse>0.018 0.019 0.021 1</diffuse>
+          <pbr>
+            <metal>
+              <roughness>0.36</roughness>
+              <metalness>0</metalness>
+            </metal>
+          </pbr>
+        </material>
+      </visual>
+      <visual name="battery_pack">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/battery.dae</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>1 1 1 1</ambient>
+          <diffuse>1 1 1 1</diffuse>
+          <pbr>
+            <metal>
+              <albedo_map>model://dev_drone/materials/textures/battery.png</albedo_map>
+              <roughness>0.48</roughness>
+              <metalness>0</metalness>
+            </metal>
+          </pbr>
+        </material>
+      </visual>
+      <visual name="cad_airframe_details">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/airframe.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.26 0.29 0.33 1</ambient>
+          <diffuse>0.26 0.29 0.33 1</diffuse>
+        </material>
+      </visual>
+      <collision name="frame">
+        <pose>0.007 0 0.0145 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.234 0.298 0.045</size>
+          </box>
+        </geometry>
+      </collision>
+      <sensor name="base_link_frame_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>frame</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+      <collision name="center_stack">
+        <pose>0.025 0 0.0305 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.133 0.100 0.121</size>
+          </box>
+        </geometry>
+      </collision>
+      <sensor name="base_link_center_stack_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>center_stack</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+      <collision name="foot_0">
+        <pose>0.06808 -0.12505 -0.0305 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0104</radius>
+            <length>0.055</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <sensor name="base_link_foot_0_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>foot_0</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+      <collision name="foot_1">
+        <pose>-0.0681 0.11624 -0.0305 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0104</radius>
+            <length>0.055</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <sensor name="base_link_foot_1_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>foot_1</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+      <collision name="foot_2">
+        <pose>0.06808 0.12505 -0.0305 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0104</radius>
+            <length>0.055</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <sensor name="base_link_foot_2_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>foot_2</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+      <collision name="foot_3">
+        <pose>-0.0681 -0.11624 -0.0305 0 0 0</pose>
+        <geometry>
+          <cylinder>
+            <radius>0.0104</radius>
+            <length>0.055</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <sensor name="base_link_foot_3_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>foot_3</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+      <sensor name="imu_sensor" type="imu">
+        <pose>0 0 -0.007 0 0 0</pose>
+        <gz_frame_id>base_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>250</update_rate>
+        <topic>/world/environment/model/drone/link/base_link/sensor/imu_sensor/imu</topic>
+        <imu>
+          <angular_velocity>
+            <x>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.0008726646</stddev>
+              </noise>
+            </x>
+            <y>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.0008726646</stddev>
+              </noise>
+            </y>
+            <z>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.0008726646</stddev>
+              </noise>
+            </z>
+          </angular_velocity>
+          <linear_acceleration>
+            <x>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.00637</stddev>
+              </noise>
+            </x>
+            <y>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.00637</stddev>
+              </noise>
+            </y>
+            <z>
+              <noise type="gaussian">
+                <mean>0.0</mean>
+                <stddev>0.00686</stddev>
+              </noise>
+            </z>
+          </linear_acceleration>
+        </imu>
+      </sensor>
+      <sensor name="magnetometer_sensor" type="magnetometer">
+        <pose>0.023 0 -0.007 0 0 0</pose>
+        <gz_frame_id>base_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>100</update_rate>
+        <topic>/world/environment/model/drone/link/base_link/sensor/magnetometer_sensor/magnetometer</topic>
+        <magnetometer>
+          <x>
+            <noise type="gaussian">
+              <stddev>0.0001</stddev>
+            </noise>
+          </x>
+          <y>
+            <noise type="gaussian">
+              <stddev>0.0001</stddev>
+            </noise>
+          </y>
+          <z>
+            <noise type="gaussian">
+              <stddev>0.0001</stddev>
+            </noise>
+          </z>
+        </magnetometer>
+      </sensor>
+      <sensor name="air_pressure_sensor" type="air_pressure">
+        <pose>-0.015 0 -0.007 0 0 0</pose>
+        <gz_frame_id>base_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>50</update_rate>
+        <topic>/world/environment/model/drone/link/base_link/sensor/air_pressure_sensor/air_pressure</topic>
+        <air_pressure>
+          <pressure>
+            <noise type="gaussian">
+              <mean>0</mean>
+              <stddev>3</stddev>
+            </noise>
+          </pressure>
+        </air_pressure>
+      </sensor>
+      <sensor name="rgb-camera_sensor" type="camera">
+        <!-- The optical center sits just ahead of the CAD lens face. -->
+        <pose>0.122 -0.000105 0.0265 0 0 0</pose>
+        <gz_frame_id>base_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <topic>/rgb_camera/image</topic>
+        <camera>
+          <camera_info_topic>/rgb_camera/camera_info</camera_info_topic>
+          <horizontal_fov>1.0471975512</horizontal_fov>
+          <image>
+            <width>320</width>
+            <height>240</height>
+            <format>R8G8B8</format>
+            <anti_aliasing>0</anti_aliasing>
+          </image>
+          <clip>
+            <near>0.05</near>
+            <far>100</far>
+          </clip>
+        </camera>
+      </sensor>
+      <sensor name="navsat_sensor" type="navsat">
+        <pose>0 0 0.08 0 0 0</pose>
+        <gz_frame_id>base_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>30</update_rate>
+        <topic>/world/environment/model/drone/link/base_link/sensor/navsat_sensor/navsat</topic>
+      </sensor>
+    </link>
+    <link name="rotor_0">
+      <pose>0.092049 -0.126569 0.0328 0 0 0</pose>
+      <inertial>
+        <mass>0.010</mass>
+        <inertia>
+          <ixx>1.452e-5</ixx>
+          <ixy>0</ixy>
+          <ixz>0</ixz>
+          <iyy>1.452e-5</iyy>
+          <iyz>0</iyz>
+          <izz>2.903e-5</izz>
+        </inertia>
+      </inertial>
+      <visual name="propeller">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/propeller_3n_ccw.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.024 0.025 0.027 1</ambient>
+          <diffuse>0.024 0.025 0.027 1</diffuse>
+        </material>
+      </visual>
+      <collision name="propeller_disk">
+        <geometry>
+          <cylinder>
+            <radius>0.0762</radius>
+            <length>0.0092</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <sensor name="rotor_0_propeller_disk_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>propeller_disk</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+    </link>
+    <joint name="rotor_0_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_0</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit>
+          <lower>-1e+16</lower>
+          <upper>1e+16</upper>
+        </limit>
+      </axis>
+    </joint>
+    <link name="rotor_1">
+      <pose>-0.092049 0.114722 0.0328 0 0 0</pose>
+      <inertial>
+        <mass>0.010</mass>
+        <inertia>
+          <ixx>1.452e-5</ixx>
+          <ixy>0</ixy>
+          <ixz>0</ixz>
+          <iyy>1.452e-5</iyy>
+          <iyz>0</iyz>
+          <izz>2.903e-5</izz>
+        </inertia>
+      </inertial>
+      <visual name="propeller">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/propeller_3n_ccw.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.024 0.025 0.027 1</ambient>
+          <diffuse>0.024 0.025 0.027 1</diffuse>
+        </material>
+      </visual>
+      <collision name="propeller_disk">
+        <geometry>
+          <cylinder>
+            <radius>0.0762</radius>
+            <length>0.0092</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <sensor name="rotor_1_propeller_disk_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>propeller_disk</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+    </link>
+    <joint name="rotor_1_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_1</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit>
+          <lower>-1e+16</lower>
+          <upper>1e+16</upper>
+        </limit>
+      </axis>
+    </joint>
+    <link name="rotor_2">
+      <pose>0.092049 0.126569 0.0328 0 0 0</pose>
+      <inertial>
+        <mass>0.010</mass>
+        <inertia>
+          <ixx>1.452e-5</ixx>
+          <ixy>0</ixy>
+          <ixz>0</ixz>
+          <iyy>1.452e-5</iyy>
+          <iyz>0</iyz>
+          <izz>2.903e-5</izz>
+        </inertia>
+      </inertial>
+      <visual name="propeller">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/propeller_3n_cw.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.024 0.025 0.027 1</ambient>
+          <diffuse>0.024 0.025 0.027 1</diffuse>
+        </material>
+      </visual>
+      <collision name="propeller_disk">
+        <geometry>
+          <cylinder>
+            <radius>0.0762</radius>
+            <length>0.0092</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <sensor name="rotor_2_propeller_disk_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>propeller_disk</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+    </link>
+    <joint name="rotor_2_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_2</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit>
+          <lower>-1e+16</lower>
+          <upper>1e+16</upper>
+        </limit>
+      </axis>
+    </joint>
+    <link name="rotor_3">
+      <pose>-0.092049 -0.114722 0.0328 0 0 0</pose>
+      <inertial>
+        <mass>0.010</mass>
+        <inertia>
+          <ixx>1.452e-5</ixx>
+          <ixy>0</ixy>
+          <ixz>0</ixz>
+          <iyy>1.452e-5</iyy>
+          <iyz>0</iyz>
+          <izz>2.903e-5</izz>
+        </inertia>
+      </inertial>
+      <visual name="propeller">
+        <geometry>
+          <mesh>
+            <uri>model://dev_drone/meshes/propeller_3n_cw.stl</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <ambient>0.024 0.025 0.027 1</ambient>
+          <diffuse>0.024 0.025 0.027 1</diffuse>
+        </material>
+      </visual>
+      <collision name="propeller_disk">
+        <geometry>
+          <cylinder>
+            <radius>0.0762</radius>
+            <length>0.0092</length>
+          </cylinder>
+        </geometry>
+      </collision>
+      <sensor name="rotor_3_propeller_disk_contact_sensor" type="contact">
+        <always_on>1</always_on>
+        <topic>/drone/contact</topic>
+        <contact>
+          <collision>propeller_disk</collision>
+          <topic>/drone/contact</topic>
+        </contact>
+      </sensor>
+    </link>
+    <joint name="rotor_3_joint" type="revolute">
+      <parent>base_link</parent>
+      <child>rotor_3</child>
+      <axis>
+        <xyz>0 0 1</xyz>
+        <limit>
+          <lower>-1e+16</lower>
+          <upper>1e+16</upper>
+        </limit>
+      </axis>
+    </joint>
+    <!--Static 1900 KV / 3N06x45SB4 bench fit at 15 V.-->
+    <plugin filename="gz-sim-multicopter-motor-model-system" name="gz::sim::systems::MulticopterMotorModel">
+      <jointName>rotor_0_joint</jointName>
+      <linkName>rotor_0</linkName>
+      <turningDirection>ccw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.025</timeConstantDown>
+      <maxRotVelocity>2105</maxRotVelocity>
+      <motorConstant>3.73466858e-06</motorConstant>
+      <momentConstant>0.01367004</momentConstant>
+      <commandSubTopic>command/motor_speed</commandSubTopic>
+      <motorNumber>0</motorNumber>
+      <rotorDragCoefficient>8.06428e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+      <motorType>velocity</motorType>
+    </plugin>
+    <plugin filename="gz-sim-multicopter-motor-model-system" name="gz::sim::systems::MulticopterMotorModel">
+      <jointName>rotor_1_joint</jointName>
+      <linkName>rotor_1</linkName>
+      <turningDirection>ccw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.025</timeConstantDown>
+      <maxRotVelocity>2105</maxRotVelocity>
+      <motorConstant>3.73466858e-06</motorConstant>
+      <momentConstant>0.01367004</momentConstant>
+      <commandSubTopic>command/motor_speed</commandSubTopic>
+      <motorNumber>1</motorNumber>
+      <rotorDragCoefficient>8.06428e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+      <motorType>velocity</motorType>
+    </plugin>
+    <plugin filename="gz-sim-multicopter-motor-model-system" name="gz::sim::systems::MulticopterMotorModel">
+      <jointName>rotor_2_joint</jointName>
+      <linkName>rotor_2</linkName>
+      <turningDirection>cw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.025</timeConstantDown>
+      <maxRotVelocity>2105</maxRotVelocity>
+      <motorConstant>3.73466858e-06</motorConstant>
+      <momentConstant>0.01367004</momentConstant>
+      <commandSubTopic>command/motor_speed</commandSubTopic>
+      <motorNumber>2</motorNumber>
+      <rotorDragCoefficient>8.06428e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+      <motorType>velocity</motorType>
+    </plugin>
+    <plugin filename="gz-sim-multicopter-motor-model-system" name="gz::sim::systems::MulticopterMotorModel">
+      <jointName>rotor_3_joint</jointName>
+      <linkName>rotor_3</linkName>
+      <turningDirection>cw</turningDirection>
+      <timeConstantUp>0.0125</timeConstantUp>
+      <timeConstantDown>0.025</timeConstantDown>
+      <maxRotVelocity>2105</maxRotVelocity>
+      <motorConstant>3.73466858e-06</motorConstant>
+      <momentConstant>0.01367004</momentConstant>
+      <commandSubTopic>command/motor_speed</commandSubTopic>
+      <motorNumber>3</motorNumber>
+      <rotorDragCoefficient>8.06428e-05</rotorDragCoefficient>
+      <rollingMomentCoefficient>1e-06</rollingMomentCoefficient>
+      <rotorVelocitySlowdownSim>10</rotorVelocitySlowdownSim>
+      <motorType>velocity</motorType>
+    </plugin>
+    <plugin filename="gz-sim-pose-publisher-system" name="gz::sim::systems::PosePublisher">
+      <publish_model_pose>true</publish_model_pose>
+      <use_pose_vector_msg>true</use_pose_vector_msg>
+      <update_frequency>50</update_frequency>
+      <topic>/world/environment/pose/info</topic>
+    </plugin>
+  </model>
+</sdf>

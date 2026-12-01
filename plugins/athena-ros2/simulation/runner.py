@@ -310,11 +310,23 @@ def _nonvisual_sdfs(drone: Path, world: Path, run_dir: Path) -> tuple[Path, Path
     return effective_drone, effective_world
 
 
+def _resolve_drone_sdf(drone_model: config.DroneModel, drone_sdf: str | None) -> Path:
+    if drone_model == "x500":
+        if not drone_sdf:
+            raise ValueError("drone_sdf is required for the X500-compatible model.")
+        return Path(drone_sdf).expanduser().resolve()
+    if drone_model == "dev_drone":
+        if drone_sdf is not None:
+            raise ValueError("Omit drone_sdf when selecting drone_model='dev_drone'.")
+        return config.DEV_DRONE_SDF
+    raise ValueError(f"Unsupported drone_model {drone_model!r}. Choose 'x500' or 'dev_drone'.")
+
+
 def _preflight(workspace: Path, drone: Path, world: Path, timeout_seconds: int) -> None:
     if not workspace.is_dir() or not (workspace / "install/setup.bash").is_file():
         raise ValueError("Build the ROS workspace with colcon first; install/setup.bash is required.")
     if not drone.is_file() or not world.is_file():
-        raise ValueError("Both drone_sdf and world_sdf must be existing files in this container.")
+        raise ValueError("The selected drone SDF and world_sdf must be existing files in this container.")
     if not 1 <= timeout_seconds <= config.MAX_TEST_TIMEOUT_SECONDS:
         raise ValueError(f"timeout_seconds must be between 1 and {config.MAX_TEST_TIMEOUT_SECONDS}.")
     try:
@@ -323,7 +335,7 @@ def _preflight(workspace: Path, drone: Path, world: Path, timeout_seconds: int) 
     except ET.ParseError as exc:
         raise ValueError(f"Unable to parse simulation SDF: {exc}") from exc
     if drone_model is None or drone_model.get("name") != "drone":
-        raise ValueError("The X500-compatible drone SDF needs a model named 'drone'.")
+        raise ValueError("The PX4 drone SDF needs a model named 'drone'.")
     if world_element is None or world_element.get("name") != "environment":
         raise ValueError("The room SDF needs a world named 'environment'.")
     motor_plugins = [
@@ -332,11 +344,11 @@ def _preflight(workspace: Path, drone: Path, world: Path, timeout_seconds: int) 
         if item.get("filename") == "gz-sim-multicopter-motor-model-system"
     ]
     if len(motor_plugins) != 4:
-        raise ValueError("PX4 X500 requires four Gazebo motor model plugins in the drone SDF.")
+        raise ValueError("The PX4 quadrotor requires four Gazebo motor model plugins in the drone SDF.")
     sensor_types = {(sensor.get("type") or "").lower() for sensor in drone_model.findall(".//sensor")}
     missing = {"imu", "magnetometer", "air_pressure"} - sensor_types
     if missing:
-        raise ValueError("The X500 drone SDF is missing PX4 sensors: " + ", ".join(sorted(missing)))
+        raise ValueError("The drone SDF is missing PX4 sensors: " + ", ".join(sorted(missing)))
 
 
 def _validate_px4_parameters(values: dict[str, int | float] | None) -> dict[str, int | float]:
@@ -384,12 +396,16 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
             "final_nav_state", "final_arming_state", "final_landed",
         )}
         summary["contact_count"] = len(report.get("contacts", []))
+        gear_collisions = (
+            {"foot_0", "foot_1", "foot_2", "foot_3"}
+            if result.get("inputs", {}).get("drone_model") == "dev_drone"
+            else {"base_link_collision_3", "base_link_collision_4"}
+        )
         gear_floor_speeds = []
         for contact in report.get("contacts", []):
             pair = (contact.get("collision_a", ""), contact.get("collision_b", ""))
             if not (any("floor_collision" in name for name in pair)
-                    and any("base_link_collision_3" in name or "base_link_collision_4" in name
-                            for name in pair)):
+                    and any(name.rsplit("::", 1)[-1] in gear_collisions for name in pair)):
                 continue
             position = (contact.get("time_context") or {}).get("position_at_start") or {}
             speed = position.get("speed_m_s")
@@ -460,7 +476,7 @@ def _require_application_in_source(source_repository_path: str, package: str) ->
 
 def run_test(
     workspace_path: str,
-    drone_sdf: str,
+    drone_sdf: str | None,
     world_sdf: str,
     spawn_pose: SpawnPose,
     application_launch: ApplicationLaunch | None,
@@ -470,11 +486,12 @@ def run_test(
     px4_parameters: dict[str, int | float] | None = None,
     source_repository_path: str | None = None,
     disable_rendering_sensors: bool = False,
+    *,
+    drone_model: config.DroneModel = "x500",
 ) -> dict[str, object]:
     """Return observed execution facts and artifacts, without a causal verdict."""
 
     workspace = Path(workspace_path).expanduser().resolve()
-    drone = Path(drone_sdf).expanduser().resolve()
     world = Path(world_sdf).expanduser().resolve()
     if not workspace.is_dir():
         raise ValueError("workspace_path must be an existing directory in this container.")
@@ -515,7 +532,10 @@ def run_test(
             raise ValueError("test_argv must be a non-empty list of command arguments.")
         if record_topics and any(not topic.startswith("/") for topic in record_topics):
             raise ValueError("record_topics must contain absolute ROS topic names.")
+        drone = _resolve_drone_sdf(drone_model, drone_sdf)
         parameters = _validate_px4_parameters(px4_parameters)
+        if drone_model == "dev_drone":
+            parameters = {**config.DEV_DRONE_PX4_PARAMETERS, **parameters}
         _preflight(workspace, drone, world, timeout_seconds)
         result["source_revision"] = _source_revision(workspace, source_repository_path)
         if source_repository_path is not None and application_launch is not None:
@@ -544,6 +564,7 @@ def run_test(
         if disable_rendering_sensors:
             result["artifacts"]["effective_world_sdf"] = str(effective_world)
         result["inputs"] = {
+            "drone_model": drone_model,
             "drone_sdf": str(drone),
             "drone_sha256": _sha256(drone),
             "world_sdf": str(world),

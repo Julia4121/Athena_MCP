@@ -6,4 +6,6 @@ The Office Chair's original geometry is by **zhixson** and is licensed under [CC
 
 The `x500_base` resources come from the PX4 model already used by the drone configurator. Its original `LICENSE` file is included in `models/x500_base/`.
 
+The `dev_drone` SDF and assets come from the `sim_agent` Dev quadrotor model. The bundled license is in `models/dev_drone/LICENSE`. The Dev frame uses the carbon-fiber texture from `x500_base`.
+
 The floor, wall, and brick textures preserve the configurator's room appearance. The model and texture files are bundled solely to resolve local `model://` references during offline tests; no network model download is required.

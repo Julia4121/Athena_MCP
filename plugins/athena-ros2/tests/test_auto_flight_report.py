@@ -20,7 +20,13 @@ def test_runner_sources_available_px4_message_underlay(monkeypatch, tmp_path: Pa
     ]
 
 
-def test_auto_report_returns_compact_summary(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(("drone_model", "gear", "body"), [
+    ("x500", ("base_link_collision_3", "base_link_collision_4"), "base_link_collision_0"),
+    ("dev_drone", ("foot_0", "foot_3"), "frame"),
+])
+def test_auto_report_returns_compact_summary(
+    monkeypatch, tmp_path: Path, drone_model: str, gear: tuple[str, str], body: str,
+) -> None:
     (tmp_path / "scenario_events.jsonl").write_text("", encoding="utf-8")
 
     def generate(command, **_kwargs):
@@ -29,16 +35,16 @@ def test_auto_report_returns_compact_summary(monkeypatch, tmp_path: Path) -> Non
             "position_samples": 40, "status_samples": 5, "failsafe_observed": True,
             "final_nav_state": 18, "final_arming_state": 1, "final_landed": True,
             "contacts": [
-                {"collision_a": "drone::base_link::base_link_collision_3",
+                {"collision_a": f"drone::base_link::{gear[0]}",
                  "collision_b": "room::room_link::floor_collision",
                  "time_context": {"position_at_start": {"speed_m_s": 0.72}}},
-                {"collision_a": "drone::base_link::base_link_collision_4",
+                {"collision_a": f"drone::base_link::{gear[1]}",
                  "collision_b": "room::room_link::floor_collision",
                  "time_context": {"position_at_start": {"speed_m_s": 0.83}}},
-                {"collision_a": "drone::base_link::base_link_collision_0",
+                {"collision_a": f"drone::base_link::{body}",
                  "collision_b": "room::room_link::floor_collision",
                  "time_context": {"position_at_start": {"speed_m_s": 2.5}}},
-                {"collision_a": "drone::base_link::base_link_collision_3",
+                {"collision_a": f"drone::base_link::{gear[0]}",
                  "collision_b": "room::room_link::floor_collision",
                  "time_context": {"position_at_start": None}},
             ], "battery": {
@@ -48,7 +54,7 @@ def test_auto_report_returns_compact_summary(monkeypatch, tmp_path: Path) -> Non
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(runner.subprocess, "run", generate)
-    result = {"artifacts": {}, "diagnostics": []}
+    result = {"artifacts": {}, "diagnostics": [], "inputs": {"drone_model": drone_model}}
     runner._generate_flight_report(tmp_path, {}, result)
     assert result["artifacts"]["flight_report"] == str(tmp_path / "flight_report.json")
     assert result["flight_report"]["summary"]["battery_first_remaining"] == {

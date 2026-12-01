@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from scaffold.sim_bringup.sim_bringup.startup import _sensor_bridges
 from simulation import runner
+from simulation.config import DEV_DRONE_SDF, MODEL_ROOT
 
 DRONE_SDF = """<sdf version="1.6"><model name="drone"><link name="base">
 <collision name="body"><geometry><box><size>1 1 1</size></box></geometry></collision>
@@ -75,9 +78,57 @@ def test_nonvisual_removes_world_sensor_system_when_drone_does_not_own_it(tmp_pa
     )
 
 
-@pytest.mark.parametrize("separate_application", [False, True])
+def test_bundled_dev_assets_resolve_after_nonvisual_preparation(tmp_path: Path) -> None:
+    _, world = _assets(tmp_path)
+    install = tmp_path / "install"
+    install.mkdir()
+    (install / "setup.bash").touch()
+    runner._preflight(tmp_path, DEV_DRONE_SDF, world, 10)
+
+    prepared, _ = runner._nonvisual_sdfs(DEV_DRONE_SDF, world, tmp_path)
+    original = ET.parse(DEV_DRONE_SDF).getroot()
+    nonvisual = ET.parse(prepared).getroot()
+    asset_urls = [
+        url for root in (original, nonvisual) for element in root.iter()
+        if element.tag in {"uri", "albedo_map"}
+        if (url := (element.text or "").strip()).startswith("model://")
+    ]
+    assert asset_urls
+    assert all((MODEL_ROOT / url.removeprefix("model://")).is_file() for url in asset_urls)
+    assert runner.contact_topics(prepared) == ["/drone/contact"]
+    assert runner._collision_geometry(original) == runner._collision_geometry(nonvisual)
+
+    camera_bridges = {
+        "/rgb_camera/image@sensor_msgs/msg/Image[gz.msgs.Image",
+        "/rgb_camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
+    }
+    assert camera_bridges <= set(_sensor_bridges(DEV_DRONE_SDF))
+    assert camera_bridges.isdisjoint(_sensor_bridges(prepared))
+
+
+@pytest.mark.parametrize(("drone_model", "drone_sdf", "message"), [
+    ("x500", None, "drone_sdf is required"),
+    ("dev_drone", "custom.sdf", "Omit drone_sdf"),
+    ("unknown", None, "Unsupported drone_model"),
+])
+def test_model_selection_errors_are_preflight_diagnostics(
+    tmp_path: Path, drone_model: str, drone_sdf: str | None, message: str,
+) -> None:
+    result = runner.run_test(
+        str(tmp_path), drone_sdf, str(tmp_path / "world.sdf"),
+        runner.SpawnPose(x_m=0, y_m=0, z_m=0), None, ["true"],
+        drone_model=drone_model,
+    )
+    assert result["last_phase"] == "preflight"
+    assert message in result["failure_summary"]["reason"]
+    assert not result["process_exit_codes"]
+
+
+@pytest.mark.parametrize(("separate_application", "use_dev_drone"), [
+    (False, False), (True, False), (False, True),
+])
 def test_runner_can_use_test_owned_or_separate_application(
-    monkeypatch, tmp_path: Path, separate_application: bool,
+    monkeypatch, tmp_path: Path, separate_application: bool, use_dev_drone: bool,
 ) -> None:
     drone, world = _assets(tmp_path)
     workspace = tmp_path / "workspace"
@@ -131,11 +182,15 @@ def test_runner_can_use_test_owned_or_separate_application(
         runner.ApplicationLaunch(package="demo", file="demo.launch.py")
         if separate_application else None
     )
+    model_inputs = (
+        {"drone_model": "dev_drone", "px4_parameters": {"MPC_THR_HOVER": 0.35}}
+        if use_dev_drone else {}
+    )
 
     result = runner.run_test(
-        str(workspace), str(drone), str(world),
+        str(workspace), None if use_dev_drone else str(drone), str(world),
         runner.SpawnPose(x_m=0, y_m=0, z_m=0), launch,
-        ["python3", "mission.py"], disable_rendering_sensors=True,
+        ["python3", "mission.py"], disable_rendering_sensors=True, **model_inputs,
     )
 
     assert result["test_exit_code"] == (0 if separate_application else 1)
@@ -145,7 +200,21 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert Path(result["artifacts"]["effective_world_sdf"]).is_file()
     assert result["phase_seconds"]["test"] >= 0
     assert result["phase_seconds"]["finalization"] >= 0
-    assert any(command[:3] == ["ros2", "launch", "sim_bringup"] for command in started)
+    bringup = next(command for command in started if command[:3] == ["ros2", "launch", "sim_bringup"])
+    parameter_arg = next(arg for arg in bringup if arg.startswith("px4_parameters:="))
+    launch_parameters = json.loads(parameter_arg.removeprefix("px4_parameters:="))
+    assert result["inputs"]["px4_parameters"] == launch_parameters
+    if use_dev_drone:
+        assert result["inputs"]["drone_model"] == "dev_drone"
+        assert result["inputs"]["drone_sdf"] == str(DEV_DRONE_SDF)
+        assert result["inputs"]["drone_sha256"] == runner._sha256(DEV_DRONE_SDF)
+        assert launch_parameters["CA_ROTOR0_PY"] == 0.126569
+        assert launch_parameters["SIM_GZ_EC_MAX4"] == 2105
+        assert launch_parameters["MPC_THR_HOVER"] == 0.35
+    else:
+        assert result["inputs"]["drone_model"] == "x500"
+        assert result["inputs"]["drone_sdf"] == str(drone)
+        assert launch_parameters == {}
     assert any(command[0] == "python3" for command in started)
     assert any(command[:3] == ["ros2", "launch", "demo"] for command in started) == separate_application
     assert any("--packages-up-to" in command for command in commands) == separate_application
