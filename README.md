@@ -16,7 +16,9 @@ Restart Codex after installation. The plugin has two MCP entries:
 - `athena-ros2` starts inside `drone-development`. `dev_exec` runs arbitrary ROS build and debugging commands in that container. `build_world` and `run_simulation_test` run Gazebo, PX4 SITL, and ROS there and store evidence under `/home/ws/agent/athena/simulation/`.
 - `athena-aaa` runs on the laptop host. `deploy_onboard`, `check_onboard`, `prepare_aaa`, and `run_aaa_test` start inspectable jobs; `aaa_status` reads their progress and artifacts. The physical flight path uses the maintained `drone_platform` launcher and Atlas runner/dashboard.
 
-The [ROS development skill](plugins/athena-ros2/skills/ros2-development/SKILL.md), [simulation skill](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md), and [AAA skill](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md) guide the full sequence. The repository helper keeps `sim_bringup` and `atlas_bringup` in `athena_NN`, while new feature packages follow the workspace's Git layout. The current workspace uses a separate, properly named repository for a new feature package.
+Use the [Athena planning skill](plugins/athena-ros2/skills/athena-planning/SKILL.md) to discuss feasibility, sensor requirements, success criteria, and test coverage before implementation.
+
+The [ROS development skill](plugins/athena-ros2/skills/ros2-development/SKILL.md), [simulation skill](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md), and [AAA skill](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md) guide implementation and testing. The repository helper keeps `sim_bringup` and `atlas_bringup` in `athena_NN`, while new feature packages follow the workspace's Git layout. The current workspace uses a separate, properly named repository for a new feature package.
 
 ## Simulation behavior
 
@@ -34,15 +36,6 @@ stationary Offboard heartbeat package as a launch and control reference.
 The copied `sim_bringup.test_support` module provides PX4 topic discovery, message waits, command acknowledgements, a pausable control-message stream, an external battery feed, and structured fault step events. `sim_bringup.flight` adds a synchronous `FlightSession` for scenario-owned flight: arm, switch among Offboard, Position, Altitude, and Stabilized, take off, reach a pose, follow a continuous geometric path, turn, hover, and land. `goto` settles at one pose; `follow_path` moves through two or more poses without stopping at each point. Scenario scripts generate their own paths and assert the observed behavior.
 
 The runner builds the workspace's `athena_NN/sim_bringup` source into an isolated install for each run. Existing workspace copies of `sim_bringup` are not overwritten by the plugin installer; update those copies to use the new helper. An acknowledgement confirms receipt, so tests should check the resulting vehicle state and motion. The input SDFs stay unchanged; the runner writes prepared copies when it resolves duplicate Sensors systems or removes rendering sensors for a nonvisual test. Tests should use `/clock` and check PX4 timestamp semantics. The plugin bundles resource models for SDFs produced by the self-hosted configurator; see [model attribution](plugins/athena-ros2/THIRD_PARTY_MODELS.md).
-
-The separate `sim_evaluation_pipeline` project can compare Athena against `sim_agent` and plain Codex using recorded bags, contacts, and PX4 logs. It snapshots a clean Athena revision for each batch. In that benchmark, Codex and the Athena simulation MCP server run directly inside the simulator container. The AAA server, AAA skill, and `dev_exec` tool are disabled; the bundled `sim_bringup` source is copied into each Athena case workspace. Set `SIM_EVAL_ATHENA_PROJECT` if this checkout is not beside the pipeline. The benchmark also needs the `sim_agent` Python environment, Codex CLI and Code Mode host, and Docker access on the host. From `sim_evaluation_pipeline`:
-
-```bash
-../sim_agent/.venv/bin/python run_batch.py --case 11
-../sim_agent/.venv/bin/python run_batch.py --case 11 --runner codex-athena
-```
-
-The first command runs `sim_agent`, `codex`, and `codex-athena` in that order. Results and pinned source and image records are saved under `~/Projects/storage/sim_eval_artifacts/run_XX/`. The shared scorer checks recorded flight telemetry, world geometry, the drone model, and gear-to-floor contact using collision names and times; it does not use runner-specific contact labels.
 
 ## Local checks
 
