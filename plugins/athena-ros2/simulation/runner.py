@@ -594,7 +594,7 @@ def run_test(
             result["artifacts"]["application_build_log"] = str(application_build_log)
             if application_build.returncode:
                 raise RuntimeError(f"Application colcon build exited {application_build.returncode}; see application_build.log.")
-        base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
+            base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
         px4_msgs = subprocess.run(
             ["ros2", "pkg", "prefix", "px4_msgs"], env=base_env,
             capture_output=True, text=True, timeout=10, check=False,

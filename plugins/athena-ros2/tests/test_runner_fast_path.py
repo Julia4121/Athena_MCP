@@ -137,7 +137,8 @@ def test_runner_can_use_test_owned_or_separate_application(
     monkeypatch.setattr(runner, "SIMULATION_LOCK_PATH", lock)
     monkeypatch.setattr(runner, "_preflight", lambda *_args: None)
     monkeypatch.setattr(runner, "_source_revision", lambda *_args: None)
-    monkeypatch.setattr(runner, "_source_env", lambda *_args: {})
+    source_env = Mock(side_effect=lambda *_args: {})
+    monkeypatch.setattr(runner, "_source_env", source_env)
     monkeypatch.setattr(runner, "_sim_bringup_source", lambda *_args: workspace / "src/sim_bringup")
     monkeypatch.setattr(runner, "_read_status", lambda *_args: {"phase": "ready"})
     monkeypatch.setattr(runner, "_cleanup_bringup_children", lambda *_args: {})
@@ -154,6 +155,8 @@ def test_runner_can_use_test_owned_or_separate_application(
     commands: list[list[str]] = []
 
     def run_command(command, **_kwargs):
+        application_build = "--packages-up-to" in command
+        assert source_env.call_count == (2 if separate_application and not application_build else 1)
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, stdout="/tmp/px4_msgs", stderr="")
 
@@ -218,5 +221,6 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert any(command[0] == "python3" for command in started)
     assert any(command[:3] == ["ros2", "launch", "demo"] for command in started) == separate_application
     assert any("--packages-up-to" in command for command in commands) == separate_application
+    assert source_env.call_count == (3 if separate_application else 2)
     assert validate_application.called == separate_application
     assert ("application_launch" in result["phase_seconds"]) == separate_application
