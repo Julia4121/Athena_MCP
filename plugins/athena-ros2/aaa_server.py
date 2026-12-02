@@ -58,11 +58,14 @@ def run_aaa_test(
     bench_job_id: str,
     prepare_job_id: str,
     scenario_id: str,
-    pi_package: str,
-    pi_launch_file: str,
+    pi_package: str | None = None,
+    pi_launch_file: str | None = None,
     pi_launch_arguments: list[str] | None = None,
 ) -> dict[str, str]:
-    """Run a feature-specific Atlas scenario with fresh operator approval."""
+    """Run an Atlas scenario with the bench-checked launch and fresh operator approval.
+
+    Optional Pi launch inputs must match the bench check when supplied.
+    """
 
     return start_job(
         "flight",
@@ -73,7 +76,7 @@ def run_aaa_test(
             "scenario_id": scenario_id,
             "pi_package": pi_package,
             "pi_launch_file": pi_launch_file,
-            "pi_launch_arguments": pi_launch_arguments or [],
+            "pi_launch_arguments": pi_launch_arguments,
         },
     )
 

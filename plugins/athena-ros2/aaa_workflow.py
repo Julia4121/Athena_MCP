@@ -266,13 +266,13 @@ def _container_path(settings: Settings, host_path: Path) -> str:
     return str(Path("/home/ws") / host_path.resolve().relative_to(settings.workspace))
 
 
-def _docker_ros(settings: Settings, arguments: list[str], *, detached: bool = False) -> list[str]:
+def _docker_ros(settings: Settings, arguments: list[str]) -> list[str]:
     shell = (
         "source /opt/ros/jazzy/setup.bash && "
         "source /home/ws/install/setup.bash && exec " + shlex.join(arguments)
     )
     return [
-        "docker", "exec", *(["-d"] if detached else []),
+        "docker", "exec",
         "--user", f"{os.getuid()}:{os.getgid()}",
         "--workdir", "/home/ws", "drone-aaa", "bash", "-lc", shell,
     ]
@@ -506,7 +506,8 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     bench_job = read_job(request["bench_job_id"])
     if bench_job.get("kind") != "bench" or bench_job.get("state") != "succeeded":
         raise ValueError("bench_job_id must identify a successful propellers-off Pi check")
-    if bench_job["result"]["deploy_job_id"] != request["deploy_job_id"]:
+    bench = bench_job["result"]
+    if bench["deploy_job_id"] != request["deploy_job_id"]:
         raise ValueError("The Pi check belongs to another deployment")
     prepare_job = read_job(request["prepare_job_id"])
     if prepare_job.get("kind") != "prepare" or prepare_job.get("state") != "succeeded":
@@ -524,6 +525,19 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     deployed = deploy_job["result"]
     if scenario.get("feature_package") != deployed["package_name"]:
         raise ValueError("AAA scenario must identify the deployed feature_package")
+    package = bench["package_name"]
+    launch_file = bench["pi_launch_file"]
+    launch_arguments = bench["pi_launch_arguments"]
+    if package != deployed["package_name"] or bench["source_sha"] != deployed["source_sha"]:
+        raise ValueError("The Pi check differs from the deployed package or source commit")
+    for field, checked_value in (
+        ("pi_package", package),
+        ("pi_launch_file", launch_file),
+        ("pi_launch_arguments", launch_arguments),
+    ):
+        supplied_value = request.get(field)
+        if supplied_value is not None and supplied_value != checked_value:
+            raise ValueError(f"{field} differs from the verified propellers-off Pi check")
     _run(_docker_ros(settings, [
         "python3", "-c",
         "import importlib; importlib.import_module(" + repr("atlas_bringup.scenarios." + scenario_id) + ")",
@@ -537,28 +551,14 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     _pi_disarmed(settings, AAA_PI)
     pid: int | None = None
     remote_log: str | None = None
-    package = request.get("pi_package", "")
-    launch_file = request.get("pi_launch_file", "")
-    if not package or not launch_file:
-        raise ValueError("Specify the checked Pi package and launch file")
-    if package and package != deploy_job["result"]["package_name"]:
-        raise ValueError("Pi test launch package differs from the deployed package")
-    if (
-        package != bench_job["result"]["package_name"]
-        or launch_file != bench_job["result"]["pi_launch_file"]
-        or request.get("pi_launch_arguments", []) != bench_job["result"]["pi_launch_arguments"]
-        or bench_job["result"]["source_sha"] != pi_sha
-    ):
-        raise ValueError("Flight launch differs from the verified propellers-off Pi check")
     artifact = job_dir / "flight"
     artifact.mkdir()
     result: dict = {}
     runner_error: str | None = None
     try:
-        if package:
-            pid, remote_log = _start_pi_launch(run_id, package, launch_file, request.get("pi_launch_arguments", []))
-            _pi_disarmed(settings, AAA_PI)
-            _ssh(AAA_PI, f"kill -0 -- -{pid}")
+        pid, remote_log = _start_pi_launch(run_id, package, launch_file, launch_arguments)
+        _pi_disarmed(settings, AAA_PI)
+        _ssh(AAA_PI, f"kill -0 -- -{pid}")
         command = _docker_ros(settings, [
             "ros2", "run", "atlas_bringup", "atlas-scenario-runner",
             "--manifest", _container_path(settings, manifest),

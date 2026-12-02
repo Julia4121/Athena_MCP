@@ -107,7 +107,7 @@ class AAAWorkflowTests(unittest.TestCase):
             "scenario_id": "test-hover",
             "pi_package": "new_sensor",
             "pi_launch_file": "test.launch.py",
-            "pi_launch_arguments": [],
+            "pi_launch_arguments": ["scenario:=aaa"],
         }
         self.runner_result = {
             "status": status,
@@ -128,7 +128,7 @@ class AAAWorkflowTests(unittest.TestCase):
         if job_id == "b" * 32:
             return {"kind": "bench", "state": "succeeded", "result": {
                 "deploy_job_id": "d" * 32, "package_name": "new_sensor",
-                "pi_launch_file": "test.launch.py", "pi_launch_arguments": [],
+                "pi_launch_file": "test.launch.py", "pi_launch_arguments": ["scenario:=aaa"],
                 "source_sha": "a" * 40,
             }}
         return {"kind": "prepare", "state": "succeeded", "result": {
@@ -187,13 +187,15 @@ class AAAWorkflowTests(unittest.TestCase):
         stop.assert_not_called()
         self.assertFalse(json.loads((job_dir / "outcome.json").read_text())["disarmed_confirmed"])
 
-    def test_flight_stops_pi_launch_after_confirmed_disarm(self) -> None:
+    def test_flight_reuses_bench_launch_and_stops_after_disarm(self) -> None:
         job_dir, request = self._flight_inputs()
+        for field in ("pi_package", "pi_launch_file", "pi_launch_arguments"):
+            del request[field]
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
             aaa, "_run", return_value=""
         ), patch.object(aaa, "_require_clean_commit"), patch.object(aaa, "_ssh", return_value="a" * 40), patch.object(
             aaa, "_pi_disarmed"
-        ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")), patch.object(
+        ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")) as start, patch.object(
             aaa, "_stop_pi_launch"
         ) as stop, patch.object(aaa, "_docker_ros", return_value=["runner"]), patch.object(
             aaa, "_run_logged", side_effect=self._mock_runner
@@ -201,7 +203,23 @@ class AAAWorkflowTests(unittest.TestCase):
             result = aaa.flight(self.settings, job_dir, request)
         self.assertTrue(result["disarmed_confirmed"])
         self.assertTrue(result["pi_launch_stopped"])
+        start.assert_called_once_with("run-1", "new_sensor", "test.launch.py", ["scenario:=aaa"])
         stop.assert_called_once_with(123)
+
+    def test_flight_rejects_launch_inputs_that_differ_from_bench(self) -> None:
+        job_dir, request = self._flight_inputs()
+        with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
+            aaa, "_require_clean_commit"
+        ), patch.object(aaa, "_ssh") as ssh:
+            for field, value in (
+                ("pi_package", "another_package"),
+                ("pi_launch_file", "another.launch.py"),
+                ("pi_launch_arguments", []),
+            ):
+                with self.subTest(field=field):
+                    with self.assertRaisesRegex(ValueError, field):
+                        aaa.flight(self.settings, job_dir, {**request, field: value})
+        ssh.assert_not_called()
 
     def test_flight_rejects_scenario_for_another_feature(self) -> None:
         job_dir, request = self._flight_inputs()

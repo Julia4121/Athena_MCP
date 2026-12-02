@@ -6,7 +6,6 @@ from typing import Literal
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 MODEL_ROOT = PLUGIN_ROOT / "models"
 ENVIRONMENT_MODELS = MODEL_ROOT / "environments"
-SCAFFOLD_ROOT = PLUGIN_ROOT / "scaffold" / "sim_bringup"
 
 DroneModel = Literal["x500", "dev_drone"]
 DEV_DRONE_SDF = MODEL_ROOT / "dev_drone" / "model.sdf"
