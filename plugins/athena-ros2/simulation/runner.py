@@ -28,6 +28,7 @@ from simulation.evidence import (
 )
 
 SIMULATION_LOCK_PATH = Path("/tmp/athena-ros2-simulation.lock")
+BUNDLED_SCAFFOLD = config.PLUGIN_ROOT / "scaffold" / "sim_bringup"
 RENDERING_SENSOR_TYPES = {
     "camera", "depth_camera", "rgbd_camera", "segmentation_camera",
     "thermal_camera", "wide_angle_camera", "lidar", "gpu_lidar",
@@ -311,15 +312,13 @@ def _nonvisual_sdfs(drone: Path, world: Path, run_dir: Path) -> tuple[Path, Path
 
 
 def _resolve_drone_sdf(drone_model: config.DroneModel, drone_sdf: str | None) -> Path:
-    if drone_model == "x500":
-        if not drone_sdf:
-            raise ValueError("drone_sdf is required for the X500-compatible model.")
+    if drone_model not in ("x500", "dev_drone"):
+        raise ValueError(f"Unsupported drone_model {drone_model!r}. Choose 'x500' or 'dev_drone'.")
+    if drone_sdf:
         return Path(drone_sdf).expanduser().resolve()
     if drone_model == "dev_drone":
-        if drone_sdf is not None:
-            raise ValueError("Omit drone_sdf when selecting drone_model='dev_drone'.")
         return config.DEV_DRONE_SDF
-    raise ValueError(f"Unsupported drone_model {drone_model!r}. Choose 'x500' or 'dev_drone'.")
+    raise ValueError("drone_sdf is required for the X500-compatible model.")
 
 
 def _preflight(workspace: Path, drone: Path, world: Path, timeout_seconds: int) -> None:
@@ -379,7 +378,7 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
     """Summarize a finalized bag without hiding a report failure from the caller."""
 
     report_path = run_dir / "flight_report.json"
-    command = ["ros2", "run", "sim_bringup", "flight_report", str(run_dir),
+    command = ["python3", str(BUNDLED_SCAFFOLD / "sim_bringup" / "flight_report.py"), str(run_dir),
                "--output", str(report_path)]
     events_path = run_dir / "scenario_events.jsonl"
     if events_path.is_file():
@@ -394,6 +393,7 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
         summary = {key: report.get(key) for key in (
             "position_samples", "status_samples", "failsafe_observed",
             "final_nav_state", "final_arming_state", "final_landed",
+            "airborne_observed", "ended_landed_and_disarmed",
         )}
         summary["contact_count"] = len(report.get("contacts", []))
         gear_collisions = (
@@ -425,6 +425,46 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
             subprocess.TimeoutExpired) as exc:
         result["flight_report"] = {"path": str(report_path), "error": f"{type(exc).__name__}: {exc}"}
         result["diagnostics"].append("Flight report generation failed: " + result["flight_report"]["error"])
+
+
+def _observe_flight_end(run_dir: Path, run_env: dict[str, str], recover: bool) -> dict:
+    evidence_path = run_dir / "flight_end.json"
+    log_path = run_dir / "flight_end.log"
+    command = ["python3", str(config.PLUGIN_ROOT / "simulation" / "finish_flight.py"), str(evidence_path)]
+    if recover:
+        command.append("--recover")
+    # Use the bundled PX4 helper with the active workspace's ROS message types.
+    helper_path = str(BUNDLED_SCAFFOLD)
+    if python_path := run_env.get("PYTHONPATH"):
+        helper_path += os.pathsep + python_path
+    try:
+        with log_path.open("wb") as log:
+            subprocess.run(
+                command, env={**run_env, "PYTHONPATH": helper_path}, cwd=run_dir,
+                stdout=log, stderr=subprocess.STDOUT, timeout=65, check=True,
+            )
+        return json.loads(evidence_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"error": f"Flight end check failed ({exc}); inspect {log_path}."}
+
+
+def _verify_flight_completion(result: dict) -> None:
+    kind = result["inputs"]["test_kind"]
+    completion = result["flight_completion"]
+    summary = result.get("flight_report", {}).get("summary", {})
+    completion["airborne_observed"] = summary.get("airborne_observed") is True
+    completion["recorded_landing_and_disarm"] = summary.get("ended_landed_and_disarmed") is True
+    if kind == "diagnostic" and completion["airborne_observed"]:
+        result["diagnostics"].append("A ground-only diagnostic recorded an airborne vehicle.")
+    if kind != "flight":
+        return
+    if completion.get("recovery_attempted"):
+        result["diagnostics"].append("The flight test ended armed and required simulator recovery.")
+    if not all(completion.get(field) is True for field in (
+        "airborne_observed", "recorded_landing_and_disarm", "landed", "disarmed",
+    )):
+        error = completion.get("error", "Check the flight report and recorded PX4 state.")
+        result["diagnostics"].append(f"Flight ended without verified touchdown and disarm after takeoff. {error}")
 
 
 def _sim_bringup_source(workspace: Path) -> Path:
@@ -488,6 +528,7 @@ def run_test(
     disable_rendering_sensors: bool = False,
     *,
     drone_model: config.DroneModel = "x500",
+    test_kind: config.TestKind = "flight",
 ) -> dict[str, object]:
     """Return observed execution facts and artifacts, without a causal verdict."""
 
@@ -528,6 +569,8 @@ def run_test(
 
     startup_status_path = run_dir / "startup_status.json"
     try:
+        if test_kind not in ("flight", "failsafe", "diagnostic"):
+            raise ValueError(f"Unsupported test_kind {test_kind!r}.")
         if not test_argv or any(not isinstance(part, str) or not part for part in test_argv):
             raise ValueError("test_argv must be a non-empty list of command arguments.")
         if record_topics and any(not topic.startswith("/") for topic in record_topics):
@@ -565,6 +608,7 @@ def run_test(
             result["artifacts"]["effective_world_sdf"] = str(effective_world)
         result["inputs"] = {
             "drone_model": drone_model,
+            "test_kind": test_kind,
             "drone_sdf": str(drone),
             "drone_sha256": _sha256(drone),
             "world_sdf": str(world),
@@ -745,7 +789,19 @@ def run_test(
             )
             finalization_started = time.monotonic()
             result["process_exit_codes"] = {name: process.poll() for name, process in processes.items()}
-            cleanup_codes = {name: _stop(process) for name, process in reversed(list(processes.items()))}
+            cleanup_codes = {}
+            if result["recording"]["ready"]:
+                # Quiesce the controllers before checking PX4, with SITL and the bag still active.
+                for name in ("test", "application"):
+                    if name in processes:
+                        cleanup_codes[name] = _stop(processes[name])
+                result["flight_completion"] = (
+                    _observe_flight_end(run_dir, run_env, recover=test_kind == "flight")
+                    if test_kind != "diagnostic" else {}
+                )
+            for name, process in reversed(list(processes.items())):
+                if name not in cleanup_codes:
+                    cleanup_codes[name] = _stop(process)
             result["cleanup_exit_codes"] = dict(reversed(list(cleanup_codes.items())))
             remaining = _cleanup_bringup_children(startup_status_path)
             result["cleanup_remaining_processes"] = remaining
@@ -772,6 +828,8 @@ def run_test(
             _result_path(run_dir).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             if result["recording"]["metadata_written"] and "run_env" in locals():
                 _generate_flight_report(run_dir, run_env, result)
+            if "flight_completion" in result:
+                _verify_flight_completion(result)
             if result["diagnostics"] or result["test_exit_code"] not in (None, 0):
                 reason = (
                     f"Test exited {result['test_exit_code']}"

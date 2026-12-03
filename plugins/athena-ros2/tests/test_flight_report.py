@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_bringup"))
 
 from sim_bringup.flight_report import (
@@ -19,6 +21,25 @@ from sim_bringup.flight_report import (
 
 def _sample(seconds: float, x: float, speed: float = 0.0) -> PositionSample:
     return PositionSample(int(seconds * 1e9), x, 0.0, 2.0, speed)
+
+
+@pytest.mark.parametrize(("airborne", "final_status_time", "expected"), [
+    (False, 4, False),
+    (True, 1, False),
+    (True, 4, True),
+])
+def test_touchdown_evidence_requires_flight_and_post_airborne_disarm(
+    tmp_path: Path, airborne: bool, final_status_time: int, expected: bool,
+) -> None:
+    statuses = [
+        {"wall_time_ns": 0, "nav_state": 14, "arming_state": 2, "arming_state_name": "armed", "failsafe": False},
+        {"wall_time_ns": final_status_time, "nav_state": 18, "arming_state": 1,
+         "arming_state_name": "disarmed", "failsafe": False},
+    ]
+    land_states = [{"wall_time_ns": 2, "landed": not airborne}, {"wall_time_ns": 3, "landed": True}]
+    report = build_report(tmp_path, [_sample(0, 0)], statuses, land_states, [], [])
+    assert report["airborne_observed"] is airborne
+    assert report["ended_landed_and_disarmed"] is expected
 
 
 def test_hold_breaks_on_motion_and_missing_telemetry() -> None:

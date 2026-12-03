@@ -499,6 +499,19 @@ def build_report(
     bag_start_ns = min(recorded_starts) if recorded_starts else min(
         sample.wall_time_ns for sample in positions
     )
+    last_airborne_ns = max(
+        (sample["wall_time_ns"] for sample in land_states if not sample["landed"]),
+        default=None,
+    )
+    ended_landed_and_disarmed = bool(
+        last_airborne_ns is not None
+        and any(sample["arming_state_name"] == "armed" for sample in statuses)
+        and land_states[-1]["landed"]
+        and land_states[-1]["wall_time_ns"] > last_airborne_ns
+        and statuses
+        and statuses[-1]["arming_state_name"] == "disarmed"
+        and statuses[-1]["wall_time_ns"] > last_airborne_ns
+    )
     return {
         "run_id": run_result.get("run_id", run_dir.name),
         "last_phase": run_result.get("last_phase"),
@@ -513,6 +526,8 @@ def build_report(
         "final_nav_state": statuses[-1]["nav_state"] if statuses else None,
         "final_arming_state": statuses[-1]["arming_state"] if statuses else None,
         "final_landed": land_states[-1]["landed"] if land_states else None,
+        "airborne_observed": last_airborne_ns is not None,
+        "ended_landed_and_disarmed": ended_landed_and_disarmed,
         "topic_sample_gaps": observations.get("topic_sample_gaps", {}),
         "battery": _battery_report(battery_samples),
         "manual_control_after_failsafe": _manual_after_failsafe(statuses, manual_samples),

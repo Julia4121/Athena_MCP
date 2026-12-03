@@ -8,6 +8,7 @@ MODEL_ROOT = PLUGIN_ROOT / "models"
 ENVIRONMENT_MODELS = MODEL_ROOT / "environments"
 
 DroneModel = Literal["x500", "dev_drone"]
+TestKind = Literal["flight", "failsafe", "diagnostic"]
 DEV_DRONE_SDF = MODEL_ROOT / "dev_drone" / "model.sdf"
 DEV_DRONE_PX4_PARAMETERS: dict[str, int | float] = {
     # Dev CAD rotor centers in PX4's forward-right-down frame and motor order.

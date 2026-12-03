@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -12,11 +13,14 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 import yaml
+
+from development_container import DevelopmentContainer
 
 SHA = re.compile(r"[0-9a-f]{40}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
@@ -127,6 +131,9 @@ def _verified_simulation(settings: Settings, path: str, sha: str, raw_result_pat
     if not result_path.is_relative_to(settings.workspace / "agent/athena/simulation"):
         raise ValueError("simulation_result_path must be an Athena simulation result in this workspace")
     result = json.loads(result_path.read_text(encoding="utf-8"))
+    inputs = result.get("inputs")
+    if not isinstance(inputs, dict) or inputs.get("drone_model") != "dev_drone":
+        raise ValueError('AAA requires a passing Gazebo simulation with the Dev drone (drone_model="dev_drone")')
     revision = result.get("source_revision") or {}
     if (
         result.get("test_exit_code") != 0
@@ -139,6 +146,16 @@ def _verified_simulation(settings: Settings, path: str, sha: str, raw_result_pat
         or result.get("source_revision_end") != revision
     ):
         raise ValueError("Simulation did not pass for the clean, published source commit")
+    completion = result.get("flight_completion")
+    if (
+        inputs.get("test_kind") not in ("flight", "failsafe")
+        or not isinstance(completion, dict)
+        or completion.get("recovery_attempted") is not False
+        or any(completion.get(field) is not True for field in (
+            "airborne_observed", "recorded_landing_and_disarm", "landed", "disarmed",
+        ))
+    ):
+        raise ValueError("AAA requires a simulated flight with confirmed touchdown and disarm in the scenario")
     return str(result_path)
 
 
@@ -308,14 +325,13 @@ def _start_dashboard(settings: Settings, job_dir: Path) -> None:
 def prepare(settings: Settings, job_dir: Path, run_id: str) -> dict:
     package = _bringup_package(settings)
     bringup_sha = _require_bringup_pin(settings, package)
-    # The simulator and AAA use host networking; keep their PX4 agents separate in time.
-    _run(["docker", "exec", "drone-development", "flock", "-n", "/tmp/athena-ros2-simulation.lock", "true"], timeout=10)
-    build_log = job_dir / "bringup_build.log"
-    build = _docker_ros(settings, [
-        "colcon", "build", "--base-paths", "/home/ws/src",
-        "--packages-select", "atlas_bringup",
-    ])
-    if _run_logged(build, build_log, timeout=600):
+    with closing(DevelopmentContainer(platform=settings.platform, workspace=settings.workspace)) as development:
+        build = development.call("dev_exec", {
+            "command": "colcon build --base-paths /home/ws/src --packages-select atlas_bringup",
+            "timeout_seconds": 600,
+        })
+    build_log = settings.workspace / Path(build["log_path"]).relative_to("/home/ws")
+    if build["timed_out"] or build["exit_code"] != 0:
         raise RuntimeError(f"atlas_bringup build failed; inspect {build_log}: {_tail(build_log)}")
     _start_dashboard(settings, job_dir)
     launcher = settings.platform / "scripts/aaa_launching/drone_in_AAA_launch"
@@ -538,6 +554,9 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         supplied_value = request.get(field)
         if supplied_value is not None and supplied_value != checked_value:
             raise ValueError(f"{field} differs from the verified propellers-off Pi check")
+    simulation_result = _verified_simulation(
+        settings, deployed["repository_path"], deployed["source_sha"], deployed["simulation_result"],
+    )
     _run(_docker_ros(settings, [
         "python3", "-c",
         "import importlib; importlib.import_module(" + repr("atlas_bringup.scenarios." + scenario_id) + ")",
@@ -594,7 +613,8 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     launch_stopped = False
     local_pi_log: str | None = None
     pi_log_copy_error: str | None = None
-    if pid is not None and disarmed:
+    touchdown_confirmed = result.get("landing_confirmed") is True
+    if pid is not None and disarmed and (touchdown_confirmed or result.get("flight_started") is False):
         try:
             _stop_pi_launch(pid)
             launch_stopped = True
@@ -621,17 +641,18 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         "pi_log_copy_error": pi_log_copy_error,
         "pi_launch_stopped": launch_stopped,
         "disarmed_confirmed": disarmed,
+        "landing_confirmed": touchdown_confirmed,
         "artifact_dir": str(artifact),
         "dashboard_url": DASHBOARD_URL,
         "deployed_source_sha": deploy_job["result"]["source_sha"],
         "observed_pi_sha": pi_sha,
-        "simulation_result": deploy_job["result"]["simulation_result"],
+        "simulation_result": simulation_result,
     }
     _write_json(job_dir / "outcome.json", outcome)
     if not (
         result.get("status") == "passed"
         and result.get("flight_started") is True
-        and result.get("landing_confirmed") is True
+        and touchdown_confirmed
         and disarmed
         and (pid is None or launch_stopped)
         and runner_error is None
@@ -681,6 +702,10 @@ def read_job(job_id: str) -> dict[str, object]:
     return status
 
 
+def _aaa_runtime_directory() -> Path:
+    return Path.home() / ".cache/athena-ros2/aaa"
+
+
 def run_job(request_path: Path) -> None:
     settings = Settings.from_env()
     job_dir = request_path.parent
@@ -689,19 +714,33 @@ def run_job(request_path: Path) -> None:
     kind = request["kind"]
     payload = request["payload"]
     status_path = job_dir / "status.json"
-    _write_json(status_path, {"job_id": job_id, "kind": kind, "state": "running"})
     try:
-        if kind == "deploy":
-            result = deploy(settings, job_dir, payload)
-        elif kind == "prepare":
-            result = prepare(settings, job_dir, job_id)
-        elif kind == "bench":
-            result = check_onboard(settings, job_dir, payload)
-        elif kind == "flight":
-            result = flight(settings, job_dir, payload)
-        else:
-            raise ValueError(f"Unknown AAA job kind: {kind}")
-        _write_json(status_path, {"job_id": job_id, "kind": kind, "state": "succeeded", "result": result})
+        runtime = _aaa_runtime_directory()
+        runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (runtime / "hardware.lock").open("a") as lease:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("Another Athena job is using the physical AAA setup.") from exc
+            _write_json(status_path, {"job_id": job_id, "kind": kind, "state": "running"})
+            prepared = runtime / "prepared.json"
+            if kind == "deploy":
+                prepared.unlink(missing_ok=True)
+                result = deploy(settings, job_dir, payload)
+            elif kind == "prepare":
+                prepared.unlink(missing_ok=True)
+                result = prepare(settings, job_dir, job_id)
+                _write_json(prepared, {"job_id": job_id, "workspace": str(settings.workspace)})
+            elif kind == "bench":
+                result = check_onboard(settings, job_dir, payload)
+            elif kind == "flight":
+                expected = {"job_id": payload["prepare_job_id"], "workspace": str(settings.workspace)}
+                if not prepared.is_file() or json.loads(prepared.read_text(encoding="utf-8")) != expected:
+                    raise ValueError("Use the current AAA preparation job for this workspace.")
+                result = flight(settings, job_dir, payload)
+            else:
+                raise ValueError(f"Unknown AAA job kind: {kind}")
+            _write_json(status_path, {"job_id": job_id, "kind": kind, "state": "succeeded", "result": result})
     except Exception as exc:
         status = {
             "job_id": job_id, "kind": kind, "state": "failed",

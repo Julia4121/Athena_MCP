@@ -20,6 +20,29 @@ def test_runner_sources_available_px4_message_underlay(monkeypatch, tmp_path: Pa
     ]
 
 
+@pytest.mark.parametrize(("kind", "timed_out", "attempted", "confirmed", "expected"), [
+    ("flight", False, False, True, []),
+    ("flight", False, True, True, ["required simulator recovery"]),
+    ("flight", True, True, True, ["original timeout", "required simulator recovery"]),
+    ("flight", True, True, False, ["original timeout", "required simulator recovery", "without verified touchdown"]),
+    ("flight", False, False, False, ["without verified touchdown"]),
+    ("failsafe", False, False, False, []),  # An asserted Hold can finish airborne in SITL.
+    ("diagnostic", False, False, False, ["ground-only diagnostic"]),
+])
+def test_flight_completion_keeps_recovery_and_test_outcomes_separate(
+    kind, timed_out, attempted, confirmed, expected,
+) -> None:
+    result = {
+        "inputs": {"test_kind": kind},
+        "flight_completion": {"landed": confirmed, "disarmed": confirmed, "recovery_attempted": attempted},
+        "flight_report": {"summary": {"airborne_observed": True, "ended_landed_and_disarmed": confirmed}},
+        "diagnostics": ["original timeout"] if timed_out else [],
+    }
+    runner._verify_flight_completion(result)
+    assert len(result["diagnostics"]) == len(expected)
+    assert all(fragment in diagnostic for fragment, diagnostic in zip(expected, result["diagnostics"]))
+
+
 @pytest.mark.parametrize(("drone_model", "gear", "body"), [
     ("x500", ("base_link_collision_3", "base_link_collision_4"), "base_link_collision_0"),
     ("dev_drone", ("foot_0", "foot_3"), "frame"),

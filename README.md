@@ -4,7 +4,41 @@ This repository packages ROS 2 development guidance, PX4/Gazebo simulation tools
 
 ## Install
 
-Codex runs on the laptop. Install [Codex](https://developers.openai.com/codex), Python 3.11+, `uv`, Docker, the `drone_platform` checkout, and the Atlas checkout. Build the shared ROS development image using `drone_platform/containers/development/build_image.sh`. Set `ATHENA_PLATFORM_ROOT` and `ATHENA_ATLAS_ROOT` when the checkouts are outside their default paths; set `ATHENA_WORKSPACE` if the ROS workspace is elsewhere.
+Codex and this plugin run on your laptop. Install [Codex](https://developers.openai.com/codex), Python 3.11+, `uv`, Docker, and Git. The `drone_platform` checkout provides the ROS development image and the maintained AAA launcher. The Atlas checkout supplies the dashboard used by the physical AAA workflow.
+
+### Checkouts and paths
+
+The plugin uses three directories on the laptop:
+
+| Path setting | What it points to | Default |
+| --- | --- | --- |
+| `ATHENA_PLATFORM_ROOT` | The `drone_platform` Git checkout. It contains the shared ROS development container scripts and the AAA launcher. | `~/drone_platform` |
+| `ATHENA_ATLAS_ROOT` | The Atlas code checkout. The plugin starts its dashboard with `scripts/startup_atlas_dashboard.py` from this directory. That script currently lives in the [`agentic_ai_thesis` repository](https://github.com/Julia4121/agentic_ai_thesis). | `~/Projects/agentic.worktrees/atlas` |
+| `ATHENA_WORKSPACE` | Your host ROS 2 workspace. Its `src` directory holds the ROS repositories; the development container mounts this workspace at `/home/ws`, and AAA job logs and results are also stored here. | `~/drone_platform/.workspaces/development` |
+
+If you do not already have the checkouts, clone them to the default locations:
+
+```bash
+git clone git@github.com:Julia4121/drone_platform.git "$HOME/drone_platform"
+mkdir -p "$HOME/Projects/agentic.worktrees"
+git clone git@github.com:Julia4121/agentic_ai_thesis.git "$HOME/Projects/agentic.worktrees/atlas"
+```
+
+The Atlas directory name is `atlas` to match the default path; the Git repository is named `agentic_ai_thesis`. You need access to these GitHub repositories. This `agentic_ai_thesis` checkout is the Atlas checkout the plugin needs; no additional Atlas package is required. For simulation-only use, you can skip the Atlas checkout.
+
+Build the shared ROS development image once, and again when its Dockerfile changes:
+
+```bash
+"$HOME/drone_platform/containers/development/build_image.sh"
+```
+
+The defaults above work without setting environment variables. If your checkouts or workspace are elsewhere, export the matching paths before launching Codex, then restart Codex so its MCP processes inherit them:
+
+```bash
+export ATHENA_PLATFORM_ROOT="$HOME/path/to/drone_platform"
+export ATHENA_ATLAS_ROOT="$HOME/path/to/atlas-checkout"
+export ATHENA_WORKSPACE="$HOME/path/to/ros-workspace"
+```
 
 ```bash
 codex plugin marketplace add ssh://git@github.com/Julia4121/Athena_MCP.git
@@ -13,29 +47,28 @@ codex plugin add athena-ros2@athena-mcp
 
 Restart Codex after installation. The plugin has two MCP entries:
 
-- `athena-ros2` starts inside `drone-development`. `dev_exec` runs arbitrary ROS build and debugging commands in that container. `build_world` and `run_simulation_test` run Gazebo, PX4 SITL, and ROS there and store evidence under `/home/ws/agent/athena/simulation/`.
+- `athena-ros2` runs on the laptop host and starts a development container on the session's first tool call. `dev_exec` runs ROS build and debugging commands there. `build_world` prepares worlds there, and `run_simulation_test` runs Gazebo, PX4 SITL, and ROS and stores evidence under `/home/ws/agent/athena/simulation/`.
 - `athena-aaa` runs on the laptop host. `deploy_onboard`, `check_onboard`, `prepare_aaa`, and `run_aaa_test` start inspectable jobs; `aaa_status` reads their progress and artifacts. The physical flight path uses the maintained `drone_platform` launcher and Atlas runner/dashboard.
+
+For separate tasks, create a Git worktree for each task and open its Codex session there. You manage the worktrees and select each task's ROS workspace with `ATHENA_WORKSPACE` before launching Codex. Use separate ROS workspaces for concurrent builds or simulations so each has its own `build`, `install`, and `log` directories. Opening a worktree by itself leaves the ROS workspace selection at its configured value.
+
+Each active development session has its own container and network namespace. The container is removed at session close or after five minutes with no active Athena tool calls. A build, command, or simulation keeps it active until the call finishes. The selected host workspace retains source files, builds, and run evidence. Run any process you need to keep alive as a foreground tool call. Physical AAA jobs use the separate supervised stack and run one at a time across sessions.
 
 Use the [Athena planning skill](plugins/athena-ros2/skills/athena-planning/SKILL.md) to clarify the task, agree on one scenario and its measurable criteria, and choose which tests it needs. The [ROS development skill](plugins/athena-ros2/skills/ros2-development/SKILL.md) implements the scenario and steering in the feature's source repository.
 
-The [Gazebo skill](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md) verifies the ROS application when simulation is needed. It can add larger layouts, more obstacles, and fault cases. The [AAA skill](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md) uses the same ROS launch and exact commit that passed simulation for the agreed in-bounds variant. Atlas supervises the physical run and records its results. The repository helper keeps `sim_bringup` and `atlas_bringup` in `athena_NN`, while feature packages follow the workspace's Git layout.
+The [Gazebo skill](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md) verifies the ROS application when simulation is needed. It can add larger layouts, more obstacles, and fault cases. The [AAA skill](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md) uses the same ROS launch and exact commit that passed the agreed in-bounds scenario with the Dev drone in simulation. Atlas supervises the physical run and records its results.
 
-## Simulation behavior
+Physical test scenarios live in the ROS package `atlas_bringup` inside `athena_NN`; each scenario adds a module and manifest entry there. In the standard workspace, `drone_platform`'s development manifest checks out `athena_01`, which already contains this package. The repository helper seeds `sim_bringup` but does not scaffold `atlas_bringup` in a newly created `athena_NN`, so AAA needs that package to be added or restored first. This ROS package is separate from the dashboard checkout set by `ATHENA_ATLAS_ROOT`.
 
-When `application_launch` is supplied, the runner checks that its launch file
-is installed in the ROS package before starting Gazebo and PX4. Pass the
-filename, such as heartbeat.launch.py, without a launch/ prefix. The bundled sim_bringup package
-also provides a read-only flight_report command for measuring hovers from the
-recorded MCAP and listing collision pairs; the runner generates a report after
-each bag closes. Its Px4Time helper stamps control
-messages from fresh PX4 telemetry. The simulation skill includes a small
-stationary Offboard heartbeat package as a launch and control reference.
+## Simulation
 
-`build_world` adds pillars, tables, chairs, and boxes to a copy of a supported empty room SDF in the ROS workspace. `run_simulation_test` starts PX4 SITL, Gazebo, and a Codex-authored test command. Supply an X500-compatible `drone_sdf` or select the bundled Dev quadrotor with `drone_model="dev_drone"`. The runner builds and starts a separate application when `application_launch` is supplied. For simulation-only flights, the test process can own the controller. The runner records the source commit before and after when `source_repository_path` is supplied. It records MCAP, startup readiness, process exits, phase timings, contact intervals, and logs under `/home/ws/agent/athena/simulation/`. Optional PX4 parameters, feature topics, and `disable_rendering_sensors` SDF preparation are available. The test command evaluates the feature assertions against the observed behavior.
+Use the [Gazebo input workflow](plugins/athena-ros2/skills/ros2-gazebo-testing/references/sdf-inputs.md) to generate drone and environment SDFs, inspect the drone's sensor configuration, or complete a world for a scenario. Use `build_world` to add obstacles to a supported empty-room layout.
 
-The copied `sim_bringup.test_support` module provides PX4 topic discovery, message waits, command acknowledgements, a pausable control-message stream, an external battery feed, and structured fault step events. `sim_bringup.flight` adds a synchronous `FlightSession` for scenario-owned flight: arm, switch among Offboard, Position, Altitude, and Stabilized, take off, reach a pose, follow a continuous geometric path, turn, hover, and land. `goto` settles at one pose; `follow_path` moves through two or more poses without stopping at each point. Scenario scripts generate their own paths and assert the observed behavior.
+Use `run_simulation_test` to start PX4 SITL and Gazebo and run a test command. To run a ROS application, pass its installed launch filename as `application_launch` (for example, `heartbeat.launch.py`). Pass an X500-compatible `drone_sdf`, or select `drone_model="dev_drone"` with an optional configured Dev SDF.
 
-The runner builds the workspace's `athena_NN/sim_bringup` source into an isolated install for each run. Existing workspace copies of `sim_bringup` are not overwritten by the plugin installer; update those copies to use the new helper. An acknowledgement confirms receipt, so tests should check the resulting vehicle state and motion. The input SDFs stay unchanged; the runner writes prepared copies when it resolves duplicate Sensors systems or removes rendering sensors for a nonvisual test. Tests should use `/clock` and check PX4 timestamp semantics. The plugin bundles resource models for SDFs produced by the self-hosted configurator; see [model attribution](plugins/athena-ros2/THIRD_PARTY_MODELS.md).
+Scenario code can use the bundled flight helpers to arm, take off, move, hover, and land. Check the observed vehicle state and motion in tests; a command acknowledgement alone does not confirm the vehicle moved.
+
+Each run stores its MCAP, logs, and flight report under `/home/ws/agent/athena/simulation/`. The report summarizes hover measurements and collision pairs. See [model attribution](plugins/athena-ros2/THIRD_PARTY_MODELS.md) for bundled Gazebo assets.
 
 ## Local checks
 
@@ -45,4 +78,4 @@ uv sync --locked
 uv run --locked python -m unittest tests.test_repositories tests.test_aaa_workflow -v
 ```
 
-The plugin source is under `plugins/athena-ros2`. The simulation SDFs stay unchanged; the runner records readiness, process exits, logs, contact intervals, and MCAP data. The [model attribution](plugins/athena-ros2/THIRD_PARTY_MODELS.md) covers bundled Gazebo assets.
+The plugin source is under `plugins/athena-ros2`.

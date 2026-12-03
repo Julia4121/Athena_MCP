@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import tempfile
 import unittest
@@ -19,23 +20,38 @@ class AAAWorkflowTests(unittest.TestCase):
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
         self.settings = aaa.Settings(self.root / "platform", self.root / "atlas", self.workspace)
-        (self.workspace / "agent/athena/simulation/run-1").mkdir(parents=True)
+        self.simulation_path = self.workspace / "agent/athena/simulation/run-1/result.json"
+        self.simulation_path.parent.mkdir(parents=True)
+        self.hardware_state = self.root / "hardware"
+        self.enterContext(patch.object(aaa, "_aaa_runtime_directory", return_value=self.hardware_state))
 
-    def test_simulation_evidence_must_match_clean_deployed_commit(self) -> None:
-        path = self.workspace / "agent/athena/simulation/run-1/result.json"
-        sha = "a" * 40
+    def _passing_simulation(self) -> dict:
         result = {
+            "inputs": {"drone_model": "dev_drone", "test_kind": "flight"},
+            "flight_completion": {
+                "airborne_observed": True,
+                "recorded_landing_and_disarm": True,
+                "landed": True,
+                "disarmed": True,
+                "recovery_attempted": False,
+            },
             "test_exit_code": 0,
             "timed_out": False,
             "diagnostics": [],
             "recording": {"metadata_written": True},
             "source_revision": {
                 "repository_path": "/home/ws/src/new_sensor",
-                "sha": sha,
+                "sha": "a" * 40,
                 "dirty": False,
             },
         }
         result["source_revision_end"] = result["source_revision"].copy()
+        return result
+
+    def test_simulation_evidence_must_match_clean_deployed_commit(self) -> None:
+        path = self.simulation_path
+        result = self._passing_simulation()
+        sha = result["source_revision"]["sha"]
         path.write_text(json.dumps(result))
         self.assertEqual(
             aaa._verified_simulation(self.settings, "src/new_sensor", sha, "/home/ws/agent/athena/simulation/run-1/result.json"),
@@ -50,6 +66,30 @@ class AAAWorkflowTests(unittest.TestCase):
         path.write_text(json.dumps(result))
         with self.assertRaisesRegex(ValueError, "clean, published"):
             aaa._verified_simulation(self.settings, "src/new_sensor", sha, str(path))
+
+    def test_simulation_evidence_must_identify_the_dev_drone(self) -> None:
+        path = self.simulation_path
+        result = self._passing_simulation()
+        sha = result["source_revision"]["sha"]
+        for inputs in ({"drone_model": "x500"}, {}):
+            with self.subTest(inputs=inputs):
+                result["inputs"] = inputs
+                path.write_text(json.dumps(result))
+                with self.assertRaisesRegex(ValueError, "Dev drone"):
+                    aaa._verified_simulation(self.settings, "src/new_sensor", sha, str(path))
+
+    def test_simulation_evidence_must_confirm_the_planned_flight_landed_and_disarmed(self) -> None:
+        path = self.simulation_path
+        for change in (
+            {"flight_completion": None},
+            {"inputs": {"drone_model": "dev_drone", "test_kind": "diagnostic"}},
+            {"flight_completion": {**self._passing_simulation()["flight_completion"], "recovery_attempted": True}},
+        ):
+            with self.subTest(change=change):
+                result = self._passing_simulation() | change
+                path.write_text(json.dumps(result))
+                with self.assertRaisesRegex(ValueError, "touchdown and disarm"):
+                    aaa._verified_simulation(self.settings, "src/new_sensor", result["source_revision"]["sha"], str(path))
 
     def test_deployment_uses_hotspot_when_pi_git_is_unreachable_in_aaa(self) -> None:
         job_dir = self.workspace / "deploy-job"
@@ -116,13 +156,14 @@ class AAAWorkflowTests(unittest.TestCase):
         }
         self.disarm_after = disarm_after
         self.manifest = manifest
+        self.simulation_path.write_text(json.dumps(self._passing_simulation()))
         return job_dir, request
 
     def _mock_jobs(self, job_id: str) -> dict:
         if job_id == "d" * 32:
             return {"kind": "deploy", "state": "succeeded", "result": {
                 "package_name": "new_sensor", "source_sha": "a" * 40,
-                "simulation_result": "/some/result.json",
+                "simulation_result": str(self.simulation_path),
                 "repository_path": "src/new_sensor",
             }}
         if job_id == "b" * 32:
@@ -206,6 +247,19 @@ class AAAWorkflowTests(unittest.TestCase):
         start.assert_called_once_with("run-1", "new_sensor", "test.launch.py", ["scenario:=aaa"])
         stop.assert_called_once_with(123)
 
+    def test_flight_rejects_existing_deployment_with_x500_evidence(self) -> None:
+        job_dir, request = self._flight_inputs()
+        simulation = json.loads(self.simulation_path.read_text())
+        simulation["inputs"]["drone_model"] = "x500"
+        self.simulation_path.write_text(json.dumps(simulation))
+        with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
+            aaa, "_require_clean_commit"
+        ), patch.object(aaa, "_run") as run, patch.object(aaa, "_ssh") as ssh:
+            with self.assertRaisesRegex(ValueError, "Dev drone"):
+                aaa.flight(self.settings, job_dir, request)
+        run.assert_not_called()
+        ssh.assert_not_called()
+
     def test_flight_rejects_launch_inputs_that_differ_from_bench(self) -> None:
         job_dir, request = self._flight_inputs()
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
@@ -257,6 +311,25 @@ class AAAWorkflowTests(unittest.TestCase):
         outcome = json.loads((job_dir / "outcome.json").read_text())
         self.assertFalse(outcome["disarmed_confirmed"])
 
+    def test_flight_keeps_pi_launch_when_touchdown_is_uncertain(self) -> None:
+        job_dir, request = self._flight_inputs()
+        self.runner_result["landing_confirmed"] = False
+        with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
+            aaa, "_run", return_value=""
+        ), patch.object(aaa, "_require_clean_commit"), patch.object(aaa, "_ssh", return_value="a" * 40), patch.object(
+            aaa, "_pi_disarmed"
+        ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")), patch.object(
+            aaa, "_stop_pi_launch"
+        ) as stop, patch.object(aaa, "_docker_ros", return_value=["runner"]), patch.object(
+            aaa, "_run_logged", side_effect=self._mock_runner
+        ):
+            with self.assertRaisesRegex(RuntimeError, "did not pass"):
+                aaa.flight(self.settings, job_dir, request)
+        stop.assert_not_called()
+        outcome = json.loads((job_dir / "outcome.json").read_text())
+        self.assertTrue(outcome["disarmed_confirmed"])
+        self.assertFalse(outcome["landing_confirmed"])
+
     def test_operator_cancel_cannot_be_reported_as_success(self) -> None:
         job_dir, request = self._flight_inputs(status="cancelled")
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
@@ -291,6 +364,34 @@ class AAAWorkflowTests(unittest.TestCase):
         status = json.loads((job_dir / "status.json").read_text())
         self.assertEqual(status["state"], "failed")
         self.assertEqual(status["outcome"], {"disarmed_confirmed": False})
+
+    def test_active_aaa_job_has_exclusive_hardware_access(self) -> None:
+        job_dir = self.settings.jobs / ("a" * 32)
+        job_dir.mkdir(parents=True)
+        request = job_dir / "request.json"
+        request.write_text(json.dumps({"kind": "prepare", "payload": {}}))
+        self.hardware_state.mkdir()
+        with (self.hardware_state / "hardware.lock").open("a") as active:
+            fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(aaa.Settings, "from_env", return_value=self.settings), patch.object(aaa, "prepare") as prepare:
+                with self.assertRaisesRegex(RuntimeError, "physical AAA setup"):
+                    aaa.run_job(request)
+        prepare.assert_not_called()
+
+    def test_flight_rejects_preparation_superseded_by_another_workspace(self) -> None:
+        job_dir = self.settings.jobs / ("a" * 32)
+        job_dir.mkdir(parents=True)
+        request = job_dir / "request.json"
+        prepared_id = "b" * 32
+        request.write_text(json.dumps({"kind": "flight", "payload": {"prepare_job_id": prepared_id}}))
+        self.hardware_state.mkdir()
+        (self.hardware_state / "prepared.json").write_text(json.dumps({
+            "job_id": prepared_id, "workspace": str(self.root / "other-workspace"),
+        }))
+        with patch.object(aaa.Settings, "from_env", return_value=self.settings), patch.object(aaa, "flight") as flight:
+            with self.assertRaisesRegex(ValueError, "current AAA preparation job"):
+                aaa.run_job(request)
+        flight.assert_not_called()
 
 
 if __name__ == "__main__":

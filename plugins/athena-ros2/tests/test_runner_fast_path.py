@@ -108,7 +108,6 @@ def test_bundled_dev_assets_resolve_after_nonvisual_preparation(tmp_path: Path) 
 
 @pytest.mark.parametrize(("drone_model", "drone_sdf", "message"), [
     ("x500", None, "drone_sdf is required"),
-    ("dev_drone", "custom.sdf", "Omit drone_sdf"),
     ("unknown", None, "Unsupported drone_model"),
 ])
 def test_model_selection_errors_are_preflight_diagnostics(
@@ -124,11 +123,11 @@ def test_model_selection_errors_are_preflight_diagnostics(
     assert not result["process_exit_codes"]
 
 
-@pytest.mark.parametrize(("separate_application", "use_dev_drone"), [
-    (False, False), (True, False), (False, True),
+@pytest.mark.parametrize(("separate_application", "use_dev_drone", "custom_drone"), [
+    (False, False, True), (True, False, True), (False, True, False), (False, True, True),
 ])
 def test_runner_can_use_test_owned_or_separate_application(
-    monkeypatch, tmp_path: Path, separate_application: bool, use_dev_drone: bool,
+    monkeypatch, tmp_path: Path, separate_application: bool, use_dev_drone: bool, custom_drone: bool,
 ) -> None:
     drone, world = _assets(tmp_path)
     workspace = tmp_path / "workspace"
@@ -147,7 +146,16 @@ def test_runner_can_use_test_owned_or_separate_application(
     monkeypatch.setattr(runner, "select_topics", lambda *_args: (["/fmu/out/vehicle_status"], []))
     monkeypatch.setattr(runner, "wait_for_recording", lambda *_args: True)
     monkeypatch.setattr(runner, "_stop", lambda *_args: 0)
-    monkeypatch.setattr(runner, "_generate_flight_report", lambda *_args: None)
+    monkeypatch.setattr(runner, "_observe_flight_end", lambda *_args, **_kwargs: {
+        "landed": True, "disarmed": True, "recovery_attempted": False,
+    })
+
+    def report(_run_dir, _run_env, result):
+        result["flight_report"] = {"summary": {
+            "airborne_observed": True, "ended_landed_and_disarmed": True,
+        }}
+
+    monkeypatch.setattr(runner, "_generate_flight_report", report)
     monkeypatch.setattr(runner.time, "sleep", lambda *_args: None)
     validate_application = Mock()
     monkeypatch.setattr(runner, "_validate_application_launch", validate_application)
@@ -191,7 +199,7 @@ def test_runner_can_use_test_owned_or_separate_application(
     )
 
     result = runner.run_test(
-        str(workspace), None if use_dev_drone else str(drone), str(world),
+        str(workspace), str(drone) if custom_drone else None, str(world),
         runner.SpawnPose(x_m=0, y_m=0, z_m=0), launch,
         ["python3", "mission.py"], disable_rendering_sensors=True, **model_inputs,
     )
@@ -199,6 +207,9 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert result["test_exit_code"] == (0 if separate_application else 1)
     if not separate_application:
         assert result["failure_summary"]["reason"] == "Test exited 1"
+    else:
+        assert result["diagnostics"] == []
+    assert result["flight_completion"]["recorded_landing_and_disarm"] is True
     assert result["preparation"]["disable_rendering_sensors"] is True
     assert Path(result["artifacts"]["effective_world_sdf"]).is_file()
     assert result["phase_seconds"]["test"] >= 0
@@ -209,8 +220,9 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert result["inputs"]["px4_parameters"] == launch_parameters
     if use_dev_drone:
         assert result["inputs"]["drone_model"] == "dev_drone"
-        assert result["inputs"]["drone_sdf"] == str(DEV_DRONE_SDF)
-        assert result["inputs"]["drone_sha256"] == runner._sha256(DEV_DRONE_SDF)
+        selected_sdf = drone if custom_drone else DEV_DRONE_SDF
+        assert result["inputs"]["drone_sdf"] == str(selected_sdf)
+        assert result["inputs"]["drone_sha256"] == runner._sha256(selected_sdf)
         assert launch_parameters["CA_ROTOR0_PY"] == 0.126569
         assert launch_parameters["SIM_GZ_EC_MAX4"] == 2105
         assert launch_parameters["MPC_THR_HOVER"] == 0.35
