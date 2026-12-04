@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,10 +23,10 @@ from urllib.request import Request, urlopen
 import yaml
 
 from development_container import DevelopmentContainer
+from simulation.config import PLUGIN_ROOT
+from workspace import REPOSITORY_PATH, SHA, feature_checkout, platform_root, repository_identity, resolve_workspace, workspace_lock
 
-SHA = re.compile(r"[0-9a-f]{40}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
-REPOSITORY_PATH = re.compile(r"src/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
 AAA_PI = "192.168.200.28"
 HOTSPOT_PI = "10.42.0.92"
 DASHBOARD_URL = "http://127.0.0.1:8081"
@@ -38,14 +40,13 @@ class Settings:
     workspace: Path
 
     @classmethod
-    def from_env(cls) -> "Settings":
-        platform = Path(os.environ.get("ATHENA_PLATFORM_ROOT", Path.home() / "drone_platform")).expanduser().resolve()
+    def from_env(cls, project_dir: str | None = None, *, workspace: Path | None = None) -> "Settings":
+        platform = platform_root()
         atlas = Path(os.environ.get("ATHENA_ATLAS_ROOT", Path.home() / "Projects/agentic.worktrees/atlas")).expanduser().resolve()
-        workspace = Path(os.environ.get("ATHENA_WORKSPACE", platform / ".workspaces/development")).expanduser().resolve()
+        workspace = workspace or resolve_workspace(project_dir)
         for marker in (
             platform / "scripts/aaa_launching/drone_in_AAA_launch",
             atlas / "scripts/startup_atlas_dashboard.py",
-            workspace / "src",
         ):
             if not marker.exists():
                 raise ValueError(f"Required Athena path is missing: {marker}")
@@ -123,7 +124,7 @@ def _manifest_repository(settings: Settings, path: str, sha: str, manifest_name:
     return url
 
 
-def _verified_simulation(settings: Settings, path: str, sha: str, raw_result_path: str) -> str:
+def _verified_simulation(settings: Settings, path: str, sha: str, raw_result_path: str, *, checkout: Path | None = None) -> str:
     result_path = Path(raw_result_path)
     if result_path.is_absolute() and result_path.is_relative_to("/home/ws"):
         result_path = settings.workspace / result_path.relative_to("/home/ws")
@@ -140,7 +141,7 @@ def _verified_simulation(settings: Settings, path: str, sha: str, raw_result_pat
         or result.get("timed_out") is True
         or result.get("diagnostics")
         or not result.get("recording", {}).get("metadata_written")
-        or revision.get("repository_path") != str(Path("/home/ws") / path)
+        or revision.get("repository_path") != (_container_path(settings, checkout) if checkout else str(Path("/home/ws") / path))
         or revision.get("sha") != sha
         or revision.get("dirty") is not False
         or result.get("source_revision_end") != revision
@@ -187,7 +188,6 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
     package = request["package_name"]
     source_sha = request["source_sha"]
     platform_sha = request["platform_sha"]
-    simulation_result = _verified_simulation(settings, path, source_sha, request["simulation_result_path"])
     if not request.get("props_removed_confirmed"):
         raise ValueError("An operator must confirm propellers are removed before deployment")
     if not IDENTIFIER.fullmatch(package) or not SHA.fullmatch(source_sha) or not SHA.fullmatch(platform_sha):
@@ -195,12 +195,16 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
     source_url = _manifest_repository(settings, path, source_sha, "onboard.repos")
     if _manifest_repository(settings, path, source_sha, "development.repos") != source_url:
         raise ValueError("Development and onboard manifests use different source URLs")
+    checkout = feature_checkout(settings.workspace, path, source_url)
+    simulation_result = _verified_simulation(settings, path, source_sha, request["simulation_result_path"], checkout=checkout)
     _require_clean_commit(settings.platform, platform_sha)
-    _require_clean_commit(settings.workspace / path, source_sha)
+    _require_clean_commit(checkout, source_sha)
     platform_url = _git(settings.platform, "remote", "get-url", "origin")
     if _git(settings.platform, "ls-remote", "origin", "refs/heads/main").split()[0] != platform_sha:
         raise ValueError("Publish the platform main commit before Pi deployment")
-    if _git(settings.workspace / path, "ls-remote", "origin", "refs/heads/main").split()[0] != source_sha:
+    if repository_identity(_git(checkout, "remote", "get-url", "origin")) != repository_identity(source_url):
+        raise ValueError("The feature checkout origin differs from the platform pin")
+    if _git(checkout, "ls-remote", "origin", "refs/heads/main").split()[0] != source_sha:
         raise ValueError("Publish the feature main commit before Pi deployment")
 
     address = AAA_PI
@@ -241,6 +245,7 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
             "deployment_log": str(log),
             "simulation_result": simulation_result,
             "repository_path": path,
+            "checkout": str(checkout),
             "package_name": package,
             "used_hotspot": used_hotspot,
         }
@@ -257,36 +262,67 @@ def _get_json(url: str, timeout: int = 3) -> dict:
     return value
 
 
-def _bringup_package(settings: Settings) -> Path:
-    packages = sorted(
-        path for path in (settings.workspace / "src").glob("athena_*/atlas_bringup")
-        if re.fullmatch(r"athena_\d+", path.parent.name) and (path / "package.xml").is_file()
+def _scenario(manifest: Path, scenario_id: str, package: str) -> dict:
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    scenarios = document.get("scenarios") if isinstance(document, dict) else None
+    if not isinstance(scenarios, list) or len(scenarios) != 1 or not isinstance(scenarios[0], dict):
+        raise ValueError("The AAA feature manifest must contain one scenario.")
+    scenario = scenarios[0]
+    if scenario.get("scenario_id") != scenario_id:
+        raise ValueError(f"Scenario {scenario_id!r} is missing from {manifest}")
+    if scenario.get("feature_package") != package:
+        raise ValueError("AAA scenario must identify the deployed feature_package")
+    if not isinstance(document.get("recording_topics"), list) or not isinstance(scenario.get("steps"), list):
+        raise ValueError("The AAA manifest must define recording_topics and scenario steps")
+    deadline = scenario.get("scenario_deadline_seconds")
+    if type(deadline) is not int or deadline <= 0:
+        raise ValueError("The AAA scenario must define a positive scenario_deadline_seconds")
+    return scenario
+
+
+def _stage_atlas(job_dir: Path, checkout: Path, sha: str, scenario_id: str, feature_package: str) -> tuple[Path, Path]:
+    if not IDENTIFIER.fullmatch(scenario_id):
+        raise ValueError("Invalid scenario_id")
+    _require_clean_commit(checkout, sha)
+    source = f"{sha}:athena/aaa/{scenario_id}"
+    manifest_text = _git(checkout, "show", f"{source}/manifest.json")
+    module_text = _git(checkout, "show", f"{source}/scenario.py")
+    package = shutil.copytree(
+        PLUGIN_ROOT / "scaffold/atlas_bringup", job_dir / "atlas_bringup",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
-    if len(packages) != 1:
-        raise ValueError("Expected one atlas_bringup under an athena_NN checkout")
-    return packages[0]
+    manifest = package / "config/scenario_manifest.json"
+    manifest.write_text(manifest_text + "\n", encoding="utf-8")
+    _scenario(manifest, scenario_id, feature_package)
+    module = package / "atlas_bringup/scenarios" / f"{scenario_id}.py"
+    compile(module_text, str(module), "exec")
+    module.write_text(module_text + "\n", encoding="utf-8")
+    return package, manifest
 
 
-def _require_bringup_pin(settings: Settings, package: Path) -> str:
-    root = package.parent
-    key = root.relative_to(settings.workspace).as_posix()
-    manifest = yaml.safe_load((settings.platform / "manifests/development.repos").read_text(encoding="utf-8"))
-    entry = manifest.get("repositories", {}).get(key)
-    sha = entry.get("version") if isinstance(entry, dict) else None
-    if not isinstance(sha, str) or not SHA.fullmatch(sha):
-        raise ValueError(f"development.repos does not pin the {root.name} bringup checkout")
-    _require_clean_commit(root, sha)
-    return sha
+def _bringup_digest(package: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(package.rglob("*")):
+        if "__pycache__" in path.parts or path.suffix == ".pyc":
+            continue
+        if path.is_symlink():
+            digest.update(f"link:{path.relative_to(package)}:{os.readlink(path)}\n".encode())
+        elif path.is_file():
+            digest.update(f"file:{path.relative_to(package)}:".encode())
+            with path.open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
 
 
 def _container_path(settings: Settings, host_path: Path) -> str:
     return str(Path("/home/ws") / host_path.resolve().relative_to(settings.workspace))
 
 
-def _docker_ros(settings: Settings, arguments: list[str]) -> list[str]:
+def _docker_ros(settings: Settings, arguments: list[str], atlas_setup: Path) -> list[str]:
     shell = (
         "source /opt/ros/jazzy/setup.bash && "
-        "source /home/ws/install/setup.bash && exec " + shlex.join(arguments)
+        "source /home/ws/install/setup.bash && source " + shlex.quote(_container_path(settings, atlas_setup))
+        + " && exec " + shlex.join(arguments)
     )
     return [
         "docker", "exec",
@@ -322,17 +358,82 @@ def _start_dashboard(settings: Settings, job_dir: Path) -> None:
     raise RuntimeError(f"Atlas dashboard did not start; inspect {job_dir / 'dashboard.log'}")
 
 
-def prepare(settings: Settings, job_dir: Path, run_id: str) -> dict:
-    package = _bringup_package(settings)
-    bringup_sha = _require_bringup_pin(settings, package)
+def _start_staged_bridge(settings: Settings, job_dir: Path, atlas_setup: Path) -> Path:
+    runtime = _aaa_runtime_directory()
+    identity = _run(["docker", "inspect", "--format", "{{.Id}}", "drone-aaa"])
+    previous = runtime / "bridge.json"
+    try:
+        _get_json(BRIDGE_URL + "/v1/atlas/snapshot", 1)
+    except OSError:
+        pass
+    else:
+        owner = json.loads(previous.read_text(encoding="utf-8")) if previous.is_file() else {}
+        pid = owner.get("pid")
+        if owner.get("container") != identity or not isinstance(pid, int) or pid <= 1:
+            raise RuntimeError("Port 8765 is in use by another Atlas bridge. Stop that bridge before preparing AAA.")
+        arguments = _run(["docker", "exec", "drone-aaa", "cat", f"/proc/{pid}/cmdline"])
+        if "\0launch\0atlas_bringup\0atlas_bringup.launch.py\0" not in arguments:
+            raise RuntimeError("The running Atlas bridge does not match Athena's previous preparation.")
+        _run(["docker", "exec", "drone-aaa", "kill", "-TERM", str(pid)])
+        for _ in range(30):
+            try:
+                _get_json(BRIDGE_URL + "/v1/atlas/snapshot", 1)
+            except OSError:
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("Previous Atlas bridge is still listening on port 8765.")
+    pid_path = job_dir / "bridge.pid"
+    bridge_log = job_dir / "atlas_bringup.log"
+    shell = (
+        "source /opt/ros/jazzy/setup.bash && source /home/ws/install/setup.bash && source "
+        + shlex.quote(_container_path(settings, atlas_setup))
+        + " && echo $$ > " + shlex.quote(_container_path(settings, pid_path))
+        + " && exec ros2 launch atlas_bringup atlas_bringup.launch.py >> "
+        + shlex.quote(_container_path(settings, bridge_log)) + " 2>&1"
+    )
+    _run([
+        "docker", "exec", "-d", "--user", f"{os.getuid()}:{os.getgid()}", "drone-aaa", "bash", "-lc", shell,
+    ])
+    for _ in range(30):
+        try:
+            if pid_path.is_file():
+                _get_json(BRIDGE_URL + "/v1/atlas/snapshot", 1)
+                _write_json(previous, {"container": identity, "pid": int(pid_path.read_text())})
+                return bridge_log
+        except OSError:
+            pass
+        time.sleep(0.5)
+    raise RuntimeError(f"Atlas bridge did not start; inspect {bridge_log}")
+
+
+def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> dict:
+    deployment = read_job(request["deploy_job_id"], settings)
+    if deployment.get("kind") != "deploy" or deployment.get("state") != "succeeded":
+        raise ValueError("deploy_job_id must identify a successful pinned Pi deployment")
+    deployed = deployment["result"]
+    checkout = Path(deployed["checkout"]).resolve()
+    if not checkout.is_relative_to(settings.workspace):
+        raise ValueError("The deployment belongs to a different workspace")
+    scenario_id = request["scenario_id"]
+    package, manifest = _stage_atlas(job_dir, checkout, deployed["source_sha"], scenario_id, deployed["package_name"])
+    bringup_digest = _bringup_digest(package)
+    atlas_install = job_dir / "atlas_install"
+    atlas_setup = atlas_install / "setup.bash"
+    runtime_workspace = Path("/home/ws")
+    targets = ("px4_ros_bridge", "vicon_receiver", "vicon_velocity_estimator", "drone_bringup")
     with closing(DevelopmentContainer(platform=settings.platform, workspace=settings.workspace)) as development:
-        build = development.call("dev_exec", {
-            "command": "colcon build --base-paths /home/ws/src --packages-select atlas_bringup",
-            "timeout_seconds": 600,
-        })
-    build_log = settings.workspace / Path(build["log_path"]).relative_to("/home/ws")
-    if build["timed_out"] or build["exit_code"] != 0:
+        build = development.call("build_atlas", {
+            "scaffold": _container_path(settings, package),
+            "install": _container_path(settings, atlas_install),
+            "targets": targets,
+        }, dependencies="aaa")
+    build_log = settings.workspace / Path(build["log_path"]).relative_to(runtime_workspace)
+    if build["timed_out"] or build["exit_code"] != 0 or not atlas_setup.is_file():
         raise RuntimeError(f"atlas_bringup build failed; inspect {build_log}: {_tail(build_log)}")
+    if _bringup_digest(package) != bringup_digest:
+        raise ValueError("Staged AAA bringup or scenario changed during the build; prepare AAA again")
+    install_digest = _bringup_digest(atlas_install)
     _start_dashboard(settings, job_dir)
     launcher = settings.platform / "scripts/aaa_launching/drone_in_AAA_launch"
     env = {**os.environ, "WORKSPACE": str(settings.workspace)}
@@ -343,34 +444,13 @@ def prepare(settings: Settings, job_dir: Path, run_id: str) -> dict:
     )
     if code:
         raise RuntimeError(f"AAA preparation failed; inspect {log}: {_tail(log)}")
-    bridge_log = settings.workspace / "log/aaa/atlas_bringup.log"
-    bridge_log.parent.mkdir(parents=True, exist_ok=True)
-    shell = (
-        "source /opt/ros/jazzy/setup.bash && source /home/ws/install/setup.bash && "
-        "exec ros2 launch atlas_bringup atlas_bringup.launch.py >>"
-        + shlex.quote(_container_path(settings, bridge_log)) + " 2>&1"
-    )
-    try:
-        _get_json(BRIDGE_URL + "/v1/atlas/snapshot", 1)
-    except OSError:
-        _run([
-            "docker", "exec", "-d", "--user", f"{os.getuid()}:{os.getgid()}",
-            "drone-aaa", "bash", "-lc", shell,
-        ])
-    for _ in range(30):
-        try:
-            _get_json(BRIDGE_URL + "/v1/atlas/snapshot", 1)
-            break
-        except OSError:
-            time.sleep(0.5)
-    else:
-        raise RuntimeError(f"Atlas bridge did not start; inspect {bridge_log}")
-    request = Request(
+    bridge_log = _start_staged_bridge(settings, job_dir, atlas_setup)
+    dashboard_request = Request(
         DASHBOARD_URL + "/api/atlas/connect",
         data=json.dumps({"host": "127.0.0.1", "port": 8765}).encode(),
         headers={"Content-Type": "application/json"}, method="POST",
     )
-    with urlopen(request, timeout=5) as response:
+    with urlopen(dashboard_request, timeout=5) as response:
         connected = json.load(response)
     if connected.get("connected") is not True:
         raise RuntimeError(f"Atlas dashboard bridge connection failed: {connected}")
@@ -379,8 +459,13 @@ def prepare(settings: Settings, job_dir: Path, run_id: str) -> dict:
         "dashboard_url": DASHBOARD_URL,
         "prepare_log": str(log),
         "bridge_log": str(bridge_log),
-        "manifest": str(package / "config/scenario_manifest.json"),
-        "bringup_sha": bringup_sha,
+        "deploy_job_id": request["deploy_job_id"],
+        "scenario_id": scenario_id,
+        "source_sha": deployed["source_sha"],
+        "manifest": str(manifest),
+        "atlas_setup": str(atlas_setup),
+        "bringup_digest": bringup_digest,
+        "install_digest": install_digest,
         "bringup_build_log": str(build_log),
     }
 
@@ -425,7 +510,7 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     if request.get("props_removed_confirmed") is not True:
         raise ValueError("An operator must freshly confirm propellers are removed for the Pi check")
     deploy_job_id = request["deploy_job_id"]
-    deploy_job = read_job(deploy_job_id)
+    deploy_job = read_job(deploy_job_id, settings)
     if deploy_job.get("kind") != "deploy" or deploy_job.get("state") != "succeeded":
         raise ValueError("deploy_job_id must identify a successful pinned Pi deployment")
     deployed = deploy_job["result"]
@@ -503,12 +588,13 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     return outcome
 
 
-def _emergency_land(settings: Settings, job_dir: Path, run_id: str, scenario_id: str, artifact: Path) -> dict:
+def _emergency_land(settings: Settings, job_dir: Path, run_id: str, scenario_id: str, artifact: Path,
+                    atlas_setup: Path) -> dict:
     command = _docker_ros(settings, [
         "ros2", "run", "atlas_bringup", "atlas-scenario-runner",
         "--emergency-land", "--scenario-id", scenario_id,
         "--run-id", run_id, "--artifact-dir", _container_path(settings, artifact),
-    ])
+    ], atlas_setup)
     log = job_dir / "emergency.log"
     _run_logged(command, log, timeout=120)
     result_path = artifact / "emergency_result.json"
@@ -516,31 +602,43 @@ def _emergency_land(settings: Settings, job_dir: Path, run_id: str, scenario_id:
 
 
 def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
-    deploy_job = read_job(request["deploy_job_id"])
+    deploy_job = read_job(request["deploy_job_id"], settings)
     if deploy_job.get("kind") != "deploy" or deploy_job.get("state") != "succeeded":
         raise ValueError("deploy_job_id must identify a successful pinned Pi deployment")
-    bench_job = read_job(request["bench_job_id"])
+    bench_job = read_job(request["bench_job_id"], settings)
     if bench_job.get("kind") != "bench" or bench_job.get("state") != "succeeded":
         raise ValueError("bench_job_id must identify a successful propellers-off Pi check")
     bench = bench_job["result"]
     if bench["deploy_job_id"] != request["deploy_job_id"]:
         raise ValueError("The Pi check belongs to another deployment")
-    prepare_job = read_job(request["prepare_job_id"])
+    prepare_job = read_job(request["prepare_job_id"], settings)
     if prepare_job.get("kind") != "prepare" or prepare_job.get("state") != "succeeded":
         raise ValueError("prepare_job_id must identify a successful AAA preparation")
-    run_id = str(prepare_job["result"]["run_id"])
+    prepared = prepare_job["result"]
+    run_id = str(prepared["run_id"])
     scenario_id = request["scenario_id"]
     if not IDENTIFIER.fullmatch(scenario_id):
         raise ValueError("Invalid scenario_id")
-    manifest = Path(prepare_job["result"]["manifest"])
-    _require_clean_commit(manifest.parent.parent.parent, prepare_job["result"]["bringup_sha"])
-    data = json.loads(manifest.read_text(encoding="utf-8"))
-    scenario = next((item for item in data["scenarios"] if item["scenario_id"] == scenario_id), None)
-    if scenario is None:
-        raise ValueError(f"Scenario not found in {manifest}: {scenario_id}")
     deployed = deploy_job["result"]
-    if scenario.get("feature_package") != deployed["package_name"]:
-        raise ValueError("AAA scenario must identify the deployed feature_package")
+    if (prepared.get("scenario_id"), prepared.get("deploy_job_id"), prepared.get("source_sha")) != (
+        scenario_id, request["deploy_job_id"], deployed["source_sha"],
+    ):
+        raise ValueError("AAA preparation belongs to a different deployment, scenario, or feature revision")
+    manifest = Path(prepared["manifest"])
+    atlas_setup = Path(prepared["atlas_setup"])
+    _container_path(settings, manifest)
+    _container_path(settings, atlas_setup)
+    if (
+        not manifest.is_file() or not atlas_setup.is_file()
+        or _bringup_digest(manifest.parent.parent) != prepared["bringup_digest"]
+        or _bringup_digest(atlas_setup.parent) != prepared["install_digest"]
+    ):
+        raise ValueError("Staged AAA bringup or scenario changed; prepare AAA again")
+    _scenario(manifest, scenario_id, deployed["package_name"])
+    checkout = Path(deployed["checkout"]).resolve()
+    if not checkout.is_relative_to(settings.workspace):
+        raise ValueError("The deployment belongs to a different workspace")
+    _require_clean_commit(checkout, deployed["source_sha"])
     package = bench["package_name"]
     launch_file = bench["pi_launch_file"]
     launch_arguments = bench["pi_launch_arguments"]
@@ -555,12 +653,12 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         if supplied_value is not None and supplied_value != checked_value:
             raise ValueError(f"{field} differs from the verified propellers-off Pi check")
     simulation_result = _verified_simulation(
-        settings, deployed["repository_path"], deployed["source_sha"], deployed["simulation_result"],
+        settings, deployed["repository_path"], deployed["source_sha"], deployed["simulation_result"], checkout=checkout,
     )
     _run(_docker_ros(settings, [
         "python3", "-c",
         "import importlib; importlib.import_module(" + repr("atlas_bringup.scenarios." + scenario_id) + ")",
-    ]), timeout=30)
+    ], atlas_setup), timeout=30)
     pi_sha = _ssh(
         AAA_PI,
         "git -C ~/drone-platform/workspace/" + shlex.quote(deployed["repository_path"]) + " rev-parse HEAD",
@@ -586,7 +684,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
             "--attempt", "1",
             "--artifact-dir", _container_path(settings, artifact),
             "--confirm-flight",
-        ])
+        ], atlas_setup)
         log = job_dir / "runner.log"
         # Atlas deliberately keeps supervising when landing is uncertain. Do not
         # terminate that process on a host timeout while the vehicle may be armed.
@@ -600,7 +698,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     except Exception as exc:
         runner_error = f"{type(exc).__name__}: {exc}"
         try:
-            result = _emergency_land(settings, job_dir, run_id, scenario_id, artifact)
+            result = _emergency_land(settings, job_dir, run_id, scenario_id, artifact, atlas_setup)
         except Exception as emergency_exc:
             runner_error += f"; emergency landing unavailable: {type(emergency_exc).__name__}: {emergency_exc}"
             result = {"status": "emergency_unconfirmed", "landing_confirmed": False}
@@ -661,13 +759,14 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     return outcome
 
 
-def start_job(kind: str, payload: dict) -> dict[str, str]:
-    settings = Settings.from_env()
-    settings.jobs.mkdir(parents=True, exist_ok=True)
+def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[str, str]:
+    settings = Settings.from_env(project_dir)
+    with workspace_lock(settings.workspace):
+        settings.jobs.mkdir(parents=True, exist_ok=True)
     job_id = uuid.uuid4().hex
     job_dir = settings.jobs / job_id
     job_dir.mkdir()
-    request = {"kind": kind, "payload": payload}
+    request = {"kind": kind, "payload": payload, "workspace": str(settings.workspace)}
     request_path = job_dir / "request.json"
     _write_json(request_path, request)
     _write_json(job_dir / "status.json", {"job_id": job_id, "kind": kind, "state": "queued"})
@@ -679,10 +778,9 @@ def start_job(kind: str, payload: dict) -> dict[str, str]:
     return {"job_id": job_id, "status_path": str(job_dir / "status.json")}
 
 
-def read_job(job_id: str) -> dict[str, object]:
+def read_job(job_id: str, settings: Settings) -> dict[str, object]:
     if not re.fullmatch(r"[0-9a-f]{32}", job_id):
         raise ValueError("job_id must be a 32-character hex ID")
-    settings = Settings.from_env()
     status_path = settings.jobs / job_id / "status.json"
     if not status_path.is_file():
         raise ValueError(f"Unknown AAA job: {job_id}")
@@ -707,7 +805,6 @@ def _aaa_runtime_directory() -> Path:
 
 
 def run_job(request_path: Path) -> None:
-    settings = Settings.from_env()
     job_dir = request_path.parent
     job_id = job_dir.name
     request = json.loads(request_path.read_text(encoding="utf-8"))
@@ -715,6 +812,9 @@ def run_job(request_path: Path) -> None:
     payload = request["payload"]
     status_path = job_dir / "status.json"
     try:
+        settings = Settings.from_env(workspace=Path(request["workspace"]).resolve())
+        if job_dir.resolve() != settings.jobs / job_id:
+            raise ValueError("AAA job does not belong to the requested workspace")
         runtime = _aaa_runtime_directory()
         runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (runtime / "hardware.lock").open("a") as lease:
@@ -729,7 +829,7 @@ def run_job(request_path: Path) -> None:
                 result = deploy(settings, job_dir, payload)
             elif kind == "prepare":
                 prepared.unlink(missing_ok=True)
-                result = prepare(settings, job_dir, job_id)
+                result = prepare(settings, job_dir, job_id, payload)
                 _write_json(prepared, {"job_id": job_id, "workspace": str(settings.workspace)})
             elif kind == "bench":
                 result = check_onboard(settings, job_dir, payload)
@@ -737,7 +837,8 @@ def run_job(request_path: Path) -> None:
                 expected = {"job_id": payload["prepare_job_id"], "workspace": str(settings.workspace)}
                 if not prepared.is_file() or json.loads(prepared.read_text(encoding="utf-8")) != expected:
                     raise ValueError("Use the current AAA preparation job for this workspace.")
-                result = flight(settings, job_dir, payload)
+                with workspace_lock(settings.workspace):
+                    result = flight(settings, job_dir, payload)
             else:
                 raise ValueError(f"Unknown AAA job kind: {kind}")
             _write_json(status_path, {"job_id": job_id, "kind": kind, "state": "succeeded", "result": result})

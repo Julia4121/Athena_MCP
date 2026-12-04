@@ -14,7 +14,7 @@ The plugin uses three directories on the laptop:
 | --- | --- | --- |
 | `ATHENA_PLATFORM_ROOT` | The `drone_platform` Git checkout. It contains the shared ROS development container scripts and the AAA launcher. | `~/drone_platform` |
 | `ATHENA_ATLAS_ROOT` | The Atlas code checkout. The plugin starts its dashboard with `scripts/startup_atlas_dashboard.py` from this directory. That script currently lives in the [`agentic_ai_thesis` repository](https://github.com/Julia4121/agentic_ai_thesis). | `~/Projects/agentic.worktrees/atlas` |
-| `ATHENA_WORKSPACE` | Your host ROS 2 workspace. Its `src` directory holds the ROS repositories; the development container mounts this workspace at `/home/ws`, and AAA job logs and results are also stored here. | `~/drone_platform/.workspaces/development` |
+| `ATHENA_WORKSPACE` | Your host ROS 2 workspace. The container mounts it at `/home/ws`, and Athena stores build outputs and job evidence here. | The folder Codex was launched in |
 
 If you do not already have the checkouts, clone them to the default locations:
 
@@ -24,7 +24,7 @@ mkdir -p "$HOME/Projects/agentic.worktrees"
 git clone git@github.com:Julia4121/agentic_ai_thesis.git "$HOME/Projects/agentic.worktrees/atlas"
 ```
 
-The Atlas directory name is `atlas` to match the default path; the Git repository is named `agentic_ai_thesis`. You need access to these GitHub repositories. This `agentic_ai_thesis` checkout is the Atlas checkout the plugin needs; no additional Atlas package is required. For simulation-only use, you can skip the Atlas checkout.
+The Atlas directory name is `atlas` to match the default path; the Git repository is named `agentic_ai_thesis`. You need access to these GitHub repositories. The plugin uses `agentic_ai_thesis` for the dashboard and ships the ROS bringup packages. For simulation-only use, you can skip the Atlas checkout.
 
 Build the shared ROS development image once, and again when its Dockerfile changes:
 
@@ -32,7 +32,7 @@ Build the shared ROS development image once, and again when its Dockerfile chang
 "$HOME/drone_platform/containers/development/build_image.sh"
 ```
 
-The defaults above work without setting environment variables. If your checkouts or workspace are elsewhere, export the matching paths before launching Codex, then restart Codex so its MCP processes inherit them:
+Set any path overrides before launching Codex so its MCP processes inherit them:
 
 ```bash
 export ATHENA_PLATFORM_ROOT="$HOME/path/to/drone_platform"
@@ -47,10 +47,10 @@ codex plugin add athena-ros2@athena-mcp
 
 Restart Codex after installation. The plugin has two MCP entries:
 
-- `athena-ros2` runs on the laptop host and starts a development container on the session's first tool call. `dev_exec` runs ROS build and debugging commands there. `build_world` prepares worlds there, and `run_simulation_test` runs Gazebo, PX4 SITL, and ROS and stores evidence under `/home/ws/agent/athena/simulation/`.
+- `athena-ros2` runs on the laptop host and starts a development container on the session's first tool call. `build_packages` builds named ROS packages, and `dev_exec` runs debugging commands there. `build_world` prepares worlds there, and `run_simulation_test` runs Gazebo, PX4 SITL, and ROS and stores evidence under `/home/ws/agent/athena/simulation/`.
 - `athena-aaa` runs on the laptop host. `deploy_onboard`, `check_onboard`, `prepare_aaa`, and `run_aaa_test` start inspectable jobs; `aaa_status` reads their progress and artifacts. The physical flight path uses the maintained `drone_platform` launcher and Atlas runner/dashboard.
 
-For separate tasks, create a Git worktree for each task and open its Codex session there. You manage the worktrees and select each task's ROS workspace with `ATHENA_WORKSPACE` before launching Codex. Use separate ROS workspaces for concurrent builds or simulations so each has its own `build`, `install`, and `log` directories. Opening a worktree by itself leaves the ROS workspace selection at its configured value.
+Pass the host folder Codex was launched in as `project_dir` on Athena tool calls. An explicit `ATHENA_WORKSPACE` overrides it. Athena uses that folder directly. Its `src` directory holds imported repositories, and feature packages can live at the workspace root or under `src`. Sessions using the same folder share their source, build outputs, and logs, with build writes serialized.
 
 Each active development session has its own container and network namespace. The container is removed at session close or after five minutes with no active Athena tool calls. A build, command, or simulation keeps it active until the call finishes. The selected host workspace retains source files, builds, and run evidence. Run any process you need to keep alive as a foreground tool call. Physical AAA jobs use the separate supervised stack and run one at a time across sessions.
 
@@ -58,7 +58,7 @@ Use the [Athena planning skill](plugins/athena-ros2/skills/athena-planning/SKILL
 
 The [Gazebo skill](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md) verifies the ROS application when simulation is needed. It can add larger layouts, more obstacles, and fault cases. The [AAA skill](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md) uses the same ROS launch and exact commit that passed the agreed in-bounds scenario with the Dev drone in simulation. Atlas supervises the physical run and records its results.
 
-Physical test scenarios live in the ROS package `atlas_bringup` inside `athena_NN`; each scenario adds a module and manifest entry there. In the standard workspace, `drone_platform`'s development manifest checks out `athena_01`, which already contains this package. The repository helper seeds `sim_bringup` but does not scaffold `atlas_bringup` in a newly created `athena_NN`, so AAA needs that package to be added or restored first. This ROS package is separate from the dashboard checkout set by `ATHENA_ATLAS_ROOT`.
+Athena ships `sim_bringup` and `atlas_bringup`. Gazebo prepares the pinned PX4 messages and the bundled simulation package as needed. AAA imports the complete set of repositories from the platform's development, groundstation, and onboard manifests, using the bundled bringup packages for the numbered Athena entries. The feature repository owns the AAA scenario module and manifest.
 
 ## Simulation
 

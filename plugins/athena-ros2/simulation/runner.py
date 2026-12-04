@@ -9,6 +9,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import time
@@ -20,6 +21,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field, field_validator
 
 from simulation import config
+from workspace import colcon_sources, ros_packages
 from simulation.evidence import (
     contact_topics,
     list_topics_with_status,
@@ -99,7 +101,8 @@ def _ros_setup_files(workspace: Path) -> list[Path]:
     files = [Path("/opt/ros/jazzy/setup.bash")]
     if underlay := os.environ.get("SIM_EVAL_PX4_MSGS_SETUP"):
         files.append(Path(underlay))
-    files.append(workspace / "install/setup.bash")
+    if (workspace / "install/setup.bash").is_file():
+        files.append(workspace / "install/setup.bash")
     return files
 
 
@@ -322,8 +325,8 @@ def _resolve_drone_sdf(drone_model: config.DroneModel, drone_sdf: str | None) ->
 
 
 def _preflight(workspace: Path, drone: Path, world: Path, timeout_seconds: int) -> None:
-    if not workspace.is_dir() or not (workspace / "install/setup.bash").is_file():
-        raise ValueError("Build the ROS workspace with colcon first; install/setup.bash is required.")
+    if not workspace.is_dir():
+        raise ValueError("The ROS workspace must exist.")
     if not drone.is_file() or not world.is_file():
         raise ValueError("The selected drone SDF and world_sdf must be existing files in this container.")
     if not 1 <= timeout_seconds <= config.MAX_TEST_TIMEOUT_SECONDS:
@@ -467,18 +470,16 @@ def _verify_flight_completion(result: dict) -> None:
         result["diagnostics"].append(f"Flight ended without verified touchdown and disarm after takeoff. {error}")
 
 
-def _sim_bringup_source(workspace: Path) -> Path:
-    candidates = sorted(
-        path for path in (workspace / "src").glob("athena_*/sim_bringup")
-        if re.fullmatch(r"athena_\d+", path.parent.name)
-        and (path / "package.xml").is_file()
-    )
-    if len(candidates) != 1:
+def _require_executable(program: str, workspace: Path) -> None:
+    # A bare command name is resolved through PATH by the OS; only check explicit paths.
+    if "/" not in program:
+        return
+    path = Path(program) if Path(program).is_absolute() else workspace / program
+    if path.is_file() and not os.access(path, os.X_OK):
         raise ValueError(
-            f"Expected one sim_bringup under {workspace / 'src'}/athena_NN. "
-            "Prepare the Athena bringup source in this workspace."
+            f"Test command {program} is not executable. Run chmod +x on it or pass "
+            f'["python3", "{program}"] as test_argv.'
         )
-    return candidates[0]
 
 
 def _source_revision(workspace: Path, source_repository_path: str | None) -> dict[str, object] | None:
@@ -498,7 +499,7 @@ def _source_revision(workspace: Path, source_repository_path: str | None) -> dic
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     status = subprocess.run(
-        ["git", "-C", str(source), "status", "--porcelain=v1", "--untracked-files=all"],
+        ["git", "--no-optional-locks", "-C", str(source), "status", "--porcelain=v1", "--untracked-files=all"],
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     return {"repository_path": str(source), "sha": sha, "dirty": bool(status)}
@@ -506,8 +507,15 @@ def _source_revision(workspace: Path, source_repository_path: str | None) -> dic
 
 def _require_application_in_source(source_repository_path: str, package: str) -> None:
     source = Path(source_repository_path).expanduser().resolve()
-    for manifest in source.rglob("package.xml"):
-        if any(part in {"build", "install", "log", ".git"} for part in manifest.relative_to(source).parts):
+    # Check the feature's files. A dependency checkout or staged harness can sit inside the workspace Git root.
+    files = subprocess.run(
+        ["git", "-C", str(source), "ls-files", "--cached", "--others", "--exclude-standard", "-z",
+         "--", "package.xml", ":(glob)**/package.xml"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    for name in filter(None, files.split("\0")):
+        manifest = source / name
+        if not manifest.is_file() or not manifest.resolve().is_relative_to(source):
             continue
         if ET.parse(manifest).getroot().findtext("name") == package:
             return
@@ -529,6 +537,7 @@ def run_test(
     *,
     drone_model: config.DroneModel = "x500",
     test_kind: config.TestKind = "flight",
+    headed: bool = False,
 ) -> dict[str, object]:
     """Return observed execution facts and artifacts, without a causal verdict."""
 
@@ -573,6 +582,9 @@ def run_test(
             raise ValueError(f"Unsupported test_kind {test_kind!r}.")
         if not test_argv or any(not isinstance(part, str) or not part for part in test_argv):
             raise ValueError("test_argv must be a non-empty list of command arguments.")
+        _require_executable(test_argv[0], workspace)
+        if headed and not os.environ.get("DISPLAY"):
+            raise ValueError("headed=True needs a desktop display; the Athena container has no DISPLAY.")
         if record_topics and any(not topic.startswith("/") for topic in record_topics):
             raise ValueError("record_topics must contain absolute ROS topic names.")
         drone = _resolve_drone_sdf(drone_model, drone_sdf)
@@ -620,15 +632,18 @@ def run_test(
             "record_topics": record_topics or [],
             "px4_parameters": parameters,
             "disable_rendering_sensors": disable_rendering_sensors,
+            "headed": headed,
         }
         base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
-        if application_launch is not None:
+        packages = [application_launch.package] if application_launch else []
+        if "px4_msgs" not in packages and any(package.findtext("name") == "px4_msgs" for _, package in ros_packages(workspace)):
+            packages.append("px4_msgs")
+        if packages:
             enter_phase("application_build")
             application_build = subprocess.run(
                 [
                     "colcon", "--log-base", str(run_dir / "application_colcon_logs"),
-                    "build", "--base-paths", str(workspace / "src"),
-                    "--packages-up-to", application_launch.package,
+                    "build", *colcon_sources(workspace), "--packages-up-to", *packages,
                 ],
                 cwd=workspace, env=base_env, capture_output=True, text=True,
                 timeout=600, check=False,
@@ -649,9 +664,11 @@ def run_test(
             enter_phase("application_preflight")
             _validate_application_launch(application_launch, workspace, base_env)
         enter_phase("scaffold_build")
+        scaffold = run_dir / "sim_bringup"
+        shutil.copytree(BUNDLED_SCAFFOLD, scaffold, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         build_command = [
             "colcon", "--log-base", str(run_dir / "scaffold_colcon_logs"),
-            "build", "--base-paths", str(_sim_bringup_source(workspace)),
+            "build", "--base-paths", str(scaffold),
             "--build-base", str(run_dir / "scaffold_build"),
             "--install-base", str(run_dir / "scaffold_install"),
             "--packages-select", "sim_bringup",
@@ -705,6 +722,13 @@ def run_test(
             result["timed_out"] = True
             result["timeout_phase"] = "bringup"
             raise TimeoutError("sim_bringup did not become ready before the startup deadline.")
+        if headed:
+            # The bringup runs a headless server; attach a GUI client in the same
+            # Gazebo partition. Finalization stops it with the other processes.
+            gui, log = _start(["gz", "sim", "-g"], env=run_env, cwd=workspace, log_path=run_dir / "gazebo_gui.log")
+            processes["gazebo_gui"] = gui
+            logs.append(log)
+            result["artifacts"]["gazebo_gui_log"] = str(run_dir / "gazebo_gui.log")
         enter_phase("evidence_recording")
         available = list_topics_with_status(run_env)
         contacts = contact_topics(effective_drone)

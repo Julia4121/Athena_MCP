@@ -43,6 +43,10 @@ class SourceRevisionTests(unittest.TestCase):
             self.assertEqual(len(clean["sha"]), 40)
             self.assertFalse(clean["dirty"])
             _require_application_in_source(str(source), "feature")
+            (source / ".git/info/exclude").write_text("/src/imported/\n")
+            imported = source / "src/imported"
+            imported.mkdir(parents=True)
+            (imported / "package.xml").write_text("<package><name>unrelated_package</name></package>\n")
             with self.assertRaisesRegex(ValueError, "not in"):
                 _require_application_in_source(str(source), "unrelated_package")
             package.write_text("<package><name>feature_updated</name></package>\n")

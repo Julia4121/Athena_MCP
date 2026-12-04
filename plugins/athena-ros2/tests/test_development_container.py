@@ -1,7 +1,6 @@
 """Exercise the session idle timer without starting Docker."""
 
 from concurrent.futures import ThreadPoolExecutor
-from subprocess import CompletedProcess
 from threading import Event
 from unittest.mock import Mock
 
@@ -13,7 +12,7 @@ def test_only_the_current_idle_timer_can_stop_the_container(monkeypatch, tmp_pat
     start, stop = Mock(), Mock()
     monkeypatch.setattr(runtime, "_start", start)
     monkeypatch.setattr(runtime, "_stop", stop)
-    monkeypatch.setattr(development.subprocess, "run", lambda *_args, **_kwargs: CompletedProcess([], 0, "{}"))
+    monkeypatch.setattr(runtime, "_call_worker", lambda *_args: {})
     timers = []
 
     def timer(_seconds, expire, *, args):
@@ -43,9 +42,9 @@ def test_closing_the_session_waits_for_the_active_tool(monkeypatch, tmp_path):
     def run(*_args, **_kwargs):
         started.set()
         assert done.wait(5)
-        return CompletedProcess([], 0, "{}")
+        return {}
 
-    monkeypatch.setattr(development.subprocess, "run", run)
+    monkeypatch.setattr(runtime, "_call_worker", run)
     with ThreadPoolExecutor() as executor:
         job = executor.submit(runtime.call, "dev_exec", {})
         assert started.wait(5)

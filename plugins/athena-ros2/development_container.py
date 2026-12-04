@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 from simulation.config import PLUGIN_ROOT
+from workspace import git, needs_px4, platform_root, prepare_directories, resolve_workspace, stage_dependencies, workspace_lock
 
 IDLE_SECONDS = 300
 IMAGE = "drone-development-jazzy:latest"
@@ -20,8 +23,8 @@ CONTAINER_PLUGIN = "/opt/athena_ros2_plugin"
 class DevelopmentContainer:
     def __init__(self, *, platform: Path | None = None, workspace: Path | None = None,
                  idle_seconds: float = IDLE_SECONDS) -> None:
-        self.platform = (platform or Path(os.environ.get("ATHENA_PLATFORM_ROOT", Path.home() / "drone_platform"))).expanduser().resolve()
-        self.workspace = (workspace or Path(os.environ.get("ATHENA_WORKSPACE", self.platform / ".workspaces/development"))).expanduser().resolve()
+        self.platform = (platform or platform_root()).resolve()
+        self.workspace = (workspace or resolve_workspace()).resolve()
         self.name = f"athena-dev-{uuid.uuid4().hex[:12]}"
         self.idle_seconds = idle_seconds
         self._lock = threading.Lock()
@@ -49,6 +52,14 @@ class DevelopmentContainer:
             "--volume", f"{self.workspace}:/home/ws:rw",
             "--volume", f"{PLUGIN_ROOT}:{CONTAINER_PLUGIN}:ro",
         ]
+        # Linked worktrees point outside their checkout for Git's index and refs.
+        if (self.workspace / ".git").is_file():
+            for directory in sorted({
+                git(self.workspace, "rev-parse", "--absolute-git-dir"),
+                git(self.workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+            }):
+                if not Path(directory).is_relative_to(self.workspace):
+                    command.extend(["--volume", f"{directory}:{directory}:ro"])
         if Path("/dev/dri").is_dir():
             command.extend(["--device", "/dev/dri"])
         if display := os.environ.get("DISPLAY"):
@@ -125,25 +136,29 @@ class DevelopmentContainer:
             if self._active == 0:
                 self._stop()
 
-    def call(self, tool: str, arguments: dict) -> dict:
+    def call(self, tool: str, arguments: dict, *, dependencies: str | None = None) -> dict:
         with self._lock:
             if self._closed:
                 raise RuntimeError("The Athena session is closed.")
             self._cancel_idle_timer()
-            self._start()
             self._active += 1
         try:
-            result = subprocess.run([
-                "docker", "exec", "--interactive", "--user", f"{os.getuid()}:{os.getgid()}",
-                "--workdir", CONTAINER_PLUGIN,
-                "--env", "UV_PROJECT_ENVIRONMENT=/home/ws/.athena-mcp-venv",
-                "--env", "UV_CACHE_DIR=/home/ws/.athena-uv-cache",
-                self.name, "uv", "run", "--project", CONTAINER_PLUGIN, "--locked", "python",
-                f"{CONTAINER_PLUGIN}/server.py", "--worker", tool,
-            ], input=json.dumps(arguments), capture_output=True, text=True, check=False)
-            if result.returncode != 0:
-                raise RuntimeError((result.stderr or result.stdout).strip()[-3000:] or f"Athena worker exited {result.returncode}.")
-            return json.loads(result.stdout)
+            # Keep general debugging commands usable while a build or simulation owns the workspace.
+            writes_build = tool in {"build_packages", "build_atlas", "run_simulation_test"} or (
+                tool == "dev_exec" and re.search(r"\bcolcon\b", arguments.get("command", "")) is not None
+            )
+            guard = workspace_lock(self.workspace) if writes_build or dependencies else nullcontext()
+            with guard:
+                prepare_directories(self.workspace)
+                if dependencies is None and (
+                    tool == "run_simulation_test" or (tool == "build_packages" and needs_px4(self.workspace, arguments["packages"]))
+                ):
+                    dependencies = "px4"
+                if dependencies:
+                    stage_dependencies(self.platform, self.workspace, dependencies)
+                with self._lock:
+                    self._start()
+                return self._call_worker(tool, arguments)
         finally:
             with self._lock:
                 self._active -= 1
@@ -155,3 +170,16 @@ class DevelopmentContainer:
                         self._timer = threading.Timer(self.idle_seconds, self._expire, args=(self._idle_deadline,))
                         self._timer.daemon = True
                         self._timer.start()
+
+    def _call_worker(self, tool: str, arguments: dict) -> dict:
+        result = subprocess.run([
+            "docker", "exec", "--interactive", "--user", f"{os.getuid()}:{os.getgid()}",
+            "--workdir", CONTAINER_PLUGIN,
+            "--env", "UV_PROJECT_ENVIRONMENT=/home/ws/.athena-mcp-venv",
+            "--env", "UV_CACHE_DIR=/home/ws/.athena-uv-cache",
+            self.name, "uv", "run", "--project", CONTAINER_PLUGIN, "--locked", "python",
+            f"{CONTAINER_PLUGIN}/server.py", "--worker", tool,
+        ], input=json.dumps(arguments), capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or result.stdout).strip()[-3000:] or f"Athena worker exited {result.returncode}.")
+        return json.loads(result.stdout)

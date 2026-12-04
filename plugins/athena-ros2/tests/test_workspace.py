@@ -1,0 +1,127 @@
+"""Host workspace selection and manifest staging without ROS or network access."""
+
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from workspace import (
+    MANIFESTS,
+    colcon_sources,
+    feature_checkout,
+    git,
+    manifest_pins,
+    needs_px4,
+    prepare_directories,
+    resolve_workspace,
+    stage_dependencies,
+    workspace_lock,
+)
+
+
+def _commit(path: Path, filename: str = "code.py", content: str = "content") -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "--quiet")
+    (path / filename).write_text(content)
+    git(path, "add", filename)
+    git(path, "-c", "user.name=Athena Test", "-c", "user.email=athena@example.invalid", "commit", "--quiet", "-m", "Fixture")
+    return git(path, "rev-parse", "HEAD")
+
+
+def _manifest(platform: Path, name: str, repos: dict) -> None:
+    (platform / "manifests").mkdir(parents=True, exist_ok=True)
+    (platform / "manifests" / name).write_text(yaml.safe_dump({"repositories": repos}))
+
+
+def _pin(path: Path, sha: str) -> dict:
+    return {"type": "git", "url": str(path), "version": sha}
+
+
+def test_launch_folders_and_explicit_override(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("ATHENA_WORKSPACE", raising=False)
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    assert resolve_workspace(str(first)) == first
+    assert resolve_workspace(str(second)) == second
+    assert resolve_workspace(str(first)) == first
+    with pytest.raises(ValueError, match="project_dir"):
+        resolve_workspace()
+    monkeypatch.setenv("ATHENA_WORKSPACE", str(first))
+    assert resolve_workspace(str(second)) == first
+
+
+def test_stages_all_three_manifests_and_reuses_shared_entries(tmp_path) -> None:
+    platform = tmp_path / "platform"
+    workspace = tmp_path / "task"
+    _commit(workspace)
+    paths = ["src/dev_only", "src/px4_bridge", "src/vendor/onboard_only"]
+    pins = {}
+    for path in paths:
+        upstream = tmp_path / "upstream" / Path(path).name
+        pins[path] = _pin(upstream, _commit(upstream))
+    _manifest(platform, MANIFESTS[0], {paths[0]: pins[paths[0]], "src/athena_01": pins[paths[0]]})
+    _manifest(platform, MANIFESTS[1], {paths[1]: pins[paths[1]]})
+    _manifest(platform, MANIFESTS[2], {path: pins[path] for path in paths[1:]})
+    with workspace_lock(workspace):
+        prepare_directories(workspace)
+        stage_dependencies(platform, workspace, "aaa")
+        stage_dependencies(platform, workspace, "aaa")
+    assert not (workspace / "src/athena_01").exists()
+    assert [git(workspace / path, "rev-parse", "HEAD") for path in paths] == [pins[path]["version"] for path in paths]
+    (workspace / "src/feature").mkdir()
+    (workspace / "src/feature/user.py").touch()
+    (workspace / "build").mkdir()
+    changed = git(workspace, "status", "--porcelain", "--untracked-files=all")
+    assert changed == "?? src/feature/user.py"
+    (workspace / paths[1] / "code.py").write_text("locally edited")
+    with pytest.raises(ValueError, match="files were preserved"):
+        stage_dependencies(platform, workspace, "aaa")
+    assert (workspace / paths[1] / "code.py").read_text() == "locally edited"
+
+
+def test_conflicting_pins_fail_before_staging(tmp_path) -> None:
+    for manifest, value in zip(MANIFESTS, "aab", strict=True):
+        _manifest(tmp_path, manifest, {"src/px4_bridge": _pin(tmp_path, value * 40)})
+    with pytest.raises(ValueError, match="Conflicting platform manifest pins"):
+        manifest_pins(tmp_path)
+
+
+def test_selects_packages_at_workspace_root_and_under_src(tmp_path) -> None:
+    project = tmp_path
+    dependency = project / "src/driver"
+    dependency.mkdir(parents=True)
+    legacy = project / "src/athena_01"
+    legacy.mkdir()
+    (project / "package.xml").write_text("<package><name>demo</name><depend>driver</depend></package>")
+    (dependency / "package.xml").write_text("<package><name>driver</name><exec_depend>px4_msgs</exec_depend></package>")
+    assert needs_px4(project, ["demo"])
+    assert needs_px4(project, ["driver"])
+    assert not needs_px4(project, ["other"])
+    assert colcon_sources(project) == ["--base-paths", str(dependency), "--paths", str(project)]
+
+
+def test_feature_checkout_can_be_launch_folder(tmp_path) -> None:
+    _commit(tmp_path)
+    origin = "git@example.org:team/feature.git"
+    git(tmp_path, "remote", "add", "origin", origin)
+    assert feature_checkout(tmp_path, "src/feature", origin) == tmp_path
+    with pytest.raises(ValueError, match="No feature checkout"):
+        feature_checkout(tmp_path, "src/feature", "git@example.org:team/other.git")
+
+
+def test_stages_only_px4_for_simulation_and_reuses_an_existing_path(tmp_path) -> None:
+    platform = tmp_path / "platform"
+    upstream = tmp_path / "upstream"
+    sha = _commit(upstream, "package.xml", "<package><name>px4_msgs</name></package>")
+    _manifest(platform, "groundstation.repos", {
+        "src/vendor/px4_msgs": _pin(upstream, sha), "src/unused": _pin(tmp_path / "missing", "a" * 40),
+    })
+    workspace = tmp_path / "task"
+    (workspace / "src").mkdir(parents=True)
+    subprocess.run(["git", "clone", "--quiet", str(upstream), str(workspace / "src/px4")], check=True)
+    stage_dependencies(platform, workspace, "px4")
+    assert not (workspace / "src/vendor/px4_msgs").exists()
+    assert not (workspace / "src/unused").exists()

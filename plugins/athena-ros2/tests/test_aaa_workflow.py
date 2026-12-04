@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import io
 import json
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import aaa_workflow as aaa
+from workspace import git
 
 
 class AAAWorkflowTests(unittest.TestCase):
@@ -117,8 +119,12 @@ class AAAWorkflowTests(unittest.TestCase):
 
         with patch.object(aaa, "_verified_simulation", return_value="/tmp/sim-result.json"), patch.object(
             aaa, "_manifest_repository", return_value="git@github.com:Julia4121/new_sensor.git"
-        ), patch.object(aaa, "_require_clean_commit"), patch.object(
-            aaa, "_git", side_effect=["git@github.com:Julia4121/drone_platform.git", platform_sha + "\trefs/heads/main", source_sha + "\trefs/heads/main"]
+        ), patch.object(aaa, "feature_checkout", return_value=self.workspace / "src/new_sensor"), patch.object(
+            aaa, "_require_clean_commit"
+        ), patch.object(aaa, "_git", side_effect=[
+            "git@github.com:Julia4121/drone_platform.git", platform_sha + "\trefs/heads/main",
+            "git@github.com:Julia4121/new_sensor.git", source_sha + "\trefs/heads/main",
+        ]
         ), patch.object(aaa, "_pi_git_access", side_effect=[False, True]) as access, patch.object(
             aaa, "_pi_disarmed"
         ) as disarmed, patch.object(aaa, "_run", side_effect=run), patch.object(
@@ -131,12 +137,12 @@ class AAAWorkflowTests(unittest.TestCase):
         self.assertEqual([command[-1] for command in commands], ["pi", "normal"])
 
     def _flight_inputs(self, status: str = "passed", disarm_after: bool = True) -> tuple[Path, dict]:
-        bringup = self.workspace / "src/athena_01/atlas_bringup"
+        bringup = self.settings.jobs / ("p" * 32) / "atlas_bringup"
         (bringup / "config").mkdir(parents=True)
         manifest = bringup / "config/scenario_manifest.json"
-        manifest.write_text(json.dumps({"scenarios": [{
+        manifest.write_text(json.dumps({"recording_topics": [], "scenarios": [{
             "scenario_id": "test-hover", "feature_package": "new_sensor",
-            "scenario_deadline_seconds": 90,
+            "scenario_deadline_seconds": 90, "steps": [],
         }]}))
         job_dir = self.workspace / "flight-job"
         job_dir.mkdir()
@@ -156,15 +162,19 @@ class AAAWorkflowTests(unittest.TestCase):
         }
         self.disarm_after = disarm_after
         self.manifest = manifest
+        self.atlas_setup = bringup.parent / "atlas_install/setup.bash"
+        self.atlas_setup.parent.mkdir()
+        self.atlas_setup.write_text("")
+        self.bringup_digest = aaa._bringup_digest(bringup)
         self.simulation_path.write_text(json.dumps(self._passing_simulation()))
         return job_dir, request
 
-    def _mock_jobs(self, job_id: str) -> dict:
+    def _mock_jobs(self, job_id: str, _settings: aaa.Settings) -> dict:
         if job_id == "d" * 32:
             return {"kind": "deploy", "state": "succeeded", "result": {
                 "package_name": "new_sensor", "source_sha": "a" * 40,
                 "simulation_result": str(self.simulation_path),
-                "repository_path": "src/new_sensor",
+                "repository_path": "src/new_sensor", "checkout": str(self.workspace / "src/new_sensor"),
             }}
         if job_id == "b" * 32:
             return {"kind": "bench", "state": "succeeded", "result": {
@@ -174,7 +184,9 @@ class AAAWorkflowTests(unittest.TestCase):
             }}
         return {"kind": "prepare", "state": "succeeded", "result": {
             "run_id": "run-1", "manifest": str(self.manifest),
-            "bringup_sha": "b" * 40,
+            "source_sha": "a" * 40, "scenario_id": "test-hover", "deploy_job_id": "d" * 32,
+            "atlas_setup": str(self.atlas_setup), "bringup_digest": self.bringup_digest,
+            "install_digest": aaa._bringup_digest(self.atlas_setup.parent),
         }}
 
     def _mock_runner(self, _command: list[str], _log: Path, *, timeout: int | None) -> int:
@@ -283,8 +295,48 @@ class AAAWorkflowTests(unittest.TestCase):
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
             aaa, "_require_clean_commit"
         ):
-            with self.assertRaisesRegex(ValueError, "feature_package"):
+            with self.assertRaisesRegex(ValueError, "bringup or scenario changed"):
                 aaa.flight(self.settings, job_dir, request)
+
+    def test_prepare_stages_only_the_committed_feature_scenario(self) -> None:
+        feature = self.workspace / "src/new_sensor"
+        scenario = feature / "athena/aaa/test-hover"
+        scenario.mkdir(parents=True)
+        (scenario / "manifest.json").write_text(json.dumps({"recording_topics": [], "scenarios": [{
+            "scenario_id": "test-hover", "feature_package": "new_sensor", "scenario_deadline_seconds": 90, "steps": [],
+        }]}))
+        (scenario / "scenario.py").write_text("def run(context, scenario):\n    return None\n")
+        git(feature, "init", "--quiet")
+        git(feature, "add", ".")
+        git(feature, "-c", "user.name=Athena Test", "-c", "user.email=athena@example.invalid", "commit", "-qm", "Scenario")
+        sha = git(feature, "rev-parse", "HEAD")
+        request = {"deploy_job_id": "d" * 32, "scenario_id": "test-hover"}
+        deploy = {"kind": "deploy", "state": "succeeded", "result": {
+            "checkout": str(feature), "source_sha": sha, "package_name": "new_sensor",
+        }}
+        job = self.settings.jobs / ("p" * 32)
+        job.mkdir(parents=True)
+
+        def build(_tool, arguments, *, dependencies):
+            self.assertEqual(dependencies, "aaa")
+            self.assertEqual(arguments["scaffold"], f"/home/ws/{job.relative_to(self.workspace)}/atlas_bringup")
+            install = job / "atlas_install"
+            install.mkdir()
+            (install / "setup.bash").touch()
+            return {"exit_code": 0, "timed_out": False, "log_path": "/home/ws/agent/athena/build.log"}
+
+        with patch.object(aaa, "read_job", return_value=deploy), patch.object(aaa, "DevelopmentContainer") as runtime, patch.object(
+            aaa, "_start_dashboard"
+        ), patch.object(aaa, "_run_logged", return_value=0), patch.object(
+            aaa, "_start_staged_bridge", return_value=job / "bridge.log"
+        ), patch.object(aaa, "urlopen", return_value=io.BytesIO(b'{"connected": true}')):
+            runtime.return_value.call.side_effect = build
+            result = aaa.prepare(self.settings, job, "p" * 32, request)
+        package = job / "atlas_bringup"
+        self.assertEqual(result["source_sha"], sha)
+        self.assertEqual(result["bringup_digest"], aaa._bringup_digest(package))
+        self.assertEqual((package / "atlas_bringup/scenarios/test-hover.py").read_text(), (scenario / "scenario.py").read_text())
+        self.assertFalse((self.workspace / "src/athena_01").exists())
 
     def test_failed_flight_keeps_pi_launch_when_disarm_is_uncertain(self) -> None:
         job_dir, request = self._flight_inputs(status="failed", disarm_after=False)
@@ -350,7 +402,7 @@ class AAAWorkflowTests(unittest.TestCase):
         job_dir = self.workspace / "agent/athena/aaa/jobs" / ("a" * 32)
         job_dir.mkdir(parents=True)
         request_path = job_dir / "request.json"
-        request_path.write_text(json.dumps({"kind": "bench", "payload": {}}))
+        request_path.write_text(json.dumps({"kind": "bench", "payload": {}, "workspace": str(self.workspace)}))
 
         def failed_check(_settings: aaa.Settings, path: Path, _payload: dict) -> None:
             aaa._write_json(path / "outcome.json", {"disarmed_confirmed": False})
@@ -369,7 +421,7 @@ class AAAWorkflowTests(unittest.TestCase):
         job_dir = self.settings.jobs / ("a" * 32)
         job_dir.mkdir(parents=True)
         request = job_dir / "request.json"
-        request.write_text(json.dumps({"kind": "prepare", "payload": {}}))
+        request.write_text(json.dumps({"kind": "prepare", "payload": {}, "workspace": str(self.workspace)}))
         self.hardware_state.mkdir()
         with (self.hardware_state / "hardware.lock").open("a") as active:
             fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -383,7 +435,7 @@ class AAAWorkflowTests(unittest.TestCase):
         job_dir.mkdir(parents=True)
         request = job_dir / "request.json"
         prepared_id = "b" * 32
-        request.write_text(json.dumps({"kind": "flight", "payload": {"prepare_job_id": prepared_id}}))
+        request.write_text(json.dumps({"kind": "flight", "payload": {"prepare_job_id": prepared_id}, "workspace": str(self.workspace)}))
         self.hardware_state.mkdir()
         (self.hardware_state / "prepared.json").write_text(json.dumps({
             "job_id": prepared_id, "workspace": str(self.root / "other-workspace"),

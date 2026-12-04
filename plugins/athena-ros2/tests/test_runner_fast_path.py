@@ -138,7 +138,6 @@ def test_runner_can_use_test_owned_or_separate_application(
     monkeypatch.setattr(runner, "_source_revision", lambda *_args: None)
     source_env = Mock(side_effect=lambda *_args: {})
     monkeypatch.setattr(runner, "_source_env", source_env)
-    monkeypatch.setattr(runner, "_sim_bringup_source", lambda *_args: workspace / "src/sim_bringup")
     monkeypatch.setattr(runner, "_read_status", lambda *_args: {"phase": "ready"})
     monkeypatch.setattr(runner, "_cleanup_bringup_children", lambda *_args: {})
     monkeypatch.setattr(runner, "list_topics_with_status", lambda *_args: ["/fmu/out/vehicle_status"])
@@ -236,3 +235,13 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert source_env.call_count == (3 if separate_application else 2)
     assert validate_application.called == separate_application
     assert ("application_launch" in result["phase_seconds"]) == separate_application
+
+
+def test_test_command_must_be_executable(tmp_path: Path) -> None:
+    script = tmp_path / "scenario.py"
+    script.write_text("print('ok')\n")
+    with pytest.raises(ValueError, match="not executable"):
+        runner._require_executable("./scenario.py", tmp_path)
+    runner._require_executable("python3", tmp_path)
+    script.chmod(0o755)
+    runner._require_executable(str(script), tmp_path)

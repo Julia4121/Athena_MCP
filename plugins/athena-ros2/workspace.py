@@ -1,0 +1,254 @@
+"""Select a host workspace and prepare its pinned ROS sources."""
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+
+CONTAINER_WORKSPACE = Path("/home/ws")
+MANIFESTS = ("development.repos", "groundstation.repos", "onboard.repos")
+NUMBERED_BRINGUP = re.compile(r"athena_\d+")
+REPOSITORY_PATH = re.compile(r"src/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
+SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def platform_root() -> Path:
+    return Path(os.environ.get("ATHENA_PLATFORM_ROOT", Path.home() / "drone_platform")).expanduser().resolve()
+
+
+def resolve_workspace(project_dir: str | None = None) -> Path:
+    override = os.environ.get("ATHENA_WORKSPACE")
+    if not override and not project_dir:
+        raise ValueError("Pass the Codex launch folder as project_dir or set ATHENA_WORKSPACE.")
+    path = Path(override or project_dir).expanduser()
+    if not path.is_absolute():
+        raise ValueError("The Athena workspace must be an absolute host path.")
+    path = path.resolve()
+    if not path.is_dir() and (not override or path.exists()):
+        raise ValueError(f"Athena workspace is not a directory: {path}")
+    return path
+
+
+def git(path: Path, *arguments: str, required: bool = True, timeout: int = 30) -> str | None:
+    if not path.is_dir() and not required:
+        return None
+    result = subprocess.run(
+        ["git", "-C", str(path), *arguments], capture_output=True, text=True, timeout=timeout,
+    )
+    if result.returncode == 0:
+        return result.stdout.strip()
+    if required:
+        raise ValueError(f"Git {' '.join(arguments[:2])} failed in {path}: {result.stderr.strip()}")
+    return None
+
+
+def git_root(path: Path) -> Path | None:
+    root = git(path, "rev-parse", "--show-toplevel", required=False)
+    return Path(root).resolve() if root else None
+
+
+def _ignore_generated(workspace: Path, paths: list[Path]) -> None:
+    root = git_root(workspace)
+    if root is None:
+        return
+    target = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
+    patterns = []
+    for path in paths:
+        # A directory that was already present may contain user source.
+        if path.exists() or path.is_symlink():
+            continue
+        relative = path.relative_to(root).as_posix()
+        if "\n" in relative or "\r" in relative:
+            continue
+        pattern = re.sub(r"([\\*?\[\] ])", r"\\\1", relative)
+        patterns.append(f"/{pattern}/")
+    if not patterns:
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a+", encoding="utf-8") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.seek(0)
+        existing = stream.read()
+        new = [pattern for pattern in patterns if pattern not in existing.splitlines()]
+        if new:
+            stream.write("\n" + "\n".join(new) + "\n")
+
+
+@contextmanager
+def workspace_lock(workspace: Path):
+    workspace.mkdir(parents=True, exist_ok=True)
+    path = workspace / "agent" / "athena" / "workspace.lock"
+    # Claim the runtime directory before creating the lock file.
+    _ignore_generated(workspace, [path.parent])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def prepare_directories(workspace: Path) -> None:
+    workspace.mkdir(parents=True, exist_ok=True)
+    _ignore_generated(workspace, [
+        workspace / name for name in ("build", "install", "log", "agent/athena", ".athena-mcp-venv", ".athena-uv-cache")
+    ])
+    (workspace / "src").mkdir(exist_ok=True)
+
+
+@dataclass(frozen=True)
+class Pin:
+    url: str
+    sha: str
+
+
+def manifest_pins(platform: Path, manifests: tuple[str, ...] = MANIFESTS) -> dict[Path, Pin]:
+    pins = {}
+    for name in manifests:
+        document = yaml.safe_load((platform / "manifests" / name).read_text(encoding="utf-8"))
+        entries = document.get("repositories", {}) if isinstance(document, dict) else None
+        if not isinstance(entries, dict):
+            raise ValueError(f"Invalid repository list in {name}")
+        for raw_path, entry in entries.items():
+            if not isinstance(raw_path, str) or not REPOSITORY_PATH.fullmatch(raw_path):
+                raise ValueError(f"Invalid repository path in {name}: {raw_path}")
+            path = Path(raw_path)
+            if len(path.parts) == 2 and NUMBERED_BRINGUP.fullmatch(path.name):
+                continue
+            if (
+                not isinstance(entry, dict) or entry.get("type") != "git"
+                or not isinstance(entry.get("url"), str) or not entry["url"].strip()
+                or not isinstance(entry.get("version"), str) or not SHA.fullmatch(entry["version"])
+            ):
+                raise ValueError(f"{name} must pin {path} to an exact Git revision")
+            pin = Pin(entry["url"], entry["version"])
+            if pins.setdefault(path, pin) != pin:
+                raise ValueError(f"Conflicting platform manifest pins for {path}")
+    return pins
+
+
+def repository_identity(url: str) -> str:
+    value = re.sub(r"^(?:ssh://git@|git@|https://)", "", url.strip())
+    return value.replace("github.com:", "github.com/", 1).removesuffix(".git")
+
+
+def feature_checkout(workspace: Path, path: str, source_url: str) -> Path:
+    if not REPOSITORY_PATH.fullmatch(path):
+        raise ValueError("repository_path must be a path under src without traversal")
+    candidate = workspace / path
+    if candidate.exists() and candidate.resolve().is_relative_to(workspace) and git_root(candidate) == candidate:
+        return candidate
+    if candidate.exists() or candidate.is_symlink():
+        raise ValueError(f"{candidate} already exists and is not a local Git checkout")
+    origin = git(workspace, "remote", "get-url", "origin", required=False)
+    if git_root(workspace) == workspace and origin and repository_identity(origin) == repository_identity(source_url):
+        return workspace
+    raise ValueError(f"No feature checkout for {path} in {workspace}")
+
+
+def _clone_pin(target: Path, pin: Pin, workspace: Path) -> None:
+    if target.resolve() != target or target.is_symlink():
+        raise ValueError(f"Manifest checkout path traverses a symbolic link: {target}")
+    if target.exists():
+        origin = git(target, "remote", "get-url", "origin", required=False) if target.is_dir() else None
+        if git_root(target) != target or not origin or repository_identity(origin) != repository_identity(pin.url):
+            raise ValueError(f"Existing path {target} is not the checkout pinned to {pin.url}")
+        if git(target, "rev-parse", "HEAD") != pin.sha or git(target, "status", "--porcelain", "--untracked-files=all"):
+            raise ValueError(f"{target} must be clean and at pinned revision {pin.sha}; local files were preserved")
+        return
+    _ignore_generated(workspace, [target])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # A failed fetch cannot leave a partial checkout at the manifest path.
+    with tempfile.TemporaryDirectory(prefix=".athena-import-", dir=target.parent) as temporary:
+        checkout = Path(temporary) / "checkout"
+        checkout.mkdir()
+        git(checkout, "init", "--quiet")
+        git(checkout, "remote", "add", "origin", pin.url)
+        git(checkout, "fetch", "--quiet", "--depth", "1", "origin", pin.sha, timeout=300)
+        git(checkout, "checkout", "--quiet", "--detach", pin.sha)
+        git(checkout, "submodule", "update", "--init", "--recursive", timeout=300)
+        checkout.rename(target)
+
+
+def stage_dependencies(platform: Path, workspace: Path, mode: str) -> None:
+    if mode == "aaa":
+        pins = manifest_pins(platform)
+    elif mode == "px4":
+        pins = manifest_pins(platform, ("groundstation.repos",))
+        path = Path("src/vendor/px4_msgs")
+        if path not in pins:
+            raise ValueError("groundstation.repos must pin src/vendor/px4_msgs")
+        pins = {path: pins[path]}
+    else:
+        raise ValueError(f"Unknown Athena dependency mode: {mode}")
+    origin = git(workspace, "remote", "get-url", "origin", required=False)
+    for path, pin in pins.items():
+        target = workspace / path
+        if mode == "px4" and not target.exists():
+            locations = [manifest.parent for manifest, package in ros_packages(workspace) if package.findtext("name") == "px4_msgs"]
+            if len(locations) > 1:
+                raise ValueError("Multiple px4_msgs packages exist in the workspace")
+            if locations:
+                target = locations[0]
+        if (
+            not target.exists() and not target.is_symlink() and origin
+            and repository_identity(origin) == repository_identity(pin.url) and git_root(workspace) == workspace
+        ):
+            if git(workspace, "rev-parse", "HEAD") != pin.sha or git(workspace, "status", "--porcelain", "--untracked-files=all"):
+                raise ValueError(f"The active checkout {workspace} must be clean and at pinned revision {pin.sha}")
+            continue
+        _clone_pin(target, pin, workspace)
+
+
+def source_bases(workspace: Path) -> list[Path]:
+    src = workspace / "src"
+    if (src / "COLCON_IGNORE").exists() or not src.is_dir():
+        return []
+    return sorted(path for path in src.iterdir() if path.is_dir() and not NUMBERED_BRINGUP.fullmatch(path.name))
+
+
+def colcon_sources(workspace: Path) -> list[str]:
+    # colcon recursively scans the bases, and checks the project root only as one package.
+    roots = [path for path in (workspace, workspace / "src") if (path / "package.xml").is_file()]
+    return ["--base-paths", *(str(path) for path in source_bases(workspace)), "--paths", *(str(path) for path in roots)]
+
+
+def ros_packages(workspace: Path):
+    for direct in (workspace, workspace / "src"):
+        manifest = direct / "package.xml"
+        if manifest.is_file() and not (direct / "COLCON_IGNORE").exists():
+            yield manifest, ET.parse(manifest).getroot()
+    for base in source_bases(workspace):
+        for path, directories, files in os.walk(base):
+            if "COLCON_IGNORE" in files:
+                directories.clear()
+            elif "package.xml" in files:
+                directories.clear()
+                manifest = Path(path) / "package.xml"
+                yield manifest, ET.parse(manifest).getroot()
+            else:
+                directories[:] = [name for name in directories if not name.startswith(".")]
+
+
+def needs_px4(workspace: Path, packages: list[str]) -> bool:
+    dependencies = {}
+    for _, package in ros_packages(workspace):
+        dependencies[package.findtext("name")] = {
+            element.text.strip() for element in package
+            if element.tag.endswith("depend") and element.text
+        }
+    pending = set(packages)
+    visited = set()
+    while pending:
+        package = pending.pop()
+        if package == "px4_msgs":
+            return True
+        visited.add(package)
+        pending.update(dependencies.get(package, set()) - visited)
+    return False
