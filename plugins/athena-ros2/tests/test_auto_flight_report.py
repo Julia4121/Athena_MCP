@@ -130,3 +130,33 @@ def test_runner_releases_simulation_lock_when_finalization_fails(monkeypatch, tm
     assert error.value is not None
     with lock_path.open("w") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("test_kind", ["flight", "failsafe"])
+def test_flight_fails_on_contacts_other_than_gear_on_floor(
+    monkeypatch, tmp_path: Path, test_kind: str,
+) -> None:
+    def generate(command, **_kwargs):
+        (tmp_path / "flight_report.json").write_text(json.dumps({"contacts": [
+            {"collision_a": "drone::base_link::foot_0",
+             "collision_b": "room::room_link::floor_collision", "time_context": {}},
+            {"collision_a": "drone::base_link::base_link_collision",
+             "collision_b": "pillar_1::link::collision",
+             "time_context": {"start_seconds_from_bag_start": 21.4}},
+        ]}), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(runner.subprocess, "run", generate)
+    result = {"artifacts": {}, "diagnostics": [],
+              "inputs": {"drone_model": "dev_drone", "test_kind": test_kind}}
+    runner._generate_flight_report(tmp_path, {}, result)
+    assert result["flight_report"]["summary"]["unexpected_contacts"] == [
+        "drone::base_link::base_link_collision with pillar_1::link::collision from 21.4 s",
+    ]
+    if test_kind == "flight":
+        assert result["diagnostics"] == [
+            "Collision: contacts other than landing gear on the floor were recorded: "
+            "drone::base_link::base_link_collision with pillar_1::link::collision from 21.4 s",
+        ]
+    else:
+        assert result["diagnostics"] == []

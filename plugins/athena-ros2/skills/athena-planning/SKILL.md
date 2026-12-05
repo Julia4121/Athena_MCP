@@ -11,7 +11,9 @@ Keep planning read-only. Inspect the relevant ROS packages and launch files. Est
 
 ## Agree on the scenario and validation
 
-Define the scenario once with the user. For flight tasks, record takeoff, each move endpoint, holds, mode handoffs, and landing as ordered checkpoints. Agree on frames and units, time budgets, measurable pass thresholds, and evidence such as a test assertion, ROS bag, PX4 telemetry, or Atlas result. Preserve the requested coordinate conventions and tie each criterion to the behavior it verifies.
+Define the scenario once with the user. Agree on the requested behavior, frames and units, measurable pass thresholds, and evidence such as a test assertion, ROS bag, PX4 telemetry, or Atlas result. Preserve the requested coordinate conventions and tie each criterion to the behavior it verifies.
+
+Derive checkpoints and time budgets yourself; do not ask the user about them or present them for confirmation. For flight tasks, record takeoff, each move endpoint, holds, mode handoffs, and landing as ordered checkpoints, and choose realistic per-checkpoint time budgets from the route length, speeds, and mode. Include them in the plan summary and handoff. Ask only when the user's request makes timing part of the behavior itself, such as a required hold duration or completion deadline.
 
 End ordinary flights with a landing checkpoint and PX4 confirmation of touchdown and disarm after takeoff. For an intentional failsafe test, agree on the trigger, expected PX4 response, and observation window. For AAA, plan supervised recovery through touchdown and disarm after that window and include the recovery in the matching Dev drone simulation.
 
@@ -21,6 +23,7 @@ When Gazebo is in scope, use blocking question cards for each SDF choice the use
 
 - For the simulation of an AAA scenario, offer the Dev drone and **Configure my drone** for a compatible Dev SDF. For simulation-only scenarios, offer the Dev drone and X500 when compatible, plus **Configure my drone**. Describe the sensor package for each preset. Keep the flight sensors required by PX4 and list the sensors recommended for the task, or say that only the baseline flight sensors are included.
 - **World:** Offer up to two suitable world fixtures or room presets, plus **Configure my environment**. Name the room and the recommended objects in each option, with counts and placement when they matter to the test. Explicitly label an empty room.
+- **Watch the run?** Ask in the same card set whether the user wants to watch the simulation runs. Offer **Watch in Gazebo** (a Gazebo window opens on their desktop for each run, including retries) and **Run headless** (no window). Ask even when the SDF choices are already settled, and record the answer in the Gazebo handoff.
 
 Check the preset descriptions against the candidate SDFs. If a preset needs to be generated, prepare its configurator manifest and preview it read-only. Selecting a preset selects the described sensors or room layout. Carry that configuration into the Gazebo handoff so execution can reuse the matching fixture or generate the selected SDF without a second configuration step.
 
@@ -40,4 +43,4 @@ Plan two stages for the same AAA scenario. First, run the complete scenario with
 
 ## Agree on the plan
 
-Summarize the agreed behavior, scenario and selected variants, sensor configuration, test sequence, and unresolved prerequisites. Include an explicit skill handoff naming [ROS development](../ros2-development/SKILL.md) for implementation and each selected testing skill: [Gazebo testing](../ros2-gazebo-testing/SKILL.md) whenever Gazebo/PX4 simulation is planned, and [AAA testing](../ros2-aaa-testing/SKILL.md) whenever an AAA flight is planned. For Gazebo, include the selected SDF inputs and spawn pose in that handoff. Say which skills are selected for the next phase; do not imply a skill has run during planning. Hand off once the plan is agreed and the active mode permits execution.
+Summarize the agreed behavior, scenario and selected variants, sensor configuration, test sequence, and unresolved prerequisites. Include an explicit skill handoff naming [ROS development](../ros2-development/SKILL.md) for implementation and each selected testing skill: [Gazebo testing](../ros2-gazebo-testing/SKILL.md) whenever Gazebo/PX4 simulation is planned, and [AAA testing](../ros2-aaa-testing/SKILL.md) whenever an AAA flight is planned. For Gazebo, include the selected SDF inputs, spawn pose, and whether the user will watch the runs in that handoff. Say which skills are selected for the next phase; do not imply a skill has run during planning. Hand off once the plan is agreed and the active mode permits execution.

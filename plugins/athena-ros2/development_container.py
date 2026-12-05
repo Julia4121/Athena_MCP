@@ -13,7 +13,10 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from simulation.config import PLUGIN_ROOT
-from workspace import git, needs_px4, platform_root, prepare_directories, resolve_workspace, stage_dependencies, workspace_lock
+from workspace import (
+    git, needs_px4, platform_root, prepare_directories, px4_msgs_cache, resolve_workspace, restore_px4_msgs,
+    save_px4_msgs, stage_dependencies, workspace_lock,
+)
 
 IDLE_SECONDS = 300
 IMAGE = "drone-development-jazzy:latest"
@@ -33,6 +36,7 @@ class DevelopmentContainer:
         self._idle_deadline: float | None = None
         self._active = 0
         self._closed = False
+        self._px4_cache: Path | bool | None = None
 
     def _start(self) -> None:
         if self._process is not None and self._process.poll() is None:
@@ -154,11 +158,17 @@ class DevelopmentContainer:
                     tool == "run_simulation_test" or (tool == "build_packages" and needs_px4(self.workspace, arguments["packages"]))
                 ):
                     dependencies = "px4"
+                cache = self._px4_msgs_cache() if dependencies == "px4" else None
+                if cache:
+                    self._quietly(restore_px4_msgs, cache)
                 if dependencies:
                     stage_dependencies(self.platform, self.workspace, dependencies)
                 with self._lock:
                     self._start()
-                return self._call_worker(tool, arguments)
+                result = self._call_worker(tool, arguments)
+                if cache and tool == "build_packages" and result.get("exit_code") == 0:
+                    self._quietly(save_px4_msgs, cache)
+                return result
         finally:
             with self._lock:
                 self._active -= 1
@@ -170,6 +180,25 @@ class DevelopmentContainer:
                         self._timer = threading.Timer(self.idle_seconds, self._expire, args=(self._idle_deadline,))
                         self._timer.daemon = True
                         self._timer.start()
+
+    def _px4_msgs_cache(self) -> Path | None:
+        if self._px4_cache is None:
+            try:
+                image = subprocess.run(
+                    ["docker", "image", "inspect", "--format", "{{.Id}}", IMAGE],
+                    capture_output=True, text=True, timeout=10, check=True,
+                ).stdout.strip()
+                self._px4_cache = px4_msgs_cache(self.platform, image) if image else False
+            except (OSError, subprocess.SubprocessError, ValueError):
+                self._px4_cache = False
+        return self._px4_cache or None
+
+    def _quietly(self, action, cache: Path) -> None:
+        # The cache only saves time; a failure falls back to cloning and building.
+        try:
+            action(self.workspace, cache)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
 
     def _call_worker(self, tool: str, arguments: dict) -> dict:
         result = subprocess.run([

@@ -1,5 +1,6 @@
 """Host workspace selection and manifest staging without ROS or network access."""
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -14,7 +15,10 @@ from workspace import (
     manifest_pins,
     needs_px4,
     prepare_directories,
+    px4_msgs_cache,
     resolve_workspace,
+    restore_px4_msgs,
+    save_px4_msgs,
     stage_dependencies,
     workspace_lock,
 )
@@ -125,3 +129,42 @@ def test_stages_only_px4_for_simulation_and_reuses_an_existing_path(tmp_path) ->
     stage_dependencies(platform, workspace, "px4")
     assert not (workspace / "src/vendor/px4_msgs").exists()
     assert not (workspace / "src/unused").exists()
+
+
+def test_px4_msgs_build_is_cached_and_restored_with_its_timestamps(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    platform = tmp_path / "platform"
+    upstream = tmp_path / "upstream"
+    sha = _commit(upstream, "package.xml", "<package><name>px4_msgs</name></package>")
+    _manifest(platform, "groundstation.repos", {"src/vendor/px4_msgs": _pin(upstream, sha)})
+    cache = px4_msgs_cache(platform, "sha256:0123456789abcdef")
+    assert cache.name == f"{sha[:12]}-0123456789ab"
+
+    built = tmp_path / "built"
+    (built / "src").mkdir(parents=True)
+    stage_dependencies(platform, built, "px4")
+    (built / "build/px4_msgs").mkdir(parents=True)
+    generated = built / "build/px4_msgs/generated.cpp"
+    generated.write_text("generated")
+    os.utime(generated, (1_000_000, 1_000_000))
+    (built / "install/px4_msgs/share/px4_msgs").mkdir(parents=True)
+    (built / "install/px4_msgs/share/px4_msgs/package.xml").write_text("<package/>")
+    assert save_px4_msgs(built, cache)
+    assert not save_px4_msgs(built, cache)
+
+    fresh = tmp_path / "fresh"
+    (fresh / "src").mkdir(parents=True)
+    assert restore_px4_msgs(fresh, cache)
+    assert (fresh / "build/px4_msgs/generated.cpp").stat().st_mtime == 1_000_000
+    # The restored checkout passes the pinned, clean check without a new clone.
+    stage_dependencies(platform, fresh, "px4")
+    assert not restore_px4_msgs(fresh, cache)
+
+
+def test_px4_msgs_cache_is_not_saved_from_an_incomplete_build(tmp_path) -> None:
+    workspace = tmp_path / "task"
+    (workspace / "src/vendor/px4_msgs").mkdir(parents=True)
+    (workspace / "build/px4_msgs").mkdir(parents=True)
+    cache = tmp_path / "cache/entry"
+    assert not save_px4_msgs(workspace, cache)
+    assert not cache.exists()

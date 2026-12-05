@@ -35,6 +35,13 @@ RENDERING_SENSOR_TYPES = {
     "camera", "depth_camera", "rgbd_camera", "segmentation_camera",
     "thermal_camera", "wide_angle_camera", "lidar", "gpu_lidar",
 }
+# World systems that drive the drone's PX4 flight sensors, keyed by SDF sensor type.
+FLIGHT_SENSOR_SYSTEMS = {
+    "imu": ("gz-sim-imu-system", "gz::sim::systems::Imu"),
+    "magnetometer": ("gz-sim-magnetometer-system", "gz::sim::systems::Magnetometer"),
+    "air_pressure": ("gz-sim-air-pressure-system", "gz::sim::systems::AirPressure"),
+    "navsat": ("gz-sim-navsat-system", "gz::sim::systems::NavSat"),
+}
 
 
 class SpawnPose(BaseModel):
@@ -351,6 +358,104 @@ def _preflight(workspace: Path, drone: Path, world: Path, timeout_seconds: int) 
     missing = {"imu", "magnetometer", "air_pressure"} - sensor_types
     if missing:
         raise ValueError("The drone SDF is missing PX4 sensors: " + ", ".join(sorted(missing)))
+    world_systems = {item.get("filename") for item in world_element.findall("plugin")}
+    absent = [
+        (filename, name)
+        for sensor_type, (filename, name) in FLIGHT_SENSOR_SYSTEMS.items()
+        if sensor_type in sensor_types and filename not in world_systems
+    ]
+    if sensor_types & {"navsat", "magnetometer"} and world_element.find("spherical_coordinates") is None:
+        raise ValueError(
+            "The world SDF has no <spherical_coordinates>, so Gazebo's GPS has no fix and its magnetometer "
+            "reads almost no field, and PX4 fails its preflight checks. Generate the world as described in "
+            "sdf-inputs.md instead of writing it by hand; do not change the drone SDF to work around this."
+        )
+    if absent:
+        lines = "\n".join(f'  <plugin filename="{filename}" name="{name}"/>' for filename, name in absent)
+        raise ValueError(
+            "The world SDF lacks the Gazebo systems that run the drone's PX4 flight sensors, so PX4 would "
+            "never get a local position. Generate the world as described in sdf-inputs.md, or add these "
+            "inside <world>:\n" + lines
+        )
+
+
+CODE_FINGERPRINT_FILE = "code_fingerprint.json"
+_FINGERPRINT_SKIP_PARTS = {"vendor", "__pycache__", "build", "install", "log"}
+
+
+def _code_fingerprint(workspace: Path, test_argv: list[str] | None) -> dict[str, str]:
+    """Hash the workspace sources and the test files named in test_argv."""
+
+    paths: set[Path] = set()
+    source = workspace / "src"
+    if source.is_dir():
+        for path in source.rglob("*"):
+            parts = path.relative_to(source).parts
+            if path.is_file() and not any(
+                part.startswith(".") or part in _FINGERPRINT_SKIP_PARTS for part in parts
+            ):
+                paths.add(path)
+    for argument in test_argv or []:
+        candidate = Path(argument)
+        if candidate.is_absolute() and candidate.is_file() and candidate.is_relative_to(workspace):
+            paths.add(candidate)
+    return {
+        str(path.relative_to(workspace)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(paths)
+    }
+
+
+def _flight_passed(result: dict) -> bool:
+    return (
+        result.get("inputs", {}).get("test_kind") == "flight"
+        and result.get("test_exit_code") == 0
+        and not result.get("diagnostics")
+        and not (result.get("flight_completion") or {}).get("recovery_attempted")
+    )
+
+
+def _latest_passing_flight(run_root: Path) -> tuple[Path, dict] | None:
+    for path in sorted(run_root.glob("*/result.json"), reverse=True):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and _flight_passed(data):
+            return path.parent, data
+    return None
+
+
+def _guard_rerun_after_pass(
+    run_root: Path, fingerprint: dict[str, str], reason: str | None
+) -> dict[str, object] | None:
+    """Refuse another full flight after a pass unless the caller names why."""
+
+    previous = _latest_passing_flight(run_root)
+    if previous is None:
+        return None
+    previous_dir, _ = previous
+    try:
+        previous_fingerprint = json.loads(
+            (previous_dir / CODE_FINGERPRINT_FILE).read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        previous_fingerprint = {}
+    changed = sorted(
+        name for name in set(fingerprint) | set(previous_fingerprint)
+        if fingerprint.get(name) != previous_fingerprint.get(name)
+    )
+    if reason is None or not reason.strip():
+        if not changed:
+            detail = "The code is unchanged since that run"
+        else:
+            detail = "Files changed since that pass: " + ", ".join(changed[:12])
+        raise ValueError(
+            f"Flight run {previous_dir.name} already passed every test assertion. {detail}. "
+            "The scenario is complete: report that run's evidence and keep the code that passed, "
+            "and list further changes as follow-ups. Rerun only if that passing run misses a plan "
+            "requirement; then pass rerun_after_pass_reason naming the requirement."
+        )
+    return {"previous_pass": previous_dir.name, "reason": reason.strip(), "changed_files": changed}
 
 
 def _validate_px4_parameters(values: dict[str, int | float] | None) -> dict[str, int | float]:
@@ -414,6 +519,21 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
             speed = position.get("speed_m_s")
             if isinstance(speed, (int, float)) and math.isfinite(speed):
                 gear_floor_speeds.append(float(speed))
+        unexpected = []
+        for contact in report.get("contacts", []):
+            pair = (contact.get("collision_a", ""), contact.get("collision_b", ""))
+            if not (any("floor_collision" in name for name in pair)
+                    and any(name.rsplit("::", 1)[-1] in gear_collisions for name in pair)):
+                start = (contact.get("time_context") or {}).get("start_seconds_from_bag_start")
+                unexpected.append(f"{pair[0]} with {pair[1]}" + (
+                    f" from {start:.1f} s" if isinstance(start, (int, float)) else ""
+                ))
+        summary["unexpected_contacts"] = unexpected
+        if unexpected and result.get("inputs", {}).get("test_kind") == "flight":
+            result["diagnostics"].append(
+                "Collision: contacts other than landing gear on the floor were recorded: "
+                + "; ".join(unexpected[:5])
+            )
         summary["max_gear_floor_contact_speed_m_s"] = (
             round(max(gear_floor_speeds), 3) if gear_floor_speeds else None
         )
@@ -538,6 +658,7 @@ def run_test(
     drone_model: config.DroneModel = "x500",
     test_kind: config.TestKind = "flight",
     headed: bool = False,
+    rerun_after_pass_reason: str | None = None,
 ) -> dict[str, object]:
     """Return observed execution facts and artifacts, without a causal verdict."""
 
@@ -547,9 +668,17 @@ def run_test(
         raise ValueError("workspace_path must be an existing directory in this container.")
     run_root = workspace / "agent" / "athena" / "simulation"
     run_root.mkdir(parents=True, exist_ok=True)
+    fingerprint = _code_fingerprint(workspace, test_argv)
+    rerun = (
+        _guard_rerun_after_pass(run_root, fingerprint, rerun_after_pass_reason)
+        if test_kind == "flight" else None
+    )
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     run_dir = run_root / run_id
     run_dir.mkdir()
+    (run_dir / CODE_FINGERPRINT_FILE).write_text(
+        json.dumps(fingerprint, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     result: dict[str, object] = {
         "run_id": run_id,
         "artifact_dir": str(run_dir),
@@ -564,6 +693,8 @@ def run_test(
         "recording": {"ready": False, "topics": [], "not_discovered_at_start": []},
         "artifacts": {"result": str(_result_path(run_dir))},
     }
+    if rerun is not None:
+        result["rerun_after_pass"] = rerun
     processes: dict[str, subprocess.Popen[bytes]] = {}
     logs: list[object] = []
     lock = None
@@ -854,6 +985,13 @@ def run_test(
                 _generate_flight_report(run_dir, run_env, result)
             if "flight_completion" in result:
                 _verify_flight_completion(result)
+            if _flight_passed(result):
+                result["next_step"] = (
+                    "This flight passed every test assertion. The scenario is complete: report this "
+                    "run's evidence and keep the code that passed. Do not edit the application, test, "
+                    "package files, or docs; list further changes as follow-ups. Another full flight "
+                    "needs rerun_after_pass_reason naming a plan requirement this run misses."
+                )
             if result["diagnostics"] or result["test_exit_code"] not in (None, 0):
                 reason = (
                     f"Test exited {result['test_exit_code']}"

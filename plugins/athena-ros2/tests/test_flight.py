@@ -112,6 +112,42 @@ def test_position_and_stabilized_controls_use_different_axes() -> None:
     assert stabilized_axes["pitch"] == 0
 
 
+def _px4_vertical_speed(stick: float) -> float:
+    """PX4 Position-mode climb rate for a throttle stick, with default parameters."""
+
+    magnitude = max(0.0, (abs(stick) - 0.1) / 0.9)
+    shaped = 0.4 * magnitude + 0.6 * magnitude**3
+    return math.copysign(shaped * (3.0 if stick > 0 else 1.5), stick)
+
+
+@pytest.mark.parametrize("up_velocity", [0.05, 0.3, 0.6, -0.1, -0.7, -1.2])
+def test_position_throttle_requests_the_intended_vertical_speed(up_velocity: float) -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    stick = session._vertical_stick(up_velocity)
+    assert _px4_vertical_speed(stick) == pytest.approx(up_velocity, abs=1e-4)
+
+
+def test_position_throttle_is_neutral_without_vertical_demand() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    assert session._vertical_stick(0.0) == 0.0
+
+
+def test_takeoff_timeout_reports_the_altitude_shortfall() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._status = SimpleNamespace(arming_state=2)
+    session._types = {"status": SimpleNamespace(ARMING_STATE_ARMED=2)}
+    session._mode = "position"
+    session._origin = (0.0, 0.0, -0.1)
+    session._position = SimpleNamespace(x=0.0, y=0.0, z=-2.67, vz=-0.02)
+    session._deadline = Mock(return_value=100.0)
+    session._remaining = Mock(return_value=90.0)
+    session.goto = Mock(side_effect=TimeoutError("Flight path did not settle"))
+
+    with pytest.raises(TimeoutError, match=r"reached 2\.57 m of 3\.00 m \(0\.43 m short, climbing 0\.02") as error:
+        session.takeoff(3.0)
+    assert "Flight path did not settle" in str(error.value)
+
+
 def test_mode_takeover_neutralizes_input() -> None:
     class Status:
         ARMING_STATE_ARMED = 2
@@ -1031,4 +1067,141 @@ def test_path_stall_fails_before_full_deadline(monkeypatch) -> None:
             [0.0, 0.0], speed_mps=0.7, tolerance_m=0.25, deadline=30.0,
         )
     assert now < 30.0
+    session._neutral_manual.assert_called_once()
+
+
+def _handover_session(nav_state: int = 2) -> flight.FlightSession:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._offboard_stream = None
+    session._types = {
+        "status": SimpleNamespace(NAVIGATION_STATE_OFFBOARD=14, NAVIGATION_STATE_POSCTL=2),
+        "command": SimpleNamespace(VEHICLE_CMD_DO_SET_MODE=176),
+    }
+    session._status = SimpleNamespace(nav_state=nav_state)
+    session._position = SimpleNamespace(x=0.0, y=0.0, z=-3.0)
+    session._position_received_ns = 0
+    session._mode = "position"
+    session._require_active = Mock()
+    session._deadline = Mock(return_value=100.0)
+    session._remaining = Mock(return_value=50.0)
+    session._ensure_manual_stream = Mock()
+    session._neutral_manual = Mock()
+    session._command = Mock()
+    session._wait_state = Mock(side_effect=lambda *_args: setattr(session._status, "nav_state", 14))
+
+    def next_position(*_args):
+        session._position_received_ns += 1
+        return session._position
+
+    session._next_position = Mock(side_effect=next_position)
+    session.set_mode = Mock(return_value={})
+    session._snapshot = Mock(return_value={"nav_state": 2})
+    session._wait_application_offboard = Mock()
+    return session
+
+
+def test_offboard_handover_leaves_setpoints_to_the_application_and_returns_to_position() -> None:
+    session = _handover_session()
+    seen = []
+
+    result = session.offboard_handover(
+        lambda _position, _status: len(seen) >= 3,
+        timeout_seconds=30.0,
+        on_sample=lambda position, status: seen.append((position, status.nav_state)),
+    )
+
+    session._command.assert_called_once_with(176, (1.0, 6.0), 100.0)
+    assert [state for _, state in seen] == [14, 14, 14]
+    assert session._offboard_stream is None
+    session.set_mode.assert_called_once_with("position", timeout_seconds=50.0)
+    assert result["samples"] == 3
+    assert result["priming_to_offboard_seconds"] is None
+    assert result["return_seconds"] >= 0.0
+
+
+def test_offboard_handover_refuses_when_the_test_already_streams_offboard() -> None:
+    session = _handover_session()
+    session._offboard_stream = Mock()
+    with pytest.raises(RuntimeError, match="already publishes Offboard setpoints"):
+        session.offboard_handover(lambda *_: True, timeout_seconds=10.0)
+
+
+def test_offboard_handover_explains_a_refused_switch() -> None:
+    session = _handover_session()
+    session._command = Mock(side_effect=RuntimeError("PX4 rejected command 176 with result 4"))
+    with pytest.raises(RuntimeError, match="application must stream OffboardControlMode"):
+        session.offboard_handover(lambda *_: True, timeout_seconds=10.0)
+
+
+def test_test_owned_moves_are_refused_while_the_application_owns_offboard() -> None:
+    session = _handover_session()
+    session._mode = "offboard"
+    session._position = SimpleNamespace(x=0.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0, heading=0.0)
+    with pytest.raises(RuntimeError, match="application owns Offboard setpoints"):
+        session._control((1.0, 0.0, 0.0), 0.0, 0.5)
+
+
+def _approach_session(mode: str, height_m: float) -> flight.FlightSession:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._mode = mode
+    session._offboard_stream = None
+    session._origin = (1.0, 2.0, -0.1)
+    session._position = SimpleNamespace(x=1.4, y=1.7, z=-0.1 - height_m)
+    session._valid_position = Mock(return_value=True)
+    session._remaining = Mock(return_value=40.0)
+    session.goto = Mock(return_value={})
+    return session
+
+
+def test_landing_descends_under_position_control_before_auto_land() -> None:
+    session = _approach_session("position", 3.0)
+    session._approach_landing(100.0)
+    pose = session.goto.call_args.args[0]
+    assert (pose.north_m, pose.east_m, pose.up_m) == pytest.approx((0.4, -0.3, 1.0))
+    assert session.goto.call_args.kwargs == {"speed_mps": 0.7, "tolerance_m": 0.35, "timeout_seconds": 40.0}
+
+
+@pytest.mark.parametrize(("mode", "height_m"), [("position", 1.2), ("offboard", 3.0), (None, 3.0)])
+def test_landing_skips_the_approach_when_low_or_not_test_controlled(mode, height_m) -> None:
+    session = _approach_session(mode, height_m)
+    session._approach_landing(100.0)
+    session.goto.assert_not_called()
+
+
+def _stream_session(publish_at: list[float]) -> tuple[flight.FlightSession, list[float]]:
+    clock = [0.0]
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._types = {"offboard": object}
+    session._subscriptions = []
+    session._rclpy = SimpleNamespace(qos=SimpleNamespace(qos_profile_sensor_data=None))
+    session._mode = "position"
+    session._neutral_manual = Mock()
+    session._state = Mock(return_value="state")
+    callbacks = []
+    session.node = SimpleNamespace(
+        create_subscription=lambda _type, _topic, callback, _qos: callbacks.append(callback) or object(),
+        count_publishers=lambda _topic: 0,
+    )
+
+    def spin(_deadline):
+        clock[0] += 0.05
+        if any(abs(clock[0] - at) < 0.026 for at in publish_at):
+            callbacks[0](object())
+
+    session._spin = spin
+    return session, clock
+
+
+def test_offboard_handover_waits_for_a_primed_application_stream(monkeypatch) -> None:
+    session, clock = _stream_session([round(0.5 + 0.1 * i, 2) for i in range(30)])
+    monkeypatch.setattr(flight.time, "monotonic", lambda: clock[0])
+    session._wait_application_offboard(10.0)
+    assert 1.5 <= clock[0] < 1.7
+
+
+def test_offboard_handover_reports_an_application_that_never_streams(monkeypatch) -> None:
+    session, clock = _stream_session([])
+    monkeypatch.setattr(flight.time, "monotonic", lambda: clock[0])
+    with pytest.raises(TimeoutError, match="never published OffboardControlMode.*0 publisher"):
+        session._wait_application_offboard(2.0)
     session._neutral_manual.assert_called_once()

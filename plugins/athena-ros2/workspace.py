@@ -206,6 +206,74 @@ def stage_dependencies(platform: Path, workspace: Path, mode: str) -> None:
         _clone_pin(target, pin, workspace)
 
 
+PX4_MSGS_SOURCE = Path("src/vendor/px4_msgs")
+# Source, build, and install trees for the staged px4_msgs package.
+PX4_MSGS_TREES = (PX4_MSGS_SOURCE, Path("build/px4_msgs"), Path("install/px4_msgs"))
+
+
+def px4_msgs_cache(platform: Path, image_id: str) -> Path:
+    """Cache folder for one px4_msgs pin built in one development image.
+
+    Building px4_msgs takes about three minutes. Every workspace is mounted at
+    /home/ws in the container, so a build from one workspace is valid in any
+    other with the same pin and image.
+    """
+
+    pin = manifest_pins(platform, ("groundstation.repos",)).get(PX4_MSGS_SOURCE)
+    if pin is None:
+        raise ValueError("groundstation.repos must pin src/vendor/px4_msgs")
+    image = image_id.removeprefix("sha256:")[:12]
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return cache_home / "athena-ros2" / "px4_msgs" / f"{pin.sha[:12]}-{image}"
+
+
+def _copy_tree(source: Path, target: Path) -> None:
+    # cp -a keeps modification times, so the build sees nothing out of date.
+    # Copy beside the target and rename so a failed copy leaves no partial tree.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".athena-copy-", dir=target.parent) as temporary:
+        staged = Path(temporary) / target.name
+        subprocess.run(["cp", "-a", "--reflink=auto", str(source), str(staged)], check=True)
+        staged.rename(target)
+
+
+def restore_px4_msgs(workspace: Path, cache: Path) -> bool:
+    """Seed a workspace that has no px4_msgs yet from a cached build."""
+
+    if not all((cache / tree).is_dir() for tree in PX4_MSGS_TREES):
+        return False
+    if any((workspace / tree).exists() for tree in PX4_MSGS_TREES):
+        return False
+    if any(package.findtext("name") == "px4_msgs" for _, package in ros_packages(workspace)):
+        return False
+    _ignore_generated(workspace, [workspace / PX4_MSGS_SOURCE])
+    for tree in PX4_MSGS_TREES:
+        _copy_tree(cache / tree, workspace / tree)
+    return True
+
+
+def save_px4_msgs(workspace: Path, cache: Path) -> bool:
+    """Keep the first complete px4_msgs build for later workspaces."""
+
+    if cache.exists():
+        return False
+    if not (workspace / "install/px4_msgs/share/px4_msgs/package.xml").is_file():
+        return False
+    if not all((workspace / tree).is_dir() for tree in PX4_MSGS_TREES):
+        return False
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{cache.name}-", dir=cache.parent) as temporary:
+        staged = Path(temporary) / cache.name
+        for tree in PX4_MSGS_TREES:
+            _copy_tree(workspace / tree, staged / tree)
+        try:
+            staged.rename(cache)
+        except OSError:
+            # Another session saved the same build first.
+            return False
+    return True
+
+
 def source_bases(workspace: Path) -> list[Path]:
     src = workspace / "src"
     if (src / "COLCON_IGNORE").exists() or not src.is_dir():

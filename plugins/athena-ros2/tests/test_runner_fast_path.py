@@ -23,6 +23,9 @@ DRONE_SDF = """<sdf version="1.6"><model name="drone"><link name="base">
 </link><plugin filename="gz-sim-sensors-system"/></model></sdf>"""
 WORLD_SDF = """<sdf version="1.6"><world name="environment">
 <plugin filename="gz-sim-sensors-system"/><plugin filename="gz-sim-physics-system"/>
+<plugin filename="gz-sim-imu-system"/><plugin filename="gz-sim-magnetometer-system"/>
+<plugin filename="gz-sim-air-pressure-system"/><plugin filename="gz-sim-navsat-system"/>
+<spherical_coordinates><latitude_deg>47.4</latitude_deg><longitude_deg>8.5</longitude_deg></spherical_coordinates>
 <model name="room"><link name="floor"><collision name="floor">
 <geometry><box><size>10 10 1</size></box></geometry>
 </collision><sensor name="room_camera" type="camera"/></link></model></world></sdf>"""
@@ -245,3 +248,29 @@ def test_test_command_must_be_executable(tmp_path: Path) -> None:
     runner._require_executable("python3", tmp_path)
     script.chmod(0o755)
     runner._require_executable(str(script), tmp_path)
+
+
+def test_preflight_names_missing_flight_sensor_systems(tmp_path: Path) -> None:
+    _, world = _assets(tmp_path)
+    world.write_text(
+        WORLD_SDF.replace('<plugin filename="gz-sim-imu-system"/>', '').replace(
+            '<plugin filename="gz-sim-navsat-system"/>', ''
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as error:
+        runner._preflight(tmp_path, DEV_DRONE_SDF, world, 10)
+    message = str(error.value)
+    assert '<plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>' in message
+    assert '<plugin filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>' in message
+    assert "magnetometer" not in message
+
+
+def test_preflight_requires_spherical_coordinates_for_gps_and_magnetometer(tmp_path: Path) -> None:
+    _, world = _assets(tmp_path)
+    text = WORLD_SDF
+    start = text.index("<spherical_coordinates>")
+    end = text.index("</spherical_coordinates>") + len("</spherical_coordinates>")
+    world.write_text(text[:start] + text[end:], encoding="utf-8")
+    with pytest.raises(ValueError, match="spherical_coordinates"):
+        runner._preflight(tmp_path, DEV_DRONE_SDF, world, 10)

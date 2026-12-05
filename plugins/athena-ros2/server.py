@@ -16,6 +16,7 @@ from pathlib import Path
 
 from anyio import to_thread
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import validate_call
 from pydantic_core import to_jsonable_python
 
@@ -30,16 +31,40 @@ runtimes: dict[Path, DevelopmentContainer] = {}
 WORKER_TOOLS = {}
 
 
+def local_runtime() -> bool:
+    """Run tools in this process when the server already runs inside a ROS/Gazebo/PX4 image."""
+    return os.environ.get("ATHENA_LOCAL_RUNTIME") == "1"
+
+
 def development_tool(function):
     signature = inspect.signature(function)
     WORKER_TOOLS[function.__name__] = validate_call(function)
 
     @wraps(function)
     async def call_in_container(*args, **kwargs):
+        # The MCP SDK replaces any other exception's text with a bare "Error
+        # executing tool", which leaves the agent guessing at a bad argument
+        # or missing input. Report Athena's own message instead.
+        try:
+            return await run_tool(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+    async def run_tool(*args, **kwargs):
         arguments = signature.bind(*args, **kwargs).arguments
         workspace = resolve_workspace(arguments.pop("project_dir", None))
         if arguments.get("workspace_path", "/home/ws") != "/home/ws":
             raise ValueError("workspace_path is /home/ws inside the container; pass the host folder as project_dir.")
+        if local_runtime():
+            # No development container or px4_msgs staging: the caller's image
+            # provides the ROS underlay and mounts the workspace at /home/ws.
+            if workspace != CONTAINER_WORKSPACE:
+                raise ValueError(f"ATHENA_LOCAL_RUNTIME needs the workspace at {CONTAINER_WORKSPACE}; got {workspace}.")
+            worker = WORKER_TOOLS[function.__name__]
+            arguments = to_jsonable_python(arguments)
+            return await to_thread.run_sync(lambda: worker(**arguments))
         if workspace not in runtimes:
             runtimes[workspace] = DevelopmentContainer(workspace=workspace)
         runtime = runtimes[workspace]
@@ -154,6 +179,7 @@ def run_simulation_test(
     drone_model: config.DroneModel = "x500",
     test_kind: config.TestKind = "flight",
     headed: bool = False,
+    rerun_after_pass_reason: str | None = None,
     project_dir: str | None = None,
 ) -> dict[str, object]:
     """Run a Gazebo, PX4, and ROS test and return observed evidence.
@@ -164,6 +190,9 @@ def run_simulation_test(
     Flight tests require touchdown and disarm. Select failsafe for a planned
     PX4 response test or diagnostic for a ground-only probe.
     Set headed=True when the user wants to watch the run in a Gazebo window.
+    A flight fails on any contact other than landing gear on the floor. After a
+    flight passes, another flight is refused unless rerun_after_pass_reason
+    names a plan requirement the passing run misses.
     """
 
     return run_test(
@@ -181,6 +210,7 @@ def run_simulation_test(
         drone_model=drone_model,
         test_kind=test_kind,
         headed=headed,
+        rerun_after_pass_reason=rerun_after_pass_reason,
     )
 
 

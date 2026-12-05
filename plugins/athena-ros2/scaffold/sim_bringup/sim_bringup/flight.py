@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any, ClassVar, Self
@@ -174,6 +174,17 @@ class FlightSession:
         "altitude": 2.0,
         "stabilized": 7.0,
     }
+    # PX4 defaults for Position/Altitude throttle shaping (Sticks.cpp and
+    # FlightTaskManualAltitude): vertical velocity is
+    # MPC_Z_VEL_MAX_UP/DN * expo(deadzone(stick, MPC_HOLD_DZ), MPC_Z_MAN_EXPO).
+    _hold_deadzone: ClassVar[float] = 0.1
+    _vertical_expo: ClassVar[float] = 0.6
+    _vertical_speed_max_up: ClassVar[float] = 3.0
+    _vertical_speed_max_down: ClassVar[float] = 1.5
+    # Height above the launch point where land() hands over to PX4 Auto Land.
+    # Lower Position-mode holds hunt near the floor as PX4's land detector
+    # reacts to low thrust, so stop the approach here.
+    _landing_approach_m: ClassVar[float] = 1.0
     _manual_input_limit: ClassVar[float] = 0.5
     _stabilized_takeoff_input_limit: ClassVar[float] = 0.5
     _manual_takeoff_ramp_seconds: ClassVar[float] = 1.0
@@ -183,9 +194,12 @@ class FlightSession:
     # PX4's state topic is slower than local position; bound loss without
     # requiring a new state sample for every fresh position update.
     _status_max_age_seconds: ClassVar[float] = 15.0
+    # PX4 accepts Offboard only after the application has streamed for a while.
+    _application_prime_seconds: ClassVar[float] = 1.0
 
     def __init__(self, node: Any) -> None:
         import rclpy
+        import rclpy.qos
         from px4_msgs.msg import (
             ManualControlSetpoint,
             OffboardControlMode,
@@ -716,6 +730,30 @@ class FlightSession:
         self._mode = mode
         return self._snapshot()
 
+    def _vertical_stick(self, up_velocity: float) -> float:
+        """Return the Position-mode throttle stick that requests up_velocity.
+
+        PX4 ignores sticks inside the hold deadzone and applies expo, so a
+        linear velocity/3 mapping requests about a quarter of the intended
+        climb and nothing below 0.3 m/s; the vehicle then creeps toward the
+        target. Invert that shaping so the requested speed is what PX4 flies.
+        """
+
+        if abs(up_velocity) < 1e-3:
+            return 0.0
+        maximum = (
+            self._vertical_speed_max_up if up_velocity > 0 else self._vertical_speed_max_down
+        )
+        fraction = min(1.0, abs(up_velocity) / maximum)
+        # Solve (1 - e) u + e u^3 = fraction; the left side is monotonic on [0, 1].
+        e = self._vertical_expo
+        shaped = fraction
+        for _ in range(8):
+            error = (1.0 - e) * shaped + e * shaped**3 - fraction
+            shaped = min(1.0, max(0.0, shaped - error / ((1.0 - e) + 3.0 * e * shaped**2)))
+        stick = self._hold_deadzone + shaped * (1.0 - self._hold_deadzone)
+        return math.copysign(stick, up_velocity)
+
     def _control(
         self, target: tuple[float, float, float], yaw: float, speed_mps: float
     ) -> None:
@@ -724,6 +762,11 @@ class FlightSession:
         delta = tuple(goal - actual for goal, actual in zip(target, current))
         distance = math.sqrt(sum(value * value for value in delta))
         if self._mode == "offboard":
+            if self._offboard_stream is None:
+                raise RuntimeError(
+                    "The application owns Offboard setpoints after offboard_handover(); "
+                    "switch back with set_mode() before test-owned moves."
+                )
             self._offboard_stream.update(1, self._offboard_setpoint(target, yaw))
             return
         heading = float(sample.heading)
@@ -743,7 +786,7 @@ class FlightSession:
                 roll=right / 3.0,
                 pitch=forward / 3.0,
                 yaw=yaw_input,
-                throttle=up_velocity / 3.0,
+                throttle=self._vertical_stick(up_velocity),
             )
             return
         vx, vy, vz = float(sample.vx), float(sample.vy), float(sample.vz)
@@ -1054,11 +1097,28 @@ class FlightSession:
                 self._anchor_origin_at_arming()
             if mode in {"position", "altitude", "stabilized"}:
                 self._manual_takeoff_until_liftoff(deadline)
-        return self.goto(
-            Pose(0.0, 0.0, up_m),
-            speed_mps=speed_mps,
-            tolerance_m=0.1 if (mode or self._mode) == "stabilized" else 0.25,
-            timeout_seconds=self._remaining(deadline),
+        try:
+            return self.goto(
+                Pose(0.0, 0.0, up_m),
+                speed_mps=speed_mps,
+                tolerance_m=0.1 if (mode or self._mode) == "stabilized" else 0.25,
+                timeout_seconds=self._remaining(deadline),
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(f"{self._takeoff_shortfall(up_m)}; {exc}") from exc
+
+    def _takeoff_shortfall(self, up_m: float) -> str:
+        """Say how far a timed-out takeoff got, so tuning starts from the altitude gap."""
+
+        if self._origin is None or self._position is None:
+            return f"Takeoff to {up_m:.2f} m did not settle"
+        reached_m = self._origin[2] - float(self._position.z)
+        climb_mps = -float(getattr(self._position, "vz", math.nan))
+        return (
+            f"Takeoff reached {reached_m:.2f} m of {up_m:.2f} m "
+            f"({up_m - reached_m:.2f} m short, climbing {climb_mps:.2f} m/s) in {self._mode} mode. "
+            "A near-zero climb below the target means the vehicle cannot sustain the "
+            "commanded climb; check the model's thrust and MPC_THR_HOVER before raising the timeout"
         )
 
     def _hold(
@@ -1153,8 +1213,174 @@ class FlightSession:
             deadline,
         )
 
+    def _wait_application_offboard(self, deadline: float) -> None:
+        """Wait until the application has streamed OffboardControlMode for about a second."""
+
+        stream = getattr(self, "_application_offboard", None)
+        if stream is None:
+            stream = self._application_offboard = {"first": None, "last": None}
+
+            def record(_message: Any) -> None:
+                now = time.monotonic()
+                if stream["last"] is None or now - stream["last"] > 0.5:
+                    stream["first"] = now
+                stream["last"] = now
+
+            self._subscriptions.append(
+                self.node.create_subscription(
+                    self._types["offboard"], "/fmu/in/offboard_control_mode",
+                    # Best effort and volatile, so any application publisher matches.
+                    record, self._rclpy.qos.qos_profile_sensor_data,
+                )
+            )
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if (
+                stream["last"] is not None
+                and now - stream["last"] <= 0.5
+                and now - stream["first"] >= self._application_prime_seconds
+            ):
+                return
+            self._spin(deadline)
+        self._neutral_manual()
+        publishers = self.node.count_publishers("/fmu/in/offboard_control_mode")
+        if stream["last"] is None:
+            detail = "never published OffboardControlMode"
+        else:
+            detail = f"stopped publishing OffboardControlMode {time.monotonic() - stream['last']:.1f} s ago"
+        raise TimeoutError(
+            f"The application {detail} on /fmu/in/offboard_control_mode "
+            f"({publishers} publisher(s)), so the pilot cannot switch to Offboard. "
+            "Check the application's own readiness conditions in its log; PX4 was "
+            f"hovering in {self._mode} mode; {self._state()}"
+        )
+
+    def offboard_handover(
+        self,
+        until: Callable[[Any, Any], bool],
+        *,
+        timeout_seconds: float,
+        on_sample: Callable[[Any, Any], None] | None = None,
+        return_mode: str = "position",
+    ) -> dict[str, Any]:
+        """Let an application fly in Offboard, as a pilot would, then take control back.
+
+        The application streams OffboardControlMode and setpoints; this
+        session publishes none. It waits until that stream has run for about a
+        second, raising with the publisher count if it never starts, then
+        switches PX4 to Offboard, keeps the
+        pilot's neutral stick input flowing, and calls on_sample(position,
+        status) for every fresh local-position sample. When until(position,
+        status) returns true, it switches PX4 to return_mode. PX4 leaving
+        Offboard, a failsafe, or the timeout raises. Keep both callbacks cheap:
+        this loop also keeps the pilot input alive, and a pause of more than
+        about half a second can trigger PX4's manual-control-loss failsafe.
+        The result reports priming_to_offboard_seconds, the PX4 timestamp of
+        Offboard entry, offboard_seconds, and return_seconds for checkpoint
+        budgets, so tests never need to command modes themselves.
+        Record samples and analyze them after land(). For a timed hold, feed
+        sim_bringup.checks.HoldMonitor from on_sample once the vehicle arrives,
+        and pass its done flag as until; the hold ends its duration after arrival.
+        """
+
+        if self._offboard_stream is not None:
+            raise RuntimeError(
+                "This session already publishes Offboard setpoints; use set_mode('offboard') "
+                "for test-owned control or offboard_handover() for application control, not both."
+            )
+        if return_mode not in self._mode_states or return_mode == "offboard":
+            raise ValueError(f"Unsupported return mode {return_mode!r}.")
+        self._require_active()
+        deadline = self._deadline(timeout_seconds)
+        self._ensure_manual_stream(deadline)
+        self._neutral_manual()
+        offboard = self._types["status"].NAVIGATION_STATE_OFFBOARD
+        if self._status.nav_state != offboard:
+            self._wait_application_offboard(deadline)
+            try:
+                self._command(
+                    self._types["command"].VEHICLE_CMD_DO_SET_MODE,
+                    (1.0, self._mode_params["offboard"]),
+                    deadline,
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    "PX4 refused Offboard. The application must stream OffboardControlMode "
+                    f"and setpoints for about a second before the switch; {exc}"
+                ) from exc
+            self._wait_state(lambda status: status.nav_state == offboard, deadline, "offboard mode")
+        self._mode = "offboard"
+        started = time.monotonic()
+        stream = getattr(self, "_application_offboard", None)
+        priming_to_offboard = (
+            started - stream["first"] if stream and stream.get("first") is not None else None
+        )
+        entry_timestamp_us = int(getattr(self._status, "timestamp", 0) or 0)
+        samples = 0
+        last_ns = self._position_received_ns
+        try:
+            while True:
+                self._require_active()
+                self._next_position(last_ns, deadline)
+                last_ns = self._position_received_ns
+                samples += 1
+                if on_sample is not None:
+                    on_sample(self._position, self._status)
+                if until(self._position, self._status):
+                    break
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Application Offboard phase did not finish within {timeout_seconds:g} s; {exc}"
+            ) from exc
+        offboard_seconds = time.monotonic() - started
+        returning = time.monotonic()
+        self.set_mode(return_mode, timeout_seconds=max(5.0, self._remaining(deadline)))
+        return {
+            **self._snapshot(),
+            "offboard_seconds": offboard_seconds,
+            "samples": samples,
+            # Time from the application's first Offboard heartbeat to PX4 confirming Offboard.
+            "priming_to_offboard_seconds": priming_to_offboard,
+            "offboard_entry_timestamp_us": entry_timestamp_us,
+            # Time from until() becoming true to PX4 confirming return_mode.
+            "return_seconds": time.monotonic() - returning,
+        }
+
+    def _approach_landing(self, deadline: float) -> None:
+        """Descend under session control to just above the floor before Auto Land.
+
+        Without a distance sensor, PX4 Auto Land keeps its full descent speed
+        down to the floor. From a few metres the Dev drone touches down at
+        over 1 m/s, bounces, and the land detector does not settle within
+        a normal landing budget.
+        """
+
+        test_owned = self._mode == "position" or (
+            self._mode == "offboard" and self._offboard_stream is not None
+        )
+        if (
+            not test_owned
+            or getattr(self, "_origin", None) is None
+            or getattr(self, "_position", None) is None
+            or not self._valid_position()
+        ):
+            return
+        x, y, z = self._position_tuple()
+        if self._origin[2] - z <= self._landing_approach_m + 0.3:
+            return
+        self.goto(
+            Pose(x - self._origin[0], y - self._origin[1], self._landing_approach_m),
+            speed_mps=0.7,
+            tolerance_m=0.35,
+            timeout_seconds=self._remaining(deadline),
+        )
+
     def land(self, timeout_seconds: float = 45) -> dict[str, Any]:
-        """Use PX4 Auto Land and wait for landed and disarmed telemetry."""
+        """Descend to 1 m in the current test-owned mode, then use PX4 Auto Land.
+
+        Waits for landed and disarmed telemetry. A vehicle that is already low,
+        or in a mode this session does not control, goes straight to Auto Land.
+        """
 
         self._require_ready()
         deadline = self._deadline(timeout_seconds)
@@ -1174,6 +1400,7 @@ class FlightSession:
             )
         if self._mode in {"altitude", "stabilized"}:
             self.set_mode("position", timeout_seconds=self._remaining(deadline))
+        self._approach_landing(deadline)
         self._neutral_manual()
         if self._manual_stream is not None:
             self._prime(self._manual_stream, 12, deadline)

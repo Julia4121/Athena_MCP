@@ -66,9 +66,9 @@ position telemetry has a gap of more than 0.5 seconds. It records the measured
 duration and requested minimum separately; the scenario test owns the
 assertion. Keep timed holds slightly longer than the requested minimum so bag
 sample boundaries do not shorten a measured five-second hold to 4.99 seconds.
-After manual takeoff, allow the vehicle to settle inside the position and speed
-limits before counting the required first hover duration. Stabilized mode can
-need about two extra seconds before that measured hold begins.
+Time a required hover from arrival, and exempt only a short arrival grace from
+the position and speed limits, as `sim_bringup.checks.HoldMonitor` does. Do not
+wait for the vehicle to settle before starting the timer.
 Topic summaries include sample count, first and last timestamps,
 and the largest observed gaps. Failsafe flag and navigation/arming changes
 include their timestamps. Contact intervals include their time from bag start,
