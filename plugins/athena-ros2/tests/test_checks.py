@@ -67,3 +67,17 @@ def test_hold_monitor_has_a_fixed_grace_and_explains_missing_samples() -> None:
         HoldMonitor(duration_s=10.0, max_position_m=0.2, max_speed_mps=0.2, grace_s=0.0)
     with pytest.raises(AssertionError, match="No hold samples"):
         HoldMonitor(duration_s=10.0, max_position_m=0.2, max_speed_mps=0.2).result()
+
+
+def test_count_visits_counts_separate_passes_with_hysteresis() -> None:
+    from sim_bringup.checks import count_visits
+
+    path = [(0.0, 0.0), (0.0, 1.9), (0.0, 2.1), (0.0, 1.8), (0.0, 1.0), (0.0, 0.0), (0.0, 2.0)]
+    assert count_visits(path, (0.0, 2.0), enter_m=0.35, leave_m=0.8) == 2
+    # Lingering at the enter boundary is one visit.
+    assert count_visits([(0.0, 1.66), (0.0, 1.5), (0.0, 1.7)], (0.0, 2.0), enter_m=0.35, leave_m=0.8) == 1
+    assert count_visits([(0.0, 0.0)], (0.0, 2.0), enter_m=0.35, leave_m=0.8) == 0
+    with pytest.raises(ValueError, match="enter_m < leave_m"):
+        count_visits(path, (0.0, 2.0), enter_m=0.8, leave_m=0.35)
+    with pytest.raises(ValueError, match="same number of coordinates"):
+        count_visits([(0.0, 0.0, 1.0)], (0.0, 2.0), enter_m=0.35, leave_m=0.8)

@@ -32,17 +32,34 @@ def px4_subscription_qos() -> QoSProfile:
 
 
 def resolve_px4_topic(node: Node, base: str, timeout_seconds: float = 10) -> str:
-    """Find an exact PX4 topic or its highest available _vN variant."""
+    """Find the PX4 topic, exact or highest _vN variant, that has a publisher.
 
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        names = {name for name, _ in node.get_topic_names_and_types()}
+    A test's own subscription to an unpublished name (for example the
+    unversioned topic when PX4 publishes ``_v1``) also appears in the graph, so
+    names without a publisher are used only if none has one by the deadline.
+    """
+
+    def best(names: list[str]) -> str:
         if base in names:
             return base
-        variants = [name for name in names if re.fullmatch(re.escape(base) + r"_v\d+", name)]
-        if variants:
-            return max(variants, key=lambda name: int(name.rsplit("_v", 1)[1]))
+        return max(names, key=lambda name: int(name.rsplit("_v", 1)[1]))
+
+    deadline = time.monotonic() + timeout_seconds
+    candidates: list[str] = []
+    while True:
+        names = {name for name, _ in node.get_topic_names_and_types()}
+        candidates = [
+            name for name in names
+            if name == base or re.fullmatch(re.escape(base) + r"_v\d+", name)
+        ]
+        published = [name for name in candidates if node.count_publishers(name) > 0]
+        if published:
+            return best(published)
+        if time.monotonic() >= deadline:
+            break
         rclpy.spin_once(node, timeout_sec=min(0.2, max(0.0, deadline - time.monotonic())))
+    if candidates:
+        return best(candidates)
     raise TimeoutError(f"PX4 topic {base} was not discovered within {timeout_seconds:g} seconds.")
 
 

@@ -482,6 +482,43 @@ def _log_tail(path: Path, limit: int = 1500) -> str:
         return stream.read().decode("utf-8", errors="replace").strip()
 
 
+_FAILSAFE_FLAG_LOOKBACK_NS = 5_000_000_000
+_FAILSAFE_FLAG_SLACK_NS = 500_000_000
+
+
+def _armed_failsafe(report: dict) -> dict | None:
+    """Describe the first PX4 failsafe while armed, with the flags that tripped just before it."""
+
+    transitions = report.get("state_transitions") or []
+    armed = [item for item in transitions if item.get("arming_state_name") == "armed"]
+    first = next((item for item in armed if item.get("failsafe")), None)
+    if first is None:
+        return None
+    activated = int(first.get("wall_time_ns") or 0)
+    nav_states, active = [], False
+    for item in transitions:
+        if item is first:
+            active = True
+        if active:
+            name = str(item.get("nav_state_name") or item.get("nav_state"))
+            if not nav_states or nav_states[-1] != name:
+                nav_states.append(name)
+            if not item.get("failsafe") and item is not first:
+                break
+    flags: list[str] = []
+    for item in (report.get("failsafe_flag_transitions") or [])[1:]:
+        at = int(item.get("wall_time_ns") or 0)
+        if activated - _FAILSAFE_FLAG_LOOKBACK_NS <= at <= activated + _FAILSAFE_FLAG_SLACK_NS:
+            flags.extend(name for name, value in (item.get("changed_flags") or {}).items()
+                         if value is True and name not in flags)
+    arming_ns = int(armed[0].get("wall_time_ns") or activated)
+    return {
+        "seconds_after_arming": (activated - arming_ns) / 1e9,
+        "nav_states": nav_states,
+        "flags": flags,
+    }
+
+
 def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict[str, object]) -> None:
     """Summarize a finalized bag without hiding a report failure from the caller."""
 
@@ -533,6 +570,15 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
             result["diagnostics"].append(
                 "Collision: contacts other than landing gear on the floor were recorded: "
                 + "; ".join(unexpected[:5])
+            )
+        failsafe = _armed_failsafe(report)
+        summary["armed_failsafe"] = failsafe
+        if failsafe and result.get("inputs", {}).get("test_kind") == "flight":
+            result["diagnostics"].append(
+                f"Failsafe: PX4 entered a failsafe while armed {failsafe['seconds_after_arming']:.1f} s "
+                f"after arming ({' -> '.join(failsafe['nav_states'])}); flags that tripped: "
+                f"{', '.join(failsafe['flags']) or 'none recorded'}. A flight scenario must finish "
+                "without an unplanned failsafe; use test_kind='failsafe' when the plan tests one."
             )
         summary["max_gear_floor_contact_speed_m_s"] = (
             round(max(gear_floor_speeds), 3) if gear_floor_speeds else None

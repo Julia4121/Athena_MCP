@@ -243,6 +243,8 @@ class FlightSession:
         self._offboard_stream: Any | None = None
         self._manual_publisher: Any | None = None
         self._offboard_publishers: list[Any] = []
+        self._command_publisher: Any | None = None
+        self._command_acks: list[Any] = []
         self._closed = False
 
     def __enter__(self) -> Self:
@@ -362,6 +364,9 @@ class FlightSession:
             self._subscriptions.append(
                 self.node.create_subscription(self._types[name], topic, callback, qos)
             )
+        # Discover the command channel now, so land() can request Auto Land
+        # right after it stops the manual stream, before PX4's manual-loss timer trips.
+        self._ensure_command_channel(deadline)
         while time.monotonic() < deadline:
             if (
                 self._status is not None
@@ -428,8 +433,27 @@ class FlightSession:
         ):
             self._neutral_manual()
             raise RuntimeError(
-                f"PX4 left the commanded armed mode; {self._state(target)}"
+                f"PX4 left the commanded armed mode{self._mode_loss_cause(status)}; "
+                f"{self._state(target)}"
             )
+
+    def _mode_loss_cause(self, status: Any) -> str:
+        """Explain an unexpected PX4 state in words, for the common causes."""
+
+        types = self._types["status"]
+        if status.arming_state != types.ARMING_STATE_ARMED:
+            return ": PX4 disarmed"
+        if status.failsafe:
+            return ": PX4 entered a failsafe; see the flight report's failsafe flags"
+        offboard = getattr(types, "NAVIGATION_STATE_OFFBOARD", None)
+        if offboard is not None and status.nav_state == offboard and self._mode != "offboard":
+            return (
+                f": PX4 switched to Offboard while the pilot held {self._mode} mode, so another "
+                "node requested Offboard. An application must never command PX4 modes; it "
+                "streams setpoints and waits for the pilot's switch, and it stops steering "
+                "when the pilot takes control back"
+            )
+        return f": PX4 switched to nav_state {status.nav_state} without a request from this session"
 
     def _absolute(self, pose: Pose) -> tuple[float, float, float]:
         self._require_ready()
@@ -459,6 +483,12 @@ class FlightSession:
         return pose_from_forward_right(
             forward_m, right_m, up_m, self._launch_heading_rad, yaw_rad
         )
+
+    def _position_timestamp_us(self) -> int:
+        try:
+            return max(0, int(getattr(self._position, "timestamp", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
 
     def _position_tuple(self) -> tuple[float, float, float]:
         p = self._position
@@ -532,6 +562,30 @@ class FlightSession:
                     raise
         self._wait_state(armed, deadline, "arming")
 
+    def _ensure_command_channel(self, deadline: float) -> None:
+        """Create the VehicleCommand publisher and ack subscription once, and wait for PX4 to match."""
+
+        if getattr(self, "_command_publisher", None) is None:
+            ack_topic = self._support.resolve_px4_topic(
+                self.node, "/fmu/out/vehicle_command_ack", self._remaining(deadline)
+            )
+            self._command_acks = []
+            self._subscriptions.append(
+                self.node.create_subscription(
+                    self._types["ack"], ack_topic, self._command_acks.append,
+                    self._support.px4_subscription_qos(),
+                )
+            )
+            self._command_publisher = self.node.create_publisher(
+                self._types["command"], "/fmu/in/vehicle_command", 10
+            )
+        while self._command_publisher.get_subscription_count() == 0:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"PX4 did not subscribe to /fmu/in/vehicle_command; {self._state()}"
+                )
+            self._spin(deadline)
+
     def _command(
         self, command: int, parameters: Sequence[float], deadline: float
     ) -> None:
@@ -539,13 +593,33 @@ class FlightSession:
             raise TimeoutError(
                 f"No time left to send PX4 command {command}; {self._state()}"
             )
-        ack = self._support.send_vehicle_command(
-            self.node,
-            command,
-            parameters,
-            timeout_seconds=min(5.0, self._remaining(deadline)),
-            timestamp_source=self._clock.now_us,
-        )
+        if len(parameters) > 7 or any(not math.isfinite(float(value)) for value in parameters):
+            raise ValueError("VehicleCommand needs at most seven finite parameters.")
+        self._ensure_command_channel(deadline)
+        message = self._types["command"]()
+        message.timestamp = self._clock.now_us()
+        message.command = command
+        for index, value in enumerate(parameters, start=1):
+            setattr(message, f"param{index}", float(value))
+        message.target_system = 1
+        message.target_component = 1
+        message.source_system = 1
+        message.source_component = 1
+        message.from_external = True
+        self._command_acks.clear()
+        self._command_publisher.publish(message)
+        ack_window = min(5.0, self._remaining(deadline))
+        ack_deadline = time.monotonic() + ack_window
+        while True:
+            ack = next((item for item in self._command_acks if item.command == command), None)
+            if ack is not None:
+                break
+            if time.monotonic() >= ack_deadline:
+                raise TimeoutError(
+                    f"PX4 did not acknowledge command {command} within {ack_window:.1f} seconds; "
+                    f"{self._state()}"
+                )
+            self._spin(deadline)
         if ack.result not in (
             self._types["ack"].VEHICLE_CMD_RESULT_ACCEPTED,
             self._types["ack"].VEHICLE_CMD_RESULT_IN_PROGRESS,
@@ -660,6 +734,27 @@ class FlightSession:
         for publisher in self._offboard_publishers:
             self.node.destroy_publisher(publisher)
         self._offboard_publishers.clear()
+
+    def stop_offboard_stream(self) -> dict[str, Any]:
+        """Stop the test's own Offboard setpoints to provoke PX4's loss failsafe.
+
+        For a ``test_kind="failsafe"`` scenario after ``set_mode("offboard")``.
+        The pilot's neutral stick input keeps running. PX4's configured
+        failsafe now decides the mode, so the session stops claiming one;
+        observe the response with your own subscriptions while spinning the
+        node, then call ``land()``, which requests Auto Land directly. Returns
+        the state with ``stopped_px4_us``, the PX4 time of the stop.
+        """
+
+        self._require_active()
+        if self._mode != "offboard" or self._offboard_stream is None:
+            raise RuntimeError(
+                "stop_offboard_stream needs the test's own Offboard stream from "
+                f"set_mode('offboard'); {self._state()}"
+            )
+        self._stop_offboard()
+        self._mode = None
+        return {**self._snapshot(), "stopped_px4_us": self._clock.now_us()}
 
     def arm(self, timeout_seconds: float = 15) -> dict[str, Any]:
         """Enter Offboard with a stationary setpoint, then arm PX4."""
@@ -1128,11 +1223,15 @@ class FlightSession:
         duration_seconds: float,
         deadline: float,
     ) -> dict[str, Any]:
+        # Count the hold in PX4 time, the clock test assertions use; Gazebo can
+        # run slower than real time, so a wall-clock hold comes up short.
         started = time.monotonic()
+        start_us = self._position_timestamp_us()
         last_ns = self._position_received_ns
         maximum_drift = 0.0
+        elapsed = 0.0
         try:
-            while time.monotonic() - started < duration_seconds:
+            while elapsed < duration_seconds:
                 self._require_active(target)
                 self._next_position(last_ns, deadline)
                 last_ns = self._position_received_ns
@@ -1140,7 +1239,13 @@ class FlightSession:
                 maximum_drift = max(
                     maximum_drift, _distance(self._position_tuple(), target)
                 )
-                if time.monotonic() >= deadline:
+                now_us = self._position_timestamp_us()
+                elapsed = (
+                    (now_us - start_us) / 1e6
+                    if start_us and now_us
+                    else time.monotonic() - started
+                )
+                if elapsed < duration_seconds and time.monotonic() >= deadline:
                     raise TimeoutError(f"Hold timed out; {self._state(target)}")
             self._held_yaw = yaw
             if self._mode != "offboard":
@@ -1148,7 +1253,8 @@ class FlightSession:
             return {
                 **self._snapshot(),
                 "maximum_drift_m": maximum_drift,
-                "duration_seconds": time.monotonic() - started,
+                "duration_seconds": elapsed,
+                "wall_seconds": time.monotonic() - started,
             }
         except Exception:
             self._neutral_manual()
@@ -1198,13 +1304,19 @@ class FlightSession:
     def hover(
         self, duration_seconds: float, *, timeout_seconds: float | None = None
     ) -> dict[str, Any]:
-        """Hold current pose and report drift; the scenario sets its pass limit."""
+        """Hold current pose and report drift; the scenario sets its pass limit.
+
+        ``duration_seconds`` counts PX4 time from local-position timestamps, so
+        the hold lasts as long in the recorded telemetry even when Gazebo runs
+        slower than real time. ``timeout_seconds`` is a wall-clock bound and
+        defaults to twice the duration plus 5 s.
+        """
 
         self._require_active()
         if not math.isfinite(duration_seconds) or duration_seconds <= 0:
             raise ValueError("duration_seconds must be positive and finite.")
         deadline = self._deadline(
-            timeout_seconds if timeout_seconds is not None else duration_seconds + 5
+            timeout_seconds if timeout_seconds is not None else 2 * duration_seconds + 5
         )
         return self._hold(
             self._position_tuple(),
@@ -1233,6 +1345,7 @@ class FlightSession:
                     record, self._rclpy.qos.qos_profile_sensor_data,
                 )
             )
+        started = time.monotonic()
         while time.monotonic() < deadline:
             now = time.monotonic()
             if (
@@ -1243,13 +1356,14 @@ class FlightSession:
                 return
             self._spin(deadline)
         self._neutral_manual()
+        waited = time.monotonic() - started
         publishers = self.node.count_publishers("/fmu/in/offboard_control_mode")
         if stream["last"] is None:
             detail = "never published OffboardControlMode"
         else:
             detail = f"stopped publishing OffboardControlMode {time.monotonic() - stream['last']:.1f} s ago"
         raise TimeoutError(
-            f"The application {detail} on /fmu/in/offboard_control_mode "
+            f"Within {waited:.0f} s, the application {detail} on /fmu/in/offboard_control_mode "
             f"({publishers} publisher(s)), so the pilot cannot switch to Offboard. "
             "Check the application's own readiness conditions in its log; PX4 was "
             f"hovering in {self._mode} mode; {self._state()}"
@@ -1262,12 +1376,14 @@ class FlightSession:
         timeout_seconds: float,
         on_sample: Callable[[Any, Any], None] | None = None,
         return_mode: str = "position",
+        stream_timeout_seconds: float = 15.0,
     ) -> dict[str, Any]:
         """Let an application fly in Offboard, as a pilot would, then take control back.
 
         The application streams OffboardControlMode and setpoints; this
         session publishes none. It waits until that stream has run for about a
-        second, raising with the publisher count if it never starts, then
+        second, raising with the publisher count if it has not started within
+        stream_timeout_seconds (part of timeout_seconds), then
         switches PX4 to Offboard, keeps the
         pilot's neutral stick input flowing, and calls on_sample(position,
         status) for every fresh local-position sample. When until(position,
@@ -1288,6 +1404,8 @@ class FlightSession:
                 "This session already publishes Offboard setpoints; use set_mode('offboard') "
                 "for test-owned control or offboard_handover() for application control, not both."
             )
+        if not math.isfinite(stream_timeout_seconds) or stream_timeout_seconds <= 0:
+            raise ValueError("stream_timeout_seconds must be a positive number of seconds.")
         if return_mode not in self._mode_states or return_mode == "offboard":
             raise ValueError(f"Unsupported return mode {return_mode!r}.")
         self._require_active()
@@ -1296,7 +1414,9 @@ class FlightSession:
         self._neutral_manual()
         offboard = self._types["status"].NAVIGATION_STATE_OFFBOARD
         if self._status.nav_state != offboard:
-            self._wait_application_offboard(deadline)
+            self._wait_application_offboard(
+                min(deadline, time.monotonic() + stream_timeout_seconds)
+            )
             try:
                 self._command(
                     self._types["command"].VEHICLE_CMD_DO_SET_MODE,
@@ -1358,6 +1478,9 @@ class FlightSession:
         test_owned = self._mode == "position" or (
             self._mode == "offboard" and self._offboard_stream is not None
         )
+        if self._px4_failsafe():
+            # PX4 owns the vehicle during a failsafe and refuses session control.
+            return
         if (
             not test_owned
             or getattr(self, "_origin", None) is None
@@ -1375,11 +1498,20 @@ class FlightSession:
             timeout_seconds=self._remaining(deadline),
         )
 
+    def _px4_failsafe(self) -> bool:
+        status = getattr(self, "_status", None)
+        return bool(
+            status is not None
+            and self._fresh(self._status_received_ns)
+            and getattr(status, "failsafe", False)
+        )
+
     def land(self, timeout_seconds: float = 45) -> dict[str, Any]:
         """Descend to 1 m in the current test-owned mode, then use PX4 Auto Land.
 
         Waits for landed and disarmed telemetry. A vehicle that is already low,
-        or in a mode this session does not control, goes straight to Auto Land.
+        in a mode this session does not control, or in a PX4 failsafe goes
+        straight to Auto Land.
         """
 
         self._require_ready()
@@ -1398,7 +1530,7 @@ class FlightSession:
             raise RuntimeError(
                 f"PX4 is disarmed without fresh landed evidence; {self._state()}"
             )
-        if self._mode in {"altitude", "stabilized"}:
+        if self._mode in {"altitude", "stabilized"} and not self._px4_failsafe():
             self.set_mode("position", timeout_seconds=self._remaining(deadline))
         self._approach_landing(deadline)
         self._neutral_manual()
@@ -1478,6 +1610,9 @@ class FlightSession:
         self._closed = True
         self._stop_offboard()
         self._stop_manual()
+        if getattr(self, "_command_publisher", None) is not None:
+            self.node.destroy_publisher(self._command_publisher)
+            self._command_publisher = None
         for subscription in self._subscriptions:
             self.node.destroy_subscription(subscription)
         self._subscriptions.clear()

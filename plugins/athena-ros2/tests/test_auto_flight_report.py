@@ -160,3 +160,52 @@ def test_flight_fails_on_contacts_other_than_gear_on_floor(
         ]
     else:
         assert result["diagnostics"] == []
+
+
+def _failsafe_report(arming_state_name: str = "armed") -> dict:
+    second = 1_000_000_000
+    return {
+        "state_transitions": [
+            {"arming_state_name": "disarmed", "nav_state_name": "posctl", "failsafe": False, "wall_time_ns": 0},
+            {"arming_state_name": "armed", "nav_state_name": "posctl", "failsafe": False, "wall_time_ns": 2 * second},
+            {"arming_state_name": arming_state_name, "nav_state_name": "auto_loiter", "failsafe": True, "wall_time_ns": 40 * second},
+            {"arming_state_name": arming_state_name, "nav_state_name": "auto_rtl", "failsafe": True, "wall_time_ns": 46 * second},
+            {"arming_state_name": arming_state_name, "nav_state_name": "auto_land", "failsafe": False, "wall_time_ns": 49 * second},
+            {"arming_state_name": "disarmed", "nav_state_name": "posctl", "failsafe": False, "wall_time_ns": 60 * second},
+        ],
+        "failsafe_flag_transitions": [
+            {"changed_flags": {"gcs_connection_lost": True, "manual_control_signal_lost": True}, "wall_time_ns": 0},
+            {"changed_flags": {"manual_control_signal_lost": False}, "wall_time_ns": 1 * second},
+            {"changed_flags": {"offboard_control_signal_lost": True}, "wall_time_ns": 20 * second},
+            {"changed_flags": {"manual_control_signal_lost": True}, "wall_time_ns": 39_900_000_000},
+        ],
+    }
+
+
+def test_armed_failsafe_names_the_states_and_the_flags_that_tripped() -> None:
+    assert runner._armed_failsafe(_failsafe_report()) == {
+        "seconds_after_arming": 38.0,
+        "nav_states": ["auto_loiter", "auto_rtl", "auto_land"],
+        "flags": ["manual_control_signal_lost"],
+    }
+    assert runner._armed_failsafe(_failsafe_report("disarmed")) is None
+    assert runner._armed_failsafe({"state_transitions": []}) is None
+
+
+@pytest.mark.parametrize(("test_kind", "fails"), [("flight", True), ("failsafe", False)])
+def test_flight_fails_on_an_unplanned_failsafe(monkeypatch, tmp_path: Path, test_kind: str, fails: bool) -> None:
+    def generate(command, **_kwargs):
+        (tmp_path / "flight_report.json").write_text(json.dumps(_failsafe_report()), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(runner.subprocess, "run", generate)
+    result = {"artifacts": {}, "diagnostics": [], "inputs": {"drone_model": "dev_drone", "test_kind": test_kind}}
+    runner._generate_flight_report(tmp_path, {}, result)
+    assert result["flight_report"]["summary"]["armed_failsafe"]["flags"] == ["manual_control_signal_lost"]
+    if fails:
+        assert len(result["diagnostics"]) == 1
+        assert "Failsafe: PX4 entered a failsafe while armed 38.0 s after arming" in result["diagnostics"][0]
+        assert "auto_loiter -> auto_rtl -> auto_land" in result["diagnostics"][0]
+        assert "manual_control_signal_lost" in result["diagnostics"][0]
+    else:
+        assert result["diagnostics"] == []

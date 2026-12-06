@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import math
+from collections.abc import Iterable, Sequence
 
 
 class HoldMonitor:
@@ -113,3 +114,34 @@ def check_hold(
         if monitor.add(time_s, error_m, speed_mps):
             break
     return monitor.result()
+
+
+def count_visits(
+    path: Iterable[Sequence[float]],
+    target: Sequence[float],
+    *,
+    enter_m: float,
+    leave_m: float,
+) -> int:
+    """Count separate visits of a recorded path to a planned point.
+
+    A visit starts when the path comes within enter_m of target and ends once
+    it is farther than leave_m, so lingering near the edge counts once. Pass
+    points and target with the same number of coordinates, for example
+    (north, east) samples relative to the planned origin. Use it to derive a
+    completion count from the flown path, such as visits to each loop's far
+    point or to each waypoint, independently of the count the application reports.
+    """
+
+    if not (0 < enter_m < leave_m) or not all(map(math.isfinite, (enter_m, leave_m))):
+        raise ValueError("count_visits needs 0 < enter_m < leave_m.")
+    visits, inside = 0, False
+    for point in path:
+        if len(point) != len(target):
+            raise ValueError("Path points and target need the same number of coordinates.")
+        distance = math.dist(point, target)
+        if not inside and distance <= enter_m:
+            visits, inside = visits + 1, True
+        elif inside and distance > leave_m:
+            inside = False
+    return visits

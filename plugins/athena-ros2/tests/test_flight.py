@@ -1202,6 +1202,181 @@ def test_offboard_handover_waits_for_a_primed_application_stream(monkeypatch) ->
 def test_offboard_handover_reports_an_application_that_never_streams(monkeypatch) -> None:
     session, clock = _stream_session([])
     monkeypatch.setattr(flight.time, "monotonic", lambda: clock[0])
-    with pytest.raises(TimeoutError, match="never published OffboardControlMode.*0 publisher"):
+    with pytest.raises(TimeoutError, match="Within 2 s, the application never published OffboardControlMode.*0 publisher"):
         session._wait_application_offboard(2.0)
     session._neutral_manual.assert_called_once()
+
+
+def _command_session(acks_on_publish: list[SimpleNamespace]) -> tuple[flight.FlightSession, list]:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    published: list = []
+    session._types = {
+        "command": SimpleNamespace,
+        "ack": SimpleNamespace(VEHICLE_CMD_RESULT_ACCEPTED=0, VEHICLE_CMD_RESULT_IN_PROGRESS=5),
+    }
+    session._clock = SimpleNamespace(now_us=lambda: 123)
+    session._command_acks = []
+    session._state = Mock(return_value="state")
+    session._remaining = Mock(return_value=30.0)
+
+    class Publisher:
+        def get_subscription_count(self) -> int:
+            return 1
+
+        def publish(self, message) -> None:
+            published.append(message)
+            session._command_acks.extend(acks_on_publish)
+
+    session._command_publisher = Publisher()
+    session._spin = Mock()
+    return session, published
+
+
+def test_commands_use_the_discovered_channel_and_match_their_ack() -> None:
+    session, published = _command_session([
+        SimpleNamespace(command=400, result=0), SimpleNamespace(command=21, result=0),
+    ])
+    session._command(21, (), 100.0)
+    assert [message.command for message in published] == [21]
+    assert published[0].timestamp == 123 and published[0].from_external is True
+    session._spin.assert_not_called()
+
+
+def test_command_reports_rejection_and_missing_ack(monkeypatch) -> None:
+    session, _ = _command_session([SimpleNamespace(command=21, result=4)])
+    with pytest.raises(RuntimeError, match="rejected command 21 with result 4"):
+        session._command(21, (), 100.0)
+
+    session, _ = _command_session([])
+    clock = [0.0]
+    monkeypatch.setattr(flight.time, "monotonic", lambda: clock[0])
+    session._spin = Mock(side_effect=lambda _deadline: clock.__setitem__(0, clock[0] + 1.0))
+    with pytest.raises(TimeoutError, match="did not acknowledge command 21 within 5.0 seconds"):
+        session._command(21, (), 100.0)
+    assert session._spin.call_count == 5
+
+
+def test_command_channel_is_created_once_and_waits_for_px4(monkeypatch) -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._command_publisher = None
+    session._subscriptions = []
+    session._types = {"command": object, "ack": object}
+    session._remaining = Mock(return_value=10.0)
+    session._state = Mock(return_value="state")
+    matched = iter([0, 0, 1, 1])
+    publisher = SimpleNamespace(get_subscription_count=lambda: next(matched))
+    session.node = SimpleNamespace(
+        create_subscription=Mock(return_value="ack subscription"),
+        create_publisher=Mock(return_value=publisher),
+    )
+    session._support = SimpleNamespace(
+        resolve_px4_topic=Mock(return_value="/fmu/out/vehicle_command_ack"),
+        px4_subscription_qos=Mock(return_value="qos"),
+    )
+    session._spin = Mock()
+    monkeypatch.setattr(flight.time, "monotonic", lambda: 0.0)
+
+    session._ensure_command_channel(5.0)
+    session._ensure_command_channel(5.0)
+
+    session.node.create_publisher.assert_called_once_with(object, "/fmu/in/vehicle_command", 10)
+    assert session._subscriptions == ["ack subscription"]
+    assert session._spin.call_count == 2
+
+
+def test_mode_loss_names_an_application_that_requests_offboard() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._mode = "position"
+    session._types = {"status": SimpleNamespace(ARMING_STATE_ARMED=2, NAVIGATION_STATE_OFFBOARD=14)}
+    cause = session._mode_loss_cause(SimpleNamespace(arming_state=2, nav_state=14, failsafe=False))
+    assert "switched to Offboard while the pilot held position mode" in cause
+    assert "must never command PX4 modes" in cause
+    assert "failsafe" in session._mode_loss_cause(SimpleNamespace(arming_state=2, nav_state=4, failsafe=True))
+    assert "disarmed" in session._mode_loss_cause(SimpleNamespace(arming_state=1, nav_state=2, failsafe=False))
+    assert "nav_state 18" in session._mode_loss_cause(SimpleNamespace(arming_state=2, nav_state=18, failsafe=False))
+
+
+def test_offboard_handover_bounds_the_wait_for_the_application_stream(monkeypatch) -> None:
+    session = _handover_session()
+    monkeypatch.setattr(flight.time, "monotonic", lambda: 10.0)
+    session.offboard_handover(lambda *_: True, timeout_seconds=90.0, stream_timeout_seconds=15.0)
+    session._wait_application_offboard.assert_called_once_with(25.0)
+    with pytest.raises(ValueError, match="stream_timeout_seconds"):
+        session.offboard_handover(lambda *_: True, timeout_seconds=90.0, stream_timeout_seconds=0.0)
+
+
+def _hold_session(timestamps_us):
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._origin = (0.0, 0.0, 0.0)
+    session._closed = False
+    session._mode = "position"
+    session._position = SimpleNamespace(x=0.0, y=0.0, z=-3.0, heading=0.0, timestamp=timestamps_us[0])
+    session._position_received_ns = 0
+    session._require_active = Mock()
+    session._control = Mock()
+    session._neutral_manual = Mock()
+    session._snapshot = Mock(return_value={})
+    session._deadline = Mock(return_value=float("inf"))
+    stamps = iter(timestamps_us[1:])
+
+    def next_position(*_args):
+        session._position_received_ns += 1
+        session._position.timestamp = next(stamps)
+        return session._position
+
+    session._next_position = Mock(side_effect=next_position)
+    return session
+
+
+def test_hover_counts_px4_time_not_wall_time() -> None:
+    # Telemetry 0.5 s apart in PX4 time: a 3 s hover needs six new samples,
+    # however quickly they arrive in wall time.
+    session = _hold_session([10_000_000 + 500_000 * n for n in range(20)])
+
+    result = session.hover(3.0)
+
+    assert session._next_position.call_count == 6
+    assert result["duration_seconds"] == pytest.approx(3.0)
+    assert "wall_seconds" in result
+
+
+def test_stop_offboard_stream_releases_the_mode_to_px4() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._require_active = Mock()
+    session._snapshot = Mock(return_value={"nav_state": 14})
+    session._state = Mock(return_value="state")
+    session._clock = SimpleNamespace(now_us=lambda: 42)
+    session._mode = "position"
+    session._offboard_stream = None
+    with pytest.raises(RuntimeError, match="set_mode\\('offboard'\\)"):
+        session.stop_offboard_stream()
+
+    session._mode = "offboard"
+    session._offboard_stream = Mock()
+    session._stop_offboard = Mock()
+    result = session.stop_offboard_stream()
+
+    session._stop_offboard.assert_called_once_with()
+    assert session._mode is None
+    assert result["stopped_px4_us"] == 42
+
+
+def test_landing_approach_leaves_a_px4_failsafe_alone() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._mode = "position"
+    session._offboard_stream = None
+    session._origin = (0.0, 0.0, 0.0)
+    session._position = SimpleNamespace(x=0.0, y=0.0, z=-3.0)
+    session._valid_position = Mock(return_value=True)
+    session._status = SimpleNamespace(failsafe=True)
+    session._status_received_ns = 1
+    session._fresh = Mock(return_value=True)
+    session._landing_approach_m = 1.0
+    session.goto = Mock()
+
+    session._approach_landing(100.0)
+    session.goto.assert_not_called()
+
+    session._status.failsafe = False
+    session._approach_landing(100.0)
+    session.goto.assert_called_once()
