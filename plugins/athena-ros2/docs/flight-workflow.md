@@ -8,7 +8,9 @@ Install the plugin, checkouts, and development image as described in the [README
 
 The host `athena-ros2` MCP entry starts a session-specific development container on its first tool call. Each container has its own network namespace and runs ROS domain 145 with local discovery. The plugin mount is read-only and `/home/ws` is the selected writable host workspace. Concurrent sessions can run simulations in separate workspaces. The development container shuts down at session close or after five minutes without an active tool call.
 
-The host `athena-aaa` entry uses the supervised `drone-aaa` container with ROS domain 0. The host serializes physical jobs across workspaces. Use the current preparation job ID when starting a flight. The development idle timer applies only to development containers.
+The host `athena-aaa` entry uses the supervised `drone-aaa` container and the ROS domain configured by the platform launcher. The host serializes physical jobs across workspaces. Use the current preparation job ID when starting a flight. The development idle timer applies only to development containers.
+
+Choose `fence_profile="original"` (the default) or `fence_profile="alternative"` in `prepare_aaa`. Atlas checks takeoff at the selected fence's saved Home. The original profile faces Vicon +X, and the alternative profile faces Vicon +Y along the longer side of its polygon. Preparation reports the takeoff pose and saves the polygon with the scenario. Use the selected polygon, Home-relative ceiling, takeoff pose, and heading when planning the physical route and its Gazebo run. Reconnect an open Atlas dashboard tab after preparation to refresh its fence display.
 
 ## Source repositories and simulation
 
@@ -37,3 +39,23 @@ With fresh confirmation that the propellers are removed, call `check_onboard(dep
 Call `prepare_aaa(deploy_job_id=..., scenario_id=..., project_dir=...)`, poll `aaa_status`, and open `http://127.0.0.1:8081/` for operator prompts. Preparation stages the pinned dependency repositories from all three platform manifests, replaces any numbered Athena entry with bundled bringup, and builds `atlas_bringup` with the selected scenario from the deployed feature commit. It runs the platform launcher, checks the AAA/Vicon/RC/QGroundControl stack, starts the bridge, and connects the dashboard. Then call `run_aaa_test(deploy_job_id=..., check_job_id=..., prepare_job_id=..., scenario_id=...)`. It reuses the package, launch file, and arguments recorded by the successful Pi check. Any supplied `pi_package`, `pi_launch_file`, or `pi_launch_arguments` must match that check. The job starts the Pi launch only for the test, invokes `atlas-scenario-runner`, and stops the Pi launch after landing and disarm are confirmed for the flight. The runner owns fresh dashboard approval, arming supervision, recording, watchdog, landing, and disarm confirmation. If landing or disarm is uncertain, the job retains the live stack and Pi process for the operator. For planned failsafe scenarios, record the expected response and the subsequent supervised recovery separately. Atlas's abort criteria apply throughout.
 
 The final report should name the feature and platform SHAs, the simulation result path, the Pi deployment log, the AAA run directory and bag, and the observed landing and disarm state. Report which criteria passed at AAA and which were covered in simulation. Report a real-drone pass only with passing simulation assertions, verified Pi SHA, a feature-specific Atlas result of `passed` with `flight_started=true`, and confirmed landing and disarm.
+
+## Atlas safety checks
+
+Atlas starts its neutral joystick stream before requesting approval and verifies that PX4 selects it. Each arm request requires a connected battery reading from the last five seconds with at least 15% remaining. A low reading while landed and disarmed pauses the flight. After the operator confirms the battery change and PX4 disarm is verified, Athena repeats AAA preparation with the same fence and asks for a fresh flight approval.
+
+Once airborne outside native Takeoff and Auto Land, the watchdog requests Land at 2 m/s horizontal speed or 1 m/s vertical speed. It also requests Land for invalid or stale PX4 velocity or stale Vicon tracking. The runner parks the child's controls, retries Land until PX4 confirms Auto Land, and can request standard disarm after three seconds of fresh land-detector samples showing touchdown at rest. The dashboard shows live battery, speed, and PX4 RC state.
+
+## Replay portable maneuvers
+
+For a portable scenario, put a `maneuver` object in every manifest step. The sequence starts with one `takeoff` and ends with one `land`. For example, `{"kind":"takeoff","altitude_up_m":0.7,"mode":"position"}` is a native PX4 takeoff followed by Position mode. Athena can also run Python scenarios using the adjacent `scenario.py` file.
+
+Run the portable scenario in the isolated Dev-drone simulation with `COM_RC_IN_MODE=1`, using the selected fence's takeoff pose in Gazebo ENU coordinates. Pass the feature checkout as `source_repository_path` and use this `test_argv` for the original profile:
+
+```json
+["python3", "-m", "atlas_bringup.simulate_maneuvers", "/home/ws/src/my_feature/athena/aaa/my_scenario/manifest.json", "--fence-profile", "original"]
+```
+
+AAA preparation checks the same ordered maneuvers, step budgets, source revision, fence profile, and start pose against the successful simulation. The shared maneuver runner records its result for each step.
+
+For `feature_flight`, set `feature_node` to the approved node's fully qualified ROS name and remap `/fmu/in/offboard_control_mode`, `/fmu/in/trajectory_setpoint`, and `/fmu/in/vehicle_command` to their corresponding `/atlas/feature/*` topics in the application launch. Use the same remaps in simulation and on the Pi. The maneuver supplies `duration_seconds`, `return_mode`, and a launch-relative `region` with `radius_m`, `min_up_m`, and `max_up_m`. Atlas forwards eligible traffic only during the Offboard handoff and drops feature vehicle commands. The region and tracking margin must fit inside the selected fence. Invalid commands, excessive speed or drift, or a lost stream end the handoff and trigger supervised landing.

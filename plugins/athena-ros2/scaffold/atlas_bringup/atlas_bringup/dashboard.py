@@ -48,6 +48,9 @@ class DashboardState:
         self._revision = 0
         self._telemetry: dict[str, Any] | None = None
         self._status: dict[str, Any] | None = None
+        self._battery: dict[str, Any] | None = None
+        self._rc_signal: dict[str, Any] | None = None
+        self._speed: dict[str, Any] | None = None
         self._last_status_at: float | None = None
         self._scenario: dict[str, Any] | None = None
         self._readiness: dict[str, Any] | None = None
@@ -95,7 +98,12 @@ class DashboardState:
                 "nav_state_name": flight_state.get("nav_state_name", "Unavailable"),
                 "frame_id": frame_id,
             }
-            if frame_id == self._room.get("frame_id"):
+            # Keep hand-carried or reacquired Vicon poses out of the flight trace.
+            record_trajectory = self._scenario is None or (
+                self._scenario.get("state") in {"arming", "running"}
+                and flight_state.get("armed") is True
+            )
+            if record_trajectory and frame_id == self._room.get("frame_id"):
                 self._append_position(position, timestamp)
             self._changed()
         return True
@@ -106,6 +114,49 @@ class DashboardState:
         with self._condition:
             self._status = {"armed": armed, "nav_state_name": mode}
             self._last_status_at = time.monotonic()
+
+    def update_battery(
+        self, remaining: float, connected: bool, timestamp: str | None = None
+    ) -> None:
+        """Keep battery data independent of Vicon pose availability."""
+
+        fraction = _finite_number(remaining)
+        battery = (
+            {"percent": fraction * 100, "timestamp": timestamp or utc_timestamp()}
+            if connected and fraction is not None and 0 <= fraction <= 1
+            else None
+        )
+        with self._condition:
+            self._battery = battery
+            self._changed()
+
+    def update_rc_signal(self, lost: bool, timestamp: str | None = None) -> None:
+        """Keep PX4's RC loss flag independent of the slower link probe."""
+
+        with self._condition:
+            self._rc_signal = (
+                {"lost": lost, "timestamp": timestamp or utc_timestamp()}
+                if isinstance(lost, bool)
+                else None
+            )
+            self._changed()
+
+    def update_speed(
+        self, vx: float, vy: float, vz: float, valid: bool,
+        timestamp: str | None = None,
+    ) -> None:
+        """Keep PX4's measured 3D speed independent of Vicon pose updates."""
+
+        components = tuple(_finite_number(value) for value in (vx, vy, vz))
+        speed = None
+        if valid and all(value is not None for value in components):
+            speed = math.sqrt(sum(float(value) ** 2 for value in components))
+        with self._condition:
+            self._speed = (
+                {"mps": speed, "timestamp": timestamp or utc_timestamp()}
+                if speed is not None else None
+            )
+            self._changed()
 
     def update_scenario_progress(self, value: object) -> tuple[bool, str | None]:
         """Accept a versioned runner update and add its event to the short log."""
@@ -262,7 +313,7 @@ class DashboardState:
             ):
                 return (
                     False,
-                    "Vicon origin, PX4 fusion, landing, and disarm are not currently ready",
+                    "Takeoff placement, PX4 fusion, landing, and disarm are not currently ready",
                 )
             if scenario["confirmation_status"] == "approved":
                 return True, None
@@ -353,6 +404,9 @@ class DashboardState:
             ),
             "room": dict(self._room),
             "telemetry": dict(self._telemetry) if self._telemetry is not None else None,
+            "battery": dict(self._battery) if self._battery is not None else None,
+            "rc_signal": dict(self._rc_signal) if self._rc_signal is not None else None,
+            "speed": dict(self._speed) if self._speed is not None else None,
             "scenario": dict(self._scenario) if self._scenario is not None else None,
             "readiness": (
                 {

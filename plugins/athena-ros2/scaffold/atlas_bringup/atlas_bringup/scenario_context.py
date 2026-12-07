@@ -16,16 +16,20 @@ import rclpy
 from px4_msgs.msg import VehicleCommand
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 
 from .config import DASHBOARD_UI_URL
+from .flight import FlightSession
+from .portable_maneuvers import execute_maneuver
 from .px4_topics import px4_topic_for_message, vehicle_command
+from .scenario_plan import publisher_issue
 
 
 class ScenarioContext:
     """Give generated scripts controlled access to ROS and step accounting."""
 
     def __init__(
-        self, scenario: Mapping[str, Any], artifact_dir: Path, run_id: str
+        self, scenario: Mapping[str, Any], artifact_dir: Path, run_id: str, *, simulation: bool = False,
     ) -> None:
         self.scenario = dict(scenario)
         self.run_id = run_id
@@ -35,8 +39,12 @@ class ScenarioContext:
         self.result_path = artifact_dir / "child_result.json"
         self._owns_ros = not rclpy.ok()
         if self._owns_ros:
-            rclpy.init()
+            rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         self.node = Node("atlas_scenario_child")
+        self.flight = FlightSession(
+            self.node, px4_topic_for_message, artifact_dir / "abort.flag",
+            artifact_dir / "flight_health_ready.flag", simulation=simulation,
+        )
         self._executor = SingleThreadedExecutor()
         self._executor.add_node(self.node)
         self._spin = threading.Thread(target=self._executor.spin, daemon=True)
@@ -53,6 +61,19 @@ class ScenarioContext:
         self._scenario_deadline = self._started_at + int(
             scenario["scenario_deadline_seconds"]
         )
+
+    def start(self) -> None:
+        self._started_at = time.monotonic()
+        self._scenario_deadline = self._started_at + self.scenario["scenario_deadline_seconds"]
+
+    def run_maneuvers(self) -> None:
+        for step in self._steps.values():
+            if issue := publisher_issue(self.node, self.scenario.get("feature_node")):
+                raise RuntimeError(issue)
+            step_id = step["step_id"]
+            deadline = min(self._scenario_deadline, time.monotonic() + step["time_budget_seconds"])
+            result = self.run_step(step_id, lambda: execute_maneuver(self.flight, step["maneuver"], deadline))
+            self.event("maneuver_result", step_id, json.dumps(result, allow_nan=False))
 
     def event(self, kind: str, step_id: str | None = None, message: str = "") -> None:
         payload = {
@@ -185,6 +206,7 @@ class ScenarioContext:
     def close(self) -> None:
         self._executor.shutdown(timeout_sec=2)
         self._spin.join(timeout=2)
+        self.flight.close()
         self.node.destroy_node()
         if self._owns_ros and rclpy.ok():
             rclpy.shutdown()

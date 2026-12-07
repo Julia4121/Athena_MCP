@@ -7,7 +7,7 @@ import os
 import threading
 
 from geometry_msgs.msg import PoseStamped
-from px4_msgs.msg import VehicleControlMode
+from px4_msgs.msg import BatteryStatus, FailsafeFlags, VehicleControlMode, VehicleLocalPosition
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
@@ -88,6 +88,15 @@ class DashboardBridgeNode(Node):
                 durability=DurabilityPolicy.TRANSIENT_LOCAL,
             ),
         )
+        sensor_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.telemetry_subscriptions = [
+            self.create_subscription(cls, px4_topic_for_message(topic, cls), callback, sensor_qos)
+            for cls, topic, callback in (
+                (BatteryStatus, "/fmu/out/battery_status", self._battery_callback),
+                (VehicleLocalPosition, "/fmu/out/vehicle_local_position", self._local_callback),
+                (FailsafeFlags, "/fmu/out/failsafe_flags", self._failsafe_callback),
+            )
+        ]
         self.get_logger().info(
             f"Atlas dashboard bridge listening on {bind_host}:{bind_port}; "
             f"pose={pose_topic}"
@@ -109,6 +118,17 @@ class DashboardBridgeNode(Node):
         else:
             mode = "Manual"
         self.dashboard_state.update_status(bool(message.flag_armed), mode)
+
+    def _battery_callback(self, message: BatteryStatus) -> None:
+        self.dashboard_state.update_battery(message.remaining, message.connected)
+
+    def _local_callback(self, message: VehicleLocalPosition) -> None:
+        valid = (message.xy_valid and message.z_valid and message.v_xy_valid
+                 and message.v_z_valid and not message.dead_reckoning)
+        self.dashboard_state.update_speed(message.vx, message.vy, message.vz, valid)
+
+    def _failsafe_callback(self, message: FailsafeFlags) -> None:
+        self.dashboard_state.update_rc_signal(message.manual_control_signal_lost)
 
     def _progress_callback(self, message: String) -> None:
         try:

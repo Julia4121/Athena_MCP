@@ -5,6 +5,8 @@ aaa_status for progress and the result. The jobs run in order: deploy_onboard,
 check_onboard, prepare_aaa, then run_aaa_test.
 """
 
+from typing import Literal
+
 from mcp.server import MCPServer
 
 from aaa_workflow import Settings, read_job, start_job
@@ -72,15 +74,24 @@ def check_onboard(
 
 
 @mcp.tool()
-def prepare_aaa(deploy_job_id: str, scenario_id: str, project_dir: str | None = None) -> dict[str, str]:
+def prepare_aaa(
+    deploy_job_id: str,
+    scenario_id: str,
+    project_dir: str | None = None,
+    fence_profile: Literal["original", "alternative"] = "original",
+) -> dict[str, str]:
     """Stage the verified feature scenario and start its supervised Atlas bridge.
 
     Reads athena/aaa/<scenario_id>/manifest.json and scenario.py from the
     deployed feature commit, builds atlas_bringup with them, and connects the
-    dashboard at http://127.0.0.1:8081.
+    dashboard at http://127.0.0.1:8081. Select the fence profile used in the
+    simulation plan. Atlas checks takeoff at that fence's Home, facing Vicon
+    +X for original or +Y for alternative.
     """
 
-    return start_job("prepare", {"deploy_job_id": deploy_job_id, "scenario_id": scenario_id}, project_dir)
+    return start_job("prepare", {
+        "deploy_job_id": deploy_job_id, "scenario_id": scenario_id, "fence_profile": fence_profile,
+    }, project_dir)
 
 
 @mcp.tool()

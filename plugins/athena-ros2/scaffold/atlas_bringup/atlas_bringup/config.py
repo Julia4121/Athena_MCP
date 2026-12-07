@@ -12,6 +12,9 @@ BRIDGE_PORT_ENVIRONMENT_VARIABLE = "ATLAS_DASHBOARD_PORT"
 BRIDGE_PORT_DEFAULT = 8765
 BRIDGE_URL = f"http://127.0.0.1:{BRIDGE_PORT_DEFAULT}"
 DASHBOARD_UI_URL = "http://127.0.0.1:8081"
+DEFAULT_FENCE_PROFILE = "original"
+FENCE_PROFILES = ("original", "alternative")
+FENCE_CONFIG_NAME = "fence.json"
 DASHBOARD_PROGRESS_TOPIC = "/atlas/dashboard/scenario_progress"
 DASHBOARD_POSE_TOPIC_DEFAULT = "/vicon/tas/tas"
 DASHBOARD_VEHICLE_CONTROL_MODE_TOPIC_DEFAULT = "/fmu/out/vehicle_control_mode"
@@ -38,3 +41,10 @@ PX4_STALE_SECONDS = 3.0
 # The observed ROS publication gap can exceed eight seconds while position
 # and control telemetry continue. New asserted flags still fail immediately.
 PX4_FAILSAFE_STALE_SECONDS = 10.0
+BATTERY_MIN_PERCENT = 15.0
+BATTERY_STALE_SECONDS = 5.0
+TOUCHDOWN_SAMPLE_MAX_AGE_SECONDS = 1.5
+
+
+def px4_health_url(fence_profile: str) -> str:
+    return f"{DASHBOARD_UI_URL}/api/atlas/px4-health?profile={fence_profile}"

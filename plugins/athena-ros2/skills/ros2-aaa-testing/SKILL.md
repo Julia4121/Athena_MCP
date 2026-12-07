@@ -15,7 +15,7 @@ Read the [flight workflow](../../docs/flight-workflow.md) for commands, paths, a
 2. Verify a passing Gazebo run of the exact planned AAA scenario with `inputs.drone_model` set to `dev_drone` in `result.json`. Compare the recorded room layout and limits, start pose, route, mode handoffs, scenario parameters, and shared pass criteria against the physical plan and active AAA setup. Confirm the same installed launch and exact clean feature commit. If a matching pass is missing, run the scenario with the Dev drone first. Follow the runbook for published commits and manifest pins.
 3. Obtain a fresh operator confirmation that PX4 is disarmed and the propellers are removed, then call `deploy_onboard` with `props_removed_confirmed=true`.
 4. Call `check_onboard` with a fresh propeller-removal confirmation, the Pi launch arguments for the agreed variant, and feature-specific expected topics. The job verifies the Pi commit, runs the launch while disarmed, records its log, and stops it after confirmed disarm.
-5. Call `prepare_aaa` with the deployment job ID and scenario ID. The operator handles placement, Vicon, QGroundControl, RC, and fresh dashboard flight approval.
+5. Call `prepare_aaa` with the deployment job ID, scenario ID, and the planned `fence_profile` (`original` or `alternative`). Use the reported takeoff pose in that profile. The operator handles placement, Vicon, QGroundControl, RC, and fresh dashboard flight approval.
 6. Call `run_aaa_test` with the deploy, check, and prepare job IDs. It starts the launch recorded by the successful Pi check under Atlas supervision. The controller waits for the operator's arm and mode actions.
 7. Report the result as described at the end of this skill.
 

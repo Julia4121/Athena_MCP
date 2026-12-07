@@ -33,19 +33,16 @@ class LandingWatchdogTests(TestCase):
 
             def watch(landed: bool) -> str | None:
                 node = SimpleNamespace(
+                    portable_maneuvers=False,
                     disarmed_and_landed=lambda: landed,
                     get_publishers_info_by_topic=lambda _topic: [],
                     monitor=SimpleNamespace(control=None, landed=SimpleNamespace(landed=True), landed_at=time.monotonic()),
                 )
                 with (
-                    patch.object(
-                        scenario_runner.subprocess, "Popen", return_value=_FinishedChild()
-                    ),
                     patch.object(scenario_runner, "_landing_confirmed", return_value=landed),
-                    patch.object(scenario_runner, "_stop_process"),
                 ):
                     return scenario_runner._watch_child(
-                        node, reporter, scenario, artifact / "manifest.json", artifact
+                        node, reporter, scenario, _FinishedChild(), artifact
                     )
 
             self.assertEqual(
@@ -76,7 +73,7 @@ class LandingWatchdogTests(TestCase):
                 reject_hor_pos=False, reject_ver_pos=False, reject_yaw=False,
             ), estimator_at=now,
         )
-        node = SimpleNamespace(monitor=monitor, get_publishers_info_by_topic=lambda _topic: [])
+        node = SimpleNamespace(portable_maneuvers=False, monitor=monitor, get_publishers_info_by_topic=lambda _topic: [])
 
         class Child:
             returncode = 0
@@ -90,20 +87,19 @@ class LandingWatchdogTests(TestCase):
                 elif self.polls == 3:
                     monitor.landed.landed = True
                     monitor.control.flag_armed = False
+                    (artifact / "child_result.json").write_text('{"passed": true}')
                 return None if self.polls <= 3 else 0
 
         with tempfile.TemporaryDirectory() as directory:
             artifact = Path(directory)
-            (artifact / "child_result.json").write_text('{"passed": true}')
             with (
-                patch.object(scenario_runner.subprocess, "Popen", return_value=Child()),
                 patch.object(scenario_runner, "_landing_confirmed", side_effect=lambda _node: not monitor.control.flag_armed and monitor.landed.landed),
-                patch.object(scenario_runner, "_stop_process"),
+                patch.object(scenario_runner, "_manual_input_issue", return_value=None),
             ):
                 self.assertIsNone(
                     scenario_runner._watch_child(
                         node, SimpleNamespace(run_id="run"), scenario,
-                        artifact / "manifest.json", artifact,
+                        Child(), artifact,
                     )
                 )
 

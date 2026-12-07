@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from .config import (
+    BATTERY_MIN_PERCENT,
+    BATTERY_STALE_SECONDS,
+    TOUCHDOWN_SAMPLE_MAX_AGE_SECONDS,
     ORIGIN_HORIZONTAL_TOLERANCE_M,
     ORIGIN_STABLE_SECONDS,
     ORIGIN_YAW_TOLERANCE_DEG,
@@ -59,7 +62,7 @@ def flight_fault(flags: Any) -> str | None:
 
 @dataclass
 class PreflightMonitor:
-    """Track fresh samples and a continuously valid origin hold."""
+    """Track fresh samples and a continuously valid hold at the takeoff pose."""
 
     pose: Any | None = None
     pose_at: float = 0.0
@@ -73,13 +76,19 @@ class PreflightMonitor:
     armed_seen_at: float = 0.0
     failsafe: Any | None = None
     failsafe_at: float = 0.0
+    battery: Any | None = None
+    battery_at: float = 0.0
+    manual: Any | None = None
+    manual_at: float = 0.0
+    _landed_interval: tuple[float, float] | None = None
     landed: Any | None = None
     landed_at: float = 0.0
     local: Any | None = None
     local_at: float = 0.0
     estimator: Any | None = None
     estimator_at: float = 0.0
-    origin_valid_since: float | None = None
+    takeoff_valid_since: float | None = None
+    takeoff_pose: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def accept_pose(self, message: Any, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
@@ -103,8 +112,46 @@ class PreflightMonitor:
     def accept_failsafe(self, message: Any, now: float | None = None) -> None:
         self.failsafe, self.failsafe_at = message, time.monotonic() if now is None else now
 
+    def accept_battery(self, message: Any, now: float | None = None) -> None:
+        self.battery, self.battery_at = message, time.monotonic() if now is None else now
+
+    def battery_percent(self, now: float | None = None) -> float | None:
+        """Return a recent, connected PX4 percentage or fail closed."""
+
+        now = time.monotonic() if now is None else now
+        if self.battery is None or now - self.battery_at > BATTERY_STALE_SECONDS:
+            return None
+        remaining = self.battery.remaining
+        if (
+            self.battery.connected is not True
+            or isinstance(remaining, bool)
+            or not isinstance(remaining, (int, float))
+            or not math.isfinite(remaining)
+            or not 0 <= remaining <= 1
+        ):
+            return None
+        return float(remaining) * 100
+
     def accept_landed(self, message: Any, now: float | None = None) -> None:
-        self.landed, self.landed_at = message, time.monotonic() if now is None else now
+        now = time.monotonic() if now is None else now
+        interval = self._landed_interval
+        timestamp = getattr(message, "timestamp", 0)
+        previous_timestamp = getattr(self.landed, "timestamp", 0)
+        if not (message.landed and getattr(message, "at_rest", False)) or timestamp <= previous_timestamp:
+            self._landed_interval = None
+        elif interval is None or now - interval[1] > TOUCHDOWN_SAMPLE_MAX_AGE_SECONDS:
+            self._landed_interval = (now, now)
+        else:
+            self._landed_interval = (interval[0], now)
+        self.landed, self.landed_at = message, now
+
+    def stable_touchdown(self, now: float, dwell_seconds: float) -> bool:
+        interval = self._landed_interval
+        return bool(
+            interval is not None
+            and now - interval[1] <= TOUCHDOWN_SAMPLE_MAX_AGE_SECONDS
+            and interval[1] - interval[0] >= dwell_seconds
+        )
 
     def accept_local(self, message: Any, now: float | None = None) -> None:
         self.local, self.local_at = message, time.monotonic() if now is None else now
@@ -114,6 +161,9 @@ class PreflightMonitor:
             message,
             time.monotonic() if now is None else now,
         )
+
+    def accept_manual(self, message: Any, now: float | None = None) -> None:
+        self.manual, self.manual_at = message, time.monotonic() if now is None else now
 
     def can_request_position(self, now: float | None = None) -> bool:
         """Allow one ground-only recovery from PX4's automatic Land mode."""
@@ -194,13 +244,16 @@ class PreflightMonitor:
                     2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)
                 )
                 yaw_deg = math.degrees(math.atan2(math.sin(yaw), math.cos(yaw)))
-                if math.hypot(x, y) > ORIGIN_HORIZONTAL_TOLERANCE_M:
+                target_x, target_y, target_yaw = self.takeoff_pose
+                if math.hypot(x - target_x, y - target_y) > ORIGIN_HORIZONTAL_TOLERANCE_M:
                     reasons.append(
-                        f"Place the drone at Vicon origin (x={x:.2f}, y={y:.2f} m)."
+                        f"Place the drone at Vicon x={target_x:.2f}, y={target_y:.2f} m "
+                        f"(current x={x:.2f}, y={y:.2f} m)."
                     )
-                if abs(yaw_deg) > ORIGIN_YAW_TOLERANCE_DEG:
+                yaw_error = (yaw_deg - target_yaw + 180.0) % 360.0 - 180.0
+                if abs(yaw_error) > ORIGIN_YAW_TOLERANCE_DEG:
                     reasons.append(
-                        f"Face the drone along Vicon +x (yaw={yaw_deg:.1f}°)."
+                        f"Face the drone at Vicon yaw {target_yaw:.0f}° (current yaw {yaw_deg:.1f}°)."
                     )
         if self.control is None or now - self.control_at > PX4_STALE_SECONDS:
             reasons.append("PX4 control mode is missing or stale.")
@@ -217,6 +270,12 @@ class PreflightMonitor:
             reasons.append("PX4 failsafe flags are missing or stale.")
         elif fault := flight_fault(self.failsafe):
             reasons.append(fault)
+        battery_percent = self.battery_percent(now)
+        if battery_percent is None:
+            reasons.append("PX4 battery percentage is missing, invalid, disconnected, or stale.")
+        elif battery_percent < BATTERY_MIN_PERCENT:
+            shown = math.floor(battery_percent * 10) / 10
+            reasons.append(f"PX4 battery is below 15% ({shown:.1f}%).")
         # VehicleStatus may pause; fresh control mode, failsafe flags, and the
         # runner's MAVLink health probe remain required for confirmation.
         if self.status is not None and now - self.status_at <= PX4_STALE_SECONDS and (
@@ -265,18 +324,11 @@ class PreflightMonitor:
             or self.estimator.reject_yaw
         ):
             reasons.append("PX4 is not accepting Vicon position, height, and yaw.")
-        instantaneous = tuple(reasons)
-        if instantaneous:
-            self.origin_valid_since = None
-        elif self.origin_valid_since is None:
-            self.origin_valid_since = now
-        if (
-            not reasons
-            and now
-            - (self.origin_valid_since if self.origin_valid_since is not None else now)
-            < ORIGIN_STABLE_SECONDS
-        ):
-            reasons.append(
-                "Hold the drone still at origin while Vicon and PX4 stabilize."
-            )
+        if reasons:
+            self.takeoff_valid_since = None
+        else:
+            if self.takeoff_valid_since is None:
+                self.takeoff_valid_since = now
+            if now - self.takeoff_valid_since < ORIGIN_STABLE_SECONDS:
+                reasons.append("Hold the drone still at the takeoff pose while Vicon and PX4 stabilize.")
         return Readiness(not reasons, tuple(reasons), x, y, yaw_deg)

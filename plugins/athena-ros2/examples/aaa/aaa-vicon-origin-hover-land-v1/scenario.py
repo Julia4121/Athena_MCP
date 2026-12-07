@@ -28,13 +28,13 @@ from px4_msgs.msg import (
 )
 from rclpy.qos import qos_profile_sensor_data
 
-from atlas_bringup.config import DASHBOARD_UI_URL
+from atlas_bringup.config import DASHBOARD_UI_URL, px4_health_url
 from atlas_bringup.preflight import flight_fault
 from atlas_bringup.px4_topics import px4_topic_for_message
 
 AAA_SCRIPTS = Path("/opt/drone_platform/scripts/aaa_launching")
 ROS_CHECK = AAA_SCRIPTS / "aaa_ros_check.py"
-PX4_HEALTH_ENDPOINT = DASHBOARD_UI_URL.rstrip("/") + "/api/atlas/px4-health"
+ORIGINAL_FENCE_PLAN = AAA_SCRIPTS.parents[1] / "config/platforms/prototype-uav-01/px4/original_fence.plan"
 PX4_DISARMED_ENDPOINT = DASHBOARD_UI_URL.rstrip("/") + "/api/atlas/px4-disarmed"
 
 
@@ -80,7 +80,7 @@ def _dashboard_px4_probe(endpoint: str, timeout: float = 18.0) -> dict[str, Any]
 
 
 def _health_probe(timeout: float = 18.0) -> dict[str, Any]:
-    payload = _dashboard_px4_probe(PX4_HEALTH_ENDPOINT, timeout)
+    payload = _dashboard_px4_probe(px4_health_url("original"), timeout)
     if not isinstance(payload.get("armed"), bool):
         raise TypeError(f"PX4 health response omitted armed state: {payload}")
     return payload
@@ -100,6 +100,8 @@ def _ros_monitor(timeout: float = 9.0, *, post_touchdown: bool = False) -> dict[
             sys.executable,
             str(ROS_CHECK),
             mode,
+            "--plan",
+            str(ORIGINAL_FENCE_PLAN),
             "--agreement",
             "0.5",
             *(["--stable", "1.0"] if post_touchdown else []),

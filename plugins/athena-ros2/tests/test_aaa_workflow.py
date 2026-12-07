@@ -26,6 +26,11 @@ class AAAWorkflowTests(unittest.TestCase):
         self.simulation_path.parent.mkdir(parents=True)
         self.hardware_state = self.root / "hardware"
         self.enterContext(patch.object(aaa, "_aaa_runtime_directory", return_value=self.hardware_state))
+        self.enterContext(patch.object(aaa, "_fence_configuration", side_effect=self._fence))
+
+    @staticmethod
+    def _fence(_settings: aaa.Settings, profile: str) -> dict:
+        return {"profile": profile, "takeoff_pose": [11.425, -0.053, 90] if profile == "alternative" else [0, 0, 0]}
 
     def _passing_simulation(self) -> dict:
         result = {
@@ -144,6 +149,7 @@ class AAAWorkflowTests(unittest.TestCase):
             "scenario_id": "test-hover", "feature_package": "new_sensor",
             "scenario_deadline_seconds": 90, "steps": [],
         }]}))
+        manifest.with_name(aaa.FENCE_CONFIG_NAME).write_text(json.dumps(self._fence(self.settings, "alternative")))
         job_dir = self.workspace / "flight-job"
         job_dir.mkdir()
         request = {
@@ -183,7 +189,7 @@ class AAAWorkflowTests(unittest.TestCase):
                 "source_sha": "a" * 40,
             }}
         return {"kind": "prepare", "state": "succeeded", "result": {
-            "run_id": "run-1", "manifest": str(self.manifest),
+            "run_id": "run-1", "manifest": str(self.manifest), "fence_profile": "alternative",
             "source_sha": "a" * 40, "scenario_id": "test-hover", "deploy_job_id": "d" * 32,
             "atlas_setup": str(self.atlas_setup), "bringup_digest": self.bringup_digest,
             "install_digest": aaa._bringup_digest(self.atlas_setup.parent),
@@ -256,6 +262,7 @@ class AAAWorkflowTests(unittest.TestCase):
             result = aaa.flight(self.settings, job_dir, request)
         self.assertTrue(result["disarmed_confirmed"])
         self.assertTrue(result["pi_launch_stopped"])
+        self.assertEqual(result["fence_profile"], "alternative")
         start.assert_called_once_with("run-1", "new_sensor", "test.launch.py", ["scenario:=aaa"])
         stop.assert_called_once_with(123)
 
@@ -310,7 +317,7 @@ class AAAWorkflowTests(unittest.TestCase):
         git(feature, "add", ".")
         git(feature, "-c", "user.name=Athena Test", "-c", "user.email=athena@example.invalid", "commit", "-qm", "Scenario")
         sha = git(feature, "rev-parse", "HEAD")
-        request = {"deploy_job_id": "d" * 32, "scenario_id": "test-hover"}
+        request = {"deploy_job_id": "d" * 32, "scenario_id": "test-hover", "fence_profile": "alternative"}
         deploy = {"kind": "deploy", "state": "succeeded", "result": {
             "checkout": str(feature), "source_sha": sha, "package_name": "new_sensor",
         }}
@@ -327,16 +334,67 @@ class AAAWorkflowTests(unittest.TestCase):
 
         with patch.object(aaa, "read_job", return_value=deploy), patch.object(aaa, "DevelopmentContainer") as runtime, patch.object(
             aaa, "_start_dashboard"
-        ), patch.object(aaa, "_run_logged", return_value=0), patch.object(
+        ), patch.object(aaa, "_run_logged", return_value=0) as launcher, patch.object(
             aaa, "_start_staged_bridge", return_value=job / "bridge.log"
-        ), patch.object(aaa, "urlopen", return_value=io.BytesIO(b'{"connected": true}')):
+        ), patch.object(aaa, "urlopen", side_effect=lambda *_args, **_kwargs: io.BytesIO(b'{"connected": true}')) as connect:
             runtime.return_value.call.side_effect = build
             result = aaa.prepare(self.settings, job, "p" * 32, request)
         package = job / "atlas_bringup"
+        self.assertEqual(launcher.call_args.args[0][-2:], ["--fence-profile", "alternative"])
+        self.assertEqual([json.loads(call.args[0].data)["host"] for call in connect.call_args_list], ["localhost", "127.0.0.1"])
+        self.assertEqual(result["fence_profile"], "alternative")
+        self.assertEqual(result["takeoff_pose_vicon"], {"x_m": 11.425, "y_m": -0.053, "yaw_deg": 90})
+        self.assertEqual(json.loads((package / "config" / aaa.FENCE_CONFIG_NAME).read_text()), self._fence(self.settings, "alternative"))
         self.assertEqual(result["source_sha"], sha)
         self.assertEqual(result["bringup_digest"], aaa._bringup_digest(package))
         self.assertEqual((package / "atlas_bringup/scenarios/test-hover.py").read_text(), (scenario / "scenario.py").read_text())
         self.assertFalse((self.workspace / "src/athena_01").exists())
+
+    def test_flight_rejects_changed_platform_fence_before_starting_pi(self) -> None:
+        job_dir, request = self._flight_inputs()
+        with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
+            aaa, "_fence_configuration", return_value={"profile": "original"}
+        ), patch.object(aaa, "_start_pi_launch") as start:
+            with self.assertRaisesRegex(ValueError, "Platform fence differs"):
+                aaa.flight(self.settings, job_dir, request)
+        start.assert_not_called()
+
+    def test_battery_recovery_reprepares_and_preserves_prior_attempt(self) -> None:
+        job, request = self._flight_inputs()
+        before = {"run_id": "run-1", "artifact_dir": str(job / "flight"),
+                  "runner_result": {"status": "battery_change_required", "battery_percent": 12.0}}
+        after = {"run_id": "run-1", "runner_result": {"status": "passed"}}
+        with (
+            patch.object(aaa, "flight", side_effect=[before, after]) as flight,
+            patch.object(aaa, "read_job", side_effect=self._mock_jobs),
+            patch.object(aaa, "_await_battery_change") as prompt,
+            patch.object(aaa, "_wait_for_pi_disarm") as disarm,
+            patch.object(aaa, "_prepare_platform") as prepare,
+        ):
+            result = aaa._flight_with_battery_recovery(self.settings, job, request)
+        prompt.assert_called_once_with("run-1", 12.0)
+        disarm.assert_called_once_with(self.settings)
+        prepare.assert_called_once_with(self.settings, job / "resume-1", "run-1",
+                                        self._fence(self.settings, "alternative"), self.atlas_setup)
+        self.assertEqual(flight.call_args.args[1], job / "resume-1")
+        self.assertEqual(result["battery_changes"], [{"battery_percent": 12.0, "artifact_dir": str(job / "flight")}])
+
+    def test_portable_pass_requires_selected_profile_and_start_pose(self) -> None:
+        scenario = {"scenario_id": "takeoff_land", "scenario_deadline_seconds": 90, "steps": [
+            {"step_id": "up", "time_budget_seconds": 30, "maneuver": {"kind": "takeoff", "mode": "position", "altitude_up_m": 0.7}},
+            {"step_id": "down", "time_budget_seconds": 30, "maneuver": {"kind": "land"}},
+        ]}
+        proof = {"status": "passed", "scenario_id": "takeoff_land", "maneuver_digest": aaa.portable_digest(scenario),
+                 "completed_steps": ["down", "up"], "fence_profile": "alternative"}
+        self.simulation_path.with_name(aaa.MANEUVER_PASS_NAME).write_text(json.dumps(proof))
+        simulation = self._passing_simulation()
+        simulation["inputs"].update(test_argv=["python3", "-m", "atlas_bringup.simulate_maneuvers", "manifest.json"],
+                                    spawn_pose={"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0})
+        self.simulation_path.write_text(json.dumps(simulation))
+        with self.assertRaisesRegex(ValueError, "different AAA fence profile"):
+            aaa._maneuver_pass(scenario, str(self.simulation_path), self._fence(self.settings, "original"))
+        with self.assertRaisesRegex(ValueError, "start pose"):
+            aaa._maneuver_pass(scenario, str(self.simulation_path), self._fence(self.settings, "alternative"))
 
     def test_failed_flight_keeps_pi_launch_when_disarm_is_uncertain(self) -> None:
         job_dir, request = self._flight_inputs(status="failed", disarm_after=False)

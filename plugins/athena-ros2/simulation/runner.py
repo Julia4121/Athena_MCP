@@ -871,6 +871,9 @@ def _run_environment(run: _Run, base_env: dict[str, str], scaffold: Path, drone:
         environment[variable] = _join_paths(*resource_roots, environment.get(variable))
     environment["GZ_PARTITION"] = "athena_" + run.result["run_id"].replace("-", "_")
     environment["ATHENA_SIMULATION_RUN_DIR"] = str(run.run_dir)
+    environment["PYTHONPATH"] = _join_paths(
+        config.PLUGIN_ROOT / "scaffold/atlas_bringup", environment.get("PYTHONPATH"),
+    )
     if not Path("/dev/dri").exists():
         environment.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
     return environment

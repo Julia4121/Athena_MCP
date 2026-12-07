@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +23,14 @@ from urllib.request import Request, urlopen
 
 from development_container import DevelopmentContainer
 from processes import stop_group, tail
+from scaffold.atlas_bringup.atlas_bringup.config import (
+    BATTERY_MIN_PERCENT, DEFAULT_FENCE_PROFILE, FENCE_CONFIG_NAME, FENCE_PROFILES,
+    ORIGIN_HORIZONTAL_TOLERANCE_M, ORIGIN_YAW_TOLERANCE_DEG,
+)
+from scaffold.atlas_bringup.atlas_bringup.flight import FEATURE_TRACKING_MARGIN_M, FeatureRegion
+from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
+    MANEUVER_PASS_NAME, portable_digest, verify_maneuver_pass,
+)
 from simulation.config import PLUGIN_ROOT
 from workspace import (
     CONTAINER_WORKSPACE, REPOSITORY_PATH, SHA, feature_checkout, git, manifest_pins, platform_root,
@@ -310,17 +320,18 @@ def _stage_atlas(job_dir: Path, checkout: Path, sha: str, scenario_id: str, feat
     _require_clean_commit(checkout, sha)
     source = f"{sha}:athena/aaa/{scenario_id}"
     manifest_text = git(checkout, "show", f"{source}/manifest.json")
-    module_text = git(checkout, "show", f"{source}/scenario.py")
     package = shutil.copytree(
         PLUGIN_ROOT / "scaffold/atlas_bringup", job_dir / "atlas_bringup",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     manifest = package / "config/scenario_manifest.json"
     manifest.write_text(manifest_text + "\n", encoding="utf-8")
-    _scenario(manifest, scenario_id, feature_package)
-    module = package / "atlas_bringup/scenarios" / f"{scenario_id}.py"
-    compile(module_text, str(module), "exec")
-    module.write_text(module_text + "\n", encoding="utf-8")
+    scenario = _scenario(manifest, scenario_id, feature_package)
+    if portable_digest(scenario) is None:
+        module_text = git(checkout, "show", f"{source}/scenario.py")
+        module = package / "atlas_bringup/scenarios" / f"{scenario_id}.py"
+        compile(module_text, str(module), "exec")
+        module.write_text(module_text + "\n", encoding="utf-8")
     return package, manifest
 
 
@@ -442,11 +453,116 @@ def _deployed_checkout(settings: Settings, deployed: dict) -> Path:
     return checkout
 
 
+def _fence_configuration(settings: Settings, profile: str, regions: Sequence[tuple[float, float, float]] = ()) -> dict:
+    # Use the launcher checkout's plan and Vicon projection so they share a source.
+    script = """\
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from aaa_common import fence_plan_path, load_room_plan, metres_per_degree, signed_fence_distance_m, vicon_xy_for_home
+
+profile = sys.argv[2]
+path = fence_plan_path(profile)
+home, vertices = load_room_plan(path)
+x, y = vicon_xy_for_home(home)
+north_scale, east_scale = metres_per_degree(home[0])
+for north, east, clearance in json.loads(sys.argv[3]):
+    latitude, longitude = home[0] + north / north_scale, home[1] + east / east_scale
+    if signed_fence_distance_m(latitude, longitude, vertices, home[0]) < clearance:
+        raise ValueError('Feature flight region and its tracking margin must fit inside the selected fence')
+print(json.dumps({
+    'profile': profile,
+    'plan': json.loads(path.read_text(encoding='utf-8')),
+    'takeoff_pose': [x, y, 90.0 if profile == 'alternative' else 0.0],
+}, allow_nan=False))
+"""
+    return json.loads(_run([
+        sys.executable, "-B", "-c", script, str(settings.platform / "scripts/aaa_launching"), profile,
+        json.dumps(regions, allow_nan=False),
+    ]))
+
+
+def _maneuver_pass(scenario: dict, simulation_result: str, fence: dict) -> dict:
+    result_path = Path(simulation_result)
+    inputs = json.loads(result_path.read_text(encoding="utf-8"))["inputs"]
+    command = inputs.get("test_argv", [])
+    if command[1:3] != ["-m", "atlas_bringup.simulate_maneuvers"]:
+        raise ValueError("Portable maneuvers require the Athena shared maneuver simulation command")
+    if scenario.get("feature_node") and (inputs.get("application_launch") or {}).get("package") != scenario["feature_package"]:
+        raise ValueError("The portable maneuver simulation did not launch the deployed feature package")
+    proof_path = result_path.with_name(MANEUVER_PASS_NAME)
+    if not proof_path.is_file():
+        raise ValueError("The simulation run did not produce a portable maneuver pass")
+    proof = json.loads(proof_path.read_text(encoding="utf-8"))
+    verify_maneuver_pass(scenario, proof)
+    if proof.get("fence_profile") != fence["profile"]:
+        raise ValueError("The portable maneuver simulation used a different AAA fence profile")
+    spawn = inputs.get("spawn_pose", {})
+    x, y, yaw = fence["takeoff_pose"]
+    if not all(isinstance(spawn.get(key), (int, float)) and math.isfinite(spawn[key]) for key in ("x_m", "y_m", "yaw_rad")):
+        raise ValueError("Portable maneuvers require a recorded Gazebo start pose")
+    yaw_error = (math.degrees(spawn["yaw_rad"]) - yaw + 180) % 360 - 180
+    if math.hypot(spawn["x_m"] - x, spawn["y_m"] - y) > ORIGIN_HORIZONTAL_TOLERANCE_M or abs(yaw_error) > ORIGIN_YAW_TOLERANCE_DEG:
+        raise ValueError("The Gazebo start pose does not match the selected AAA takeoff pose")
+    return proof
+
+
+def _prepare_platform(settings: Settings, job_dir: Path, run_id: str, fence: dict, atlas_setup: Path) -> tuple[Path, Path]:
+    profile = fence["profile"]
+    _start_dashboard(settings, job_dir)
+    launcher = settings.platform / "scripts/aaa_launching/drone_in_AAA_launch"
+    env = {**os.environ, "WORKSPACE": str(settings.workspace)}
+    log = job_dir / "aaa_prepare.log"
+    code = _run_logged(
+        ["/usr/bin/python3", str(launcher), "--prepare-only", "--dashboard-url", DASHBOARD_URL,
+         "--run-id", run_id, "--fence-profile", profile],
+        log, timeout=1800, env=env,
+    )
+    if code:
+        raise RuntimeError(f"AAA preparation failed; inspect {log}: {tail(log)}")
+    if _fence_configuration(settings, profile) != fence:
+        raise ValueError("Platform fence changed during AAA preparation; prepare AAA again")
+    bridge_log = _start_staged_bridge(settings, job_dir, atlas_setup)
+    # Atlas caches the displayed fence by bridge URL. Reconnect through the
+    # loopback alias first so a new preparation clears the earlier readback.
+    for host in ("localhost", "127.0.0.1"):
+        dashboard_request = Request(
+            DASHBOARD_URL + "/api/atlas/connect",
+            data=json.dumps({"host": host, "port": 8765}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urlopen(dashboard_request, timeout=5) as response:
+            connected = json.load(response)
+        if connected.get("connected") is not True:
+            raise RuntimeError(f"Atlas dashboard bridge connection failed: {connected}")
+    return log, bridge_log
+
+
 def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> dict:
+    profile = request.get("fence_profile", DEFAULT_FENCE_PROFILE)
+    if profile not in FENCE_PROFILES:
+        raise ValueError("AAA fence_profile must be original or alternative")
     deployed = _job_result(settings, request, "deploy")
     checkout = _deployed_checkout(settings, deployed)
     scenario_id = _require_identifier(request["scenario_id"], "scenario_id")
     package, manifest = _stage_atlas(job_dir, checkout, deployed["source_sha"], scenario_id, deployed["package_name"])
+    scenario = _scenario(manifest, scenario_id, deployed["package_name"])
+    fence = _fence_configuration(settings, profile)
+    if portable_digest(scenario) is not None:
+        regions = []
+        for step in scenario["steps"]:
+            maneuver = step["maneuver"]
+            if maneuver["kind"] == "feature_flight":
+                region = FeatureRegion.from_mapping(maneuver["region"])
+                regions.append((region.center_north_m, region.center_east_m,
+                                region.radius_m + FEATURE_TRACKING_MARGIN_M + ORIGIN_HORIZONTAL_TOLERANCE_M))
+        if regions:
+            fence = _fence_configuration(settings, profile, regions)
+        simulation = _verified_simulation(settings, checkout, deployed["source_sha"], deployed["simulation_result"])
+        proof = _maneuver_pass(scenario, simulation, fence)
+        _write_json(manifest.with_name(MANEUVER_PASS_NAME), proof)
+    _write_json(manifest.with_name(FENCE_CONFIG_NAME), fence)
     bringup_digest = _bringup_digest(package)
     atlas_install = job_dir / "atlas_install"
     atlas_setup = atlas_install / "setup.bash"
@@ -463,26 +579,7 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
     if _bringup_digest(package) != bringup_digest:
         raise ValueError("Staged AAA bringup or scenario changed during the build; prepare AAA again")
     install_digest = _bringup_digest(atlas_install)
-    _start_dashboard(settings, job_dir)
-    launcher = settings.platform / "scripts/aaa_launching/drone_in_AAA_launch"
-    env = {**os.environ, "WORKSPACE": str(settings.workspace)}
-    log = job_dir / "aaa_prepare.log"
-    code = _run_logged(
-        ["/usr/bin/python3", str(launcher), "--prepare-only", "--dashboard-url", DASHBOARD_URL, "--run-id", run_id],
-        log, timeout=1800, env=env,
-    )
-    if code:
-        raise RuntimeError(f"AAA preparation failed; inspect {log}: {tail(log)}")
-    bridge_log = _start_staged_bridge(settings, job_dir, atlas_setup)
-    dashboard_request = Request(
-        DASHBOARD_URL + "/api/atlas/connect",
-        data=json.dumps({"host": "127.0.0.1", "port": 8765}).encode(),
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
-    with urlopen(dashboard_request, timeout=5) as response:
-        connected = json.load(response)
-    if connected.get("connected") is not True:
-        raise RuntimeError(f"Atlas dashboard bridge connection failed: {connected}")
+    log, bridge_log = _prepare_platform(settings, job_dir, run_id, fence, atlas_setup)
     return {
         "run_id": run_id,
         "dashboard_url": DASHBOARD_URL,
@@ -491,6 +588,8 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
         "deploy_job_id": request["deploy_job_id"],
         "scenario_id": scenario_id,
         "source_sha": deployed["source_sha"],
+        "fence_profile": profile,
+        "takeoff_pose_vicon": dict(zip(("x_m", "y_m", "yaw_deg"), fence["takeoff_pose"])),
         "manifest": str(manifest),
         "atlas_setup": str(atlas_setup),
         "bringup_digest": bringup_digest,
@@ -619,6 +718,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     if checked["deploy_job_id"] != request["deploy_job_id"]:
         raise ValueError("The Pi check belongs to another deployment")
     prepared = _job_result(settings, request, "prepare")
+    profile = prepared.get("fence_profile")
     run_id = str(prepared["run_id"])
     scenario_id = _require_identifier(request["scenario_id"], "scenario_id")
     if (prepared.get("scenario_id"), prepared.get("deploy_job_id"), prepared.get("source_sha")) != (
@@ -626,16 +726,20 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     ):
         raise ValueError("AAA preparation belongs to a different deployment, scenario, or feature revision")
     manifest = Path(prepared["manifest"])
+    fence_config = manifest.with_name(FENCE_CONFIG_NAME)
     atlas_setup = Path(prepared["atlas_setup"])
     _container_path(settings, manifest)
     _container_path(settings, atlas_setup)
     if (
-        not manifest.is_file() or not atlas_setup.is_file()
+        not manifest.is_file() or not fence_config.is_file() or not atlas_setup.is_file()
         or _bringup_digest(manifest.parent.parent) != prepared["bringup_digest"]
         or _bringup_digest(atlas_setup.parent) != prepared["install_digest"]
     ):
         raise ValueError("Staged AAA bringup or scenario changed; prepare AAA again")
-    _scenario(manifest, scenario_id, deployed["package_name"])
+    fence = json.loads(fence_config.read_text(encoding="utf-8"))
+    if profile not in FENCE_PROFILES or fence != _fence_configuration(settings, profile):
+        raise ValueError("Platform fence differs from the prepared fence; prepare AAA again")
+    scenario = _scenario(manifest, scenario_id, deployed["package_name"])
     checkout = _deployed_checkout(settings, deployed)
     _require_clean_commit(checkout, deployed["source_sha"])
     package = checked["package_name"]
@@ -652,10 +756,19 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         if supplied_value is not None and supplied_value != checked_value:
             raise ValueError(f"{field} differs from the verified propellers-off Pi check")
     simulation_result = _verified_simulation(settings, checkout, deployed["source_sha"], deployed["simulation_result"])
-    _run(_docker_ros(settings, [
-        "python3", "-c",
-        "import importlib; importlib.import_module(" + repr("atlas_bringup.scenarios." + scenario_id) + ")",
-    ], atlas_setup), timeout=30)
+    if portable_digest(scenario) is not None:
+        proof = _maneuver_pass(scenario, simulation_result, fence)
+        if scenario.get("feature_node"):
+            launched = json.loads(Path(simulation_result).read_text(encoding="utf-8"))["inputs"]["application_launch"]
+            if launched["file"] != launch_file:
+                raise ValueError("The Pi launch file differs from the feature launch used in simulation")
+        if json.loads(manifest.with_name(MANEUVER_PASS_NAME).read_text(encoding="utf-8")) != proof:
+            raise ValueError("The portable maneuver simulation evidence changed after preparation")
+    else:
+        _run(_docker_ros(settings, [
+            "python3", "-c",
+            "import importlib; importlib.import_module(" + repr("atlas_bringup.scenarios." + scenario_id) + ")",
+        ], atlas_setup), timeout=30)
     pi_sha = _require_pi_source(deployed["repository_path"], deployed["source_sha"])
     _pi_disarmed(settings, AAA_PI)
     pid: int | None = None
@@ -720,6 +833,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     outcome = {
         "run_id": run_id,
         "scenario_id": scenario_id,
+        "fence_profile": profile,
         "runner_result": result,
         "runner_error": runner_error,
         "pi_launch_pid": pid,
@@ -736,16 +850,85 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         "simulation_result": simulation_result,
     }
     _write_json(job_dir / "outcome.json", outcome)
-    if not (
-        result.get("status") == "passed"
-        and result.get("flight_started") is True
-        and touchdown_confirmed
-        and disarmed
-        and (pid is None or launch_stopped)
-        and runner_error is None
-    ):
+    clean_ground_state = touchdown_confirmed and disarmed and launch_stopped and runner_error is None
+    if clean_ground_state and result.get("status") == "battery_change_required" and result.get("flight_started") is False:
+        return outcome
+    if not (clean_ground_state and result.get("status") == "passed" and result.get("flight_started") is True):
         raise RuntimeError(f"AAA scenario did not pass with confirmed landing and disarm; inspect {job_dir / 'outcome.json'}")
     return outcome
+
+
+def _await_battery_change(run_id: str, percent: float) -> None:
+    endpoint = DASHBOARD_URL + "/api/atlas/operator-prompt"
+    prompt = {
+        "action": "request", "kind": "battery_change", "run_id": run_id, "id": uuid.uuid4().hex,
+        "message": f"PX4 reports {percent:.1f}% battery. Change it while landed and disarmed, repower the drone, then confirm.",
+        "choices": ["Battery changed", "Cancel run"],
+    }
+    with urlopen(Request(endpoint, data=json.dumps(prompt).encode(),
+                         headers={"Content-Type": "application/json"}, method="POST"), timeout=5) as response:
+        if json.load(response).get("accepted") is not True:
+            raise RuntimeError("Atlas dashboard did not accept the battery change prompt")
+    deadline = time.monotonic() + 900
+    while time.monotonic() < deadline:
+        status = _get_json(endpoint)
+        if status.get("run_id") != run_id or status.get("id") != prompt["id"]:
+            raise RuntimeError("The Atlas battery change prompt was superseded")
+        if status.get("answer") == "Battery changed":
+            return
+        if status.get("answer") == "Cancel run":
+            raise RuntimeError("The operator cancelled the battery change and flight")
+        time.sleep(1)
+    raise TimeoutError("The operator did not confirm the Atlas battery change")
+
+
+def _wait_for_pi_disarm(settings: Settings) -> None:
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        for address in (AAA_PI, HOTSPOT_PI):
+            try:
+                _pi_disarmed(settings, address)
+                return
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                continue
+        time.sleep(2)
+    raise TimeoutError("PX4 disarm could not be verified after the battery change")
+
+
+def _flight_with_battery_recovery(settings: Settings, job_dir: Path, request: dict) -> dict:
+    attempt_dir = job_dir
+    battery_changes = []
+    while True:
+        try:
+            outcome = flight(settings, attempt_dir, request)
+        except Exception:
+            if battery_changes and (attempt_dir / "outcome.json").is_file():
+                outcome = json.loads((attempt_dir / "outcome.json").read_text(encoding="utf-8"))
+                _write_json(job_dir / "outcome.json", {**outcome, "battery_changes": battery_changes})
+            raise
+        result = outcome["runner_result"]
+        if result.get("status") != "battery_change_required":
+            if battery_changes:
+                outcome["battery_changes"] = battery_changes
+                _write_json(job_dir / "outcome.json", outcome)
+            return outcome
+        percent = result.get("battery_percent")
+        if type(percent) not in (int, float) or not 0 <= percent < BATTERY_MIN_PERCENT:
+            raise ValueError("Atlas returned an invalid low-battery reading")
+        battery_changes.append({"battery_percent": percent, "artifact_dir": outcome["artifact_dir"]})
+        _write_json(job_dir / "outcome.json", {**outcome, "battery_changes": battery_changes})
+        _write_json(job_dir / "status.json", {"job_id": job_dir.name, "kind": "flight", "state": "running",
+                                              "phase": "battery_change", "battery_percent": percent})
+        _await_battery_change(outcome["run_id"], percent)
+        _wait_for_pi_disarm(settings)
+        prepared = _job_result(settings, request, "prepare")
+        fence = json.loads(Path(prepared["manifest"]).with_name(FENCE_CONFIG_NAME).read_text(encoding="utf-8"))
+        if _fence_configuration(settings, prepared["fence_profile"]) != fence:
+            raise ValueError("Platform fence changed during the battery pause; prepare AAA again")
+        attempt_dir = job_dir / f"resume-{len(battery_changes)}"
+        attempt_dir.mkdir()
+        _prepare_platform(settings, attempt_dir, outcome["run_id"], fence, Path(prepared["atlas_setup"]))
+        _write_json(job_dir / "status.json", {"job_id": job_dir.name, "kind": "flight", "state": "running"})
 
 
 def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[str, str]:
@@ -829,7 +1012,7 @@ def run_job(request_path: Path) -> None:
                 if not prepared.is_file() or json.loads(prepared.read_text(encoding="utf-8")) != expected:
                     raise ValueError("Use the current AAA preparation job for this workspace.")
                 with workspace_lock(settings.workspace):
-                    result = flight(settings, job_dir, payload)
+                    result = _flight_with_battery_recovery(settings, job_dir, payload)
             else:
                 raise ValueError(f"Unknown AAA job kind: {kind}")
             _write_json(status_path, {"job_id": job_id, "kind": kind, "state": "succeeded", "result": result})

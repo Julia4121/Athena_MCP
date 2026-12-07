@@ -7,7 +7,6 @@ import math
 import threading
 import time
 from collections import deque
-from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
 
@@ -24,15 +23,11 @@ from px4_msgs.msg import (
 )
 from rclpy.qos import qos_profile_sensor_data
 
-from atlas_bringup.config import DASHBOARD_UI_URL
+from atlas_bringup.config import px4_health_url
 from atlas_bringup.preflight import flight_fault
 from atlas_bringup.px4_topics import px4_topic_for_message
 
 
-PX4_HEALTH_URL = DASHBOARD_UI_URL.rstrip("/") + "/api/atlas/px4-health"
-PX4_FENCE_PLAN = Path(
-    "/opt/drone_platform/config/platforms/prototype-uav-01/px4/vicon_room_fence.plan"
-)
 EXPECTED_HOME_CEILING_M = 2.0
 ROUTE_MARGIN_M = 0.5
 POSITION_TOLERANCE_M = 0.15
@@ -325,10 +320,11 @@ class Px4HealthMonitor:
         self.completed_at = 0.0
         self.started_at = 0.0
         self.failures: list[str] = []
-        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread: threading.Thread | None = None
 
-    def start(self) -> None:
+    def start(self, fence_profile: str) -> None:
         self.started_at = time.monotonic()
+        self.thread = threading.Thread(target=self._loop, args=(px4_health_url(fence_profile),), daemon=True)
         self.thread.start()
 
     def _log(self, entry: dict[str, Any]) -> None:
@@ -337,11 +333,11 @@ class Px4HealthMonitor:
             stream.write(json.dumps(entry, allow_nan=False) + "\n")
             stream.flush()
 
-    def _loop(self) -> None:
+    def _loop(self, health_url: str) -> None:
         while not self.stop_event.is_set():
             started = time.monotonic()
             try:
-                with urlopen(PX4_HEALTH_URL, timeout=15.0) as response:
+                with urlopen(health_url, timeout=15.0) as response:
                     payload = json.load(response)
                 if not isinstance(payload, dict) or payload.get("ok") is not True:
                     raise RuntimeError(f"PX4 health endpoint returned failure: {payload!r}")
@@ -419,7 +415,7 @@ class Px4HealthMonitor:
 
     def stop(self) -> None:
         self.stop_event.set()
-        if self.thread.is_alive():
+        if self.thread is not None and self.thread.is_alive():
             self.thread.join(timeout=1.0)
 
 
@@ -927,9 +923,31 @@ def _edge_distance(point: tuple[float, float], polygon: list[tuple[float, float]
     return best
 
 
+def _fence_clearances(
+    points: list[tuple[float, float]],
+    inclusion: list[list[tuple[float, float]]],
+    exclusion: list[list[tuple[float, float]]],
+    *, frame: str,
+) -> list[float]:
+    clearances = []
+    for point in points:
+        containing = [polygon for polygon in inclusion if _point_in_polygon(point, polygon)]
+        if not containing:
+            raise RuntimeError(f"Planned {frame} route exits the saved fence at {point!r}")
+        if any(_point_in_polygon(point, polygon) for polygon in exclusion):
+            raise RuntimeError(f"Planned {frame} route intersects a saved exclusion zone at {point!r}")
+        margin = max(_edge_distance(point, polygon) for polygon in containing)
+        if margin < ROUTE_MARGIN_M:
+            raise RuntimeError(f"Planned {frame} route has only {margin:.2f} m saved-fence margin")
+        clearances.append(margin)
+    return clearances
+
+
 def _route_fence_check(
-    *, plan: dict[str, Any], local: VehicleLocalPosition, distance_samples: list[float]
-) -> dict[str, Any]:
+    *, plan: dict[str, Any], local: VehicleLocalPosition,
+    home_vicon_xy: tuple[float, float],
+    vicon_xy: tuple[float, float], vicon_yaw: float, distance_samples: list[float],
+) -> tuple[dict[str, Any], list[dict[str, float]]]:
     home = plan.get("mission", {}).get("plannedHomePosition")
     if not isinstance(home, list) or len(home) < 2:
         raise RuntimeError("Saved PX4 fence plan omitted its Home latitude/longitude")
@@ -967,31 +985,31 @@ def _route_fence_check(
     origin_east = (reference_lon - home_lon) * scale_e + float(local.y)
     points: list[tuple[float, float]] = []
     for distance in distance_samples:
-        north = origin_north + float(distance) * math.cos(float(local.heading))
-        east = origin_east + float(distance) * math.sin(float(local.heading))
+        north = origin_north + distance * math.cos(float(local.heading))
+        east = origin_east + distance * math.sin(float(local.heading))
         points.append((east, north))
-    clearances: list[float] = []
-    for point in points:
-        containing = [polygon for polygon in inclusion if _point_in_polygon(point, polygon)]
-        if not containing:
-            raise RuntimeError(f"Planned PX4 route exits the saved fence at {point!r}")
-        inside_margin = max(_edge_distance(point, polygon) for polygon in containing)
-        if any(_point_in_polygon(point, polygon) for polygon in exclusion):
-            raise RuntimeError(f"Planned PX4 route intersects a saved exclusion zone at {point!r}")
-        if inside_margin < ROUTE_MARGIN_M:
-            raise RuntimeError(
-                f"Planned PX4 route has only {inside_margin:.2f} m saved-fence margin"
-            )
-        clearances.append(inside_margin)
-    minimum = min(clearances)
+    clearances = _fence_clearances(points, inclusion, exclusion, frame="PX4")
+
+    # The saved polygon is in metres relative to Home, while Vicon reports map coordinates.
+    vicon_points = [
+        (vicon_xy[0] + distance * math.cos(vicon_yaw), vicon_xy[1] + distance * math.sin(vicon_yaw))
+        for distance in distance_samples
+    ]
+    home_x, home_y = home_vicon_xy
+    vicon_clearances = _fence_clearances(
+        [(x - home_x, y - home_y) for x, y in vicon_points], inclusion, exclusion, frame="Vicon",
+    )
     return {
         "frame": "PX4 local NED projected through ref_lat/ref_lon onto saved QGC fence",
         "home_lat_lon": [home_lat, home_lon],
         "local_reference_lat_lon": [reference_lat, reference_lon],
         "route_points_east_north_m": [list(point) for point in points],
         "point_clearances_m": clearances,
-        "minimum_saved_polygon_margin_m": minimum,
-    }
+        "minimum_saved_polygon_margin_m": min(clearances),
+    }, [
+        {"x_m": x, "y_m": y, "boundary_margin_m": margin}
+        for (x, y), margin in zip(vicon_points, vicon_clearances)
+    ]
 
 
 def _write_segment_evidence(
@@ -1156,33 +1174,22 @@ def run(context: Any, scenario: dict[str, Any]) -> None:
         if abs(_wrap_angle(local.heading - headings["px4"])) > YAW_TOLERANCE_RAD:
             raise RuntimeError("PX4 takeoff heading differs from approved ground baseline")
 
-        if not PX4_FENCE_PLAN.is_file():
-            raise RuntimeError(f"Saved PX4 fence plan is unavailable: {PX4_FENCE_PLAN}")
-        try:
-            plan = json.loads(PX4_FENCE_PLAN.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f"Could not read saved PX4 fence plan: {exc}") from exc
-        local_route = _route_fence_check(
-            plan=plan,
+        fence = record["fence"]
+        home_x, home_y, _ = fence["takeoff_pose"]
+        local_route, map_route = _route_fence_check(
+            plan=fence["plan"],
             local=local,
+            home_vicon_xy=(home_x, home_y),
+            vicon_xy=(bases["vicon"][0], bases["vicon"][1]),
+            vicon_yaw=headings["vicon"],
             distance_samples=[-2.0 + index * 0.05 for index in range(81)],
         )
-        map_route = []
-        for distance in [-2.0 + index * 0.05 for index in range(81)]:
-            x = bases["vicon"][0] + distance * math.cos(headings["vicon"])
-            y = bases["vicon"][1] + distance * math.sin(headings["vicon"])
-            margin = min(5.0 - abs(x), 5.0 - abs(y))
-            if margin < ROUTE_MARGIN_M:
-                raise RuntimeError(
-                    f"Planned Vicon route violates the saved +/-5 m map boundary: margin={margin:.2f} m"
-                )
-            map_route.append({"x_m": x, "y_m": y, "boundary_margin_m": margin})
         ceiling_margin = EXPECTED_HOME_CEILING_M - (1.0 + POSITION_TOLERANCE_M)
         if ceiling_margin < 0.25:
             raise RuntimeError("1.0 m target and tolerance violate Home-relative ceiling margin")
         fence_geometry.update(
             {
-                "saved_plan": str(PX4_FENCE_PLAN),
+                "fence_profile": fence["profile"],
                 "px4_saved_polygon_check": local_route,
                 "vicon_map_route_points": map_route,
                 "vicon_map_minimum_boundary_margin_m": min(
@@ -1219,7 +1226,7 @@ def run(context: Any, scenario: dict[str, Any]) -> None:
                 allow_nan=False,
             ),
         )
-        health.start()
+        health.start(fence["profile"])
 
     def offboard_takeoff_hover() -> None:
         nonlocal stream

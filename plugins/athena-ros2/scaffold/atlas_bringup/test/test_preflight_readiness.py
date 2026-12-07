@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import io
+import math
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
+from px4_msgs.msg import BatteryStatus
+
+from atlas_bringup import scenario_runner
 from atlas_bringup.preflight import PreflightMonitor
 
 
@@ -19,6 +25,28 @@ def _pose() -> SimpleNamespace:
 
 
 class PreflightReadinessTests(TestCase):
+    def test_alternative_takeoff_uses_offset_home_and_yaw(self) -> None:
+        monitor = PreflightMonitor(takeoff_pose=(11.425, -0.053, 90.0))
+        for index in range(3):
+            pose = _pose()
+            pose.header.stamp.sec = index + 1
+            monitor.accept_pose(pose, now=float(index))
+        reasons = monitor.evaluate(now=2.0).reasons
+        self.assertTrue(any("Place the drone at Vicon x=11.43" in reason for reason in reasons))
+        self.assertTrue(any("Face the drone at Vicon yaw 90°" in reason for reason in reasons))
+
+        pose.pose.position.x, pose.pose.position.y = 11.425, -0.053
+        pose.pose.orientation.z = pose.pose.orientation.w = math.sqrt(0.5)
+        pose.header.stamp.sec = 4
+        monitor.accept_pose(pose, now=2.1)
+        reasons = monitor.evaluate(now=2.1).reasons
+        self.assertFalse(any(reason.startswith(("Place the drone", "Face the drone")) for reason in reasons))
+
+    def test_health_probe_uses_selected_fence_profile(self) -> None:
+        with patch.object(scenario_runner, "urlopen", return_value=io.BytesIO(b'{"ok": true, "armed": false}')) as get:
+            scenario_runner._px4_probe("health", "alternative")
+        self.assertTrue(get.call_args.args[0].endswith("/api/atlas/px4-health?profile=alternative"))
+
     def test_stale_ros_status_allows_mavlink_gated_readiness(self) -> None:
         monitor = PreflightMonitor()
         for index in range(3):
@@ -26,6 +54,7 @@ class PreflightReadinessTests(TestCase):
             pose.header.stamp.sec = index + 1
             monitor.accept_pose(pose, now=float(index))
         monitor.accept_landed(SimpleNamespace(landed=True), now=2.0)
+        monitor.accept_battery(BatteryStatus(remaining=0.5, connected=True), now=2.0)
         monitor.accept_local(
             SimpleNamespace(
                 xy_valid=True, z_valid=True, heading_good_for_control=True,
