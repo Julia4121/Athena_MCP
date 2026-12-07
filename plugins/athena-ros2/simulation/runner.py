@@ -89,10 +89,26 @@ def _validate_application_launch(
         raise ValueError(f"Application launch file is not installed: {launch_file}")
 
 
+def _with_bundled_models(value: str | None) -> str:
+    """Append the bundled model roots to a resource path, keeping existing entries first."""
+
+    parts = [part for part in (value or "").split(os.pathsep) if part]
+    for root in (str(config.MODEL_ROOT), str(config.ENVIRONMENT_MODELS)):
+        if root not in parts:
+            parts.append(root)
+    return os.pathsep.join(parts)
+
+
 def ros_runtime_environment() -> dict[str, str]:
-    """Keep the MCP's Python venv out of ROS subprocesses."""
+    """Keep the MCP's Python venv out of ROS subprocesses and expose bundled models.
+
+    `gz sim` resolves model:// URIs through GZ_SIM_RESOURCE_PATH, while
+    `gz sdf` (SDFormat) only reads SDF_PATH, so both carry the bundled roots.
+    """
 
     environment = os.environ.copy()
+    for variable in ("SDF_PATH", "GZ_SIM_RESOURCE_PATH"):
+        environment[variable] = _with_bundled_models(environment.get(variable))
     virtual_env = environment.pop("VIRTUAL_ENV", None)
     environment.pop("UV_PROJECT_ENVIRONMENT", None)
     if virtual_env:
@@ -519,6 +535,23 @@ def _armed_failsafe(report: dict) -> dict | None:
     }
 
 
+MAX_SCENARIO_STEPS = 50
+
+
+def _scenario_steps(events_path: Path) -> list[dict[str, object]]:
+    """Return the test's recorded step results, so reports quote what the test measured."""
+
+    steps = []
+    for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("event") == "step_completed":
+            steps.append({"step": event.get("step"), "result": event.get("result") or {}})
+    return steps[-MAX_SCENARIO_STEPS:]
+
+
 def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict[str, object]) -> None:
     """Summarize a finalized bag without hiding a report failure from the caller."""
 
@@ -528,6 +561,7 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
     events_path = run_dir / "scenario_events.jsonl"
     if events_path.is_file():
         command.extend(["--events", str(events_path)])
+        result["scenario_steps"] = _scenario_steps(events_path)
     try:
         completed = subprocess.run(command, env=run_env, cwd=run_dir,
                                    capture_output=True, text=True, timeout=120, check=False)

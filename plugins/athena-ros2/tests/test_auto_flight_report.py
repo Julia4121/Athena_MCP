@@ -209,3 +209,19 @@ def test_flight_fails_on_an_unplanned_failsafe(monkeypatch, tmp_path: Path, test
         assert "manual_control_signal_lost" in result["diagnostics"][0]
     else:
         assert result["diagnostics"] == []
+
+
+def test_auto_report_returns_recorded_step_results(monkeypatch, tmp_path: Path) -> None:
+    events = [
+        {"event": "step_completed", "step": "hold", "wall_time_ns": 1,
+         "result": {"duration_s": 5.01, "max_position_error_m": 0.118, "nav_state": 14}},
+        {"event": "other", "step": "ignored"},
+    ]
+    (tmp_path / "scenario_events.jsonl").write_text(
+        "\n".join(json.dumps(event) for event in events) + "\nnot json\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(runner.subprocess, "run", lambda command, **_kwargs:
+                        subprocess.CompletedProcess(command, 1, "", "bag unreadable"))
+    result = {"artifacts": {}, "diagnostics": []}
+    runner._generate_flight_report(tmp_path, {}, result)
+    assert result["scenario_steps"] == [{"step": "hold", "result": events[0]["result"]}]

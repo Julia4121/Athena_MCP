@@ -52,3 +52,10 @@ def test_tool_errors_reach_the_agent_with_their_message(monkeypatch, tmp_path):
 
     with pytest.raises(ToolError, match="workspace_path is /home/ws inside the container"):
         anyio.run(lambda: tool(workspace_path=str(tmp_path)))
+
+
+def test_dev_exec_can_import_bundled_sim_bringup(monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", "/home/ws/extra")
+    environment = server.dev_exec_environment()
+    assert environment["PYTHONPATH"].split(server.os.pathsep) == ["/home/ws/extra", str(server.BUNDLED_SCAFFOLD)]
+    assert (server.BUNDLED_SCAFFOLD / "sim_bringup" / "checks.py").is_file()

@@ -22,7 +22,7 @@ from pydantic_core import to_jsonable_python
 
 from development_container import DevelopmentContainer
 from simulation import config
-from simulation.runner import ApplicationLaunch, SpawnPose, ros_runtime_environment, run_test
+from simulation.runner import BUNDLED_SCAFFOLD, ApplicationLaunch, SpawnPose, ros_runtime_environment, run_test
 from simulation.world import WorldObject, build_world_file
 from workspace import CONTAINER_WORKSPACE, colcon_sources, resolve_workspace
 
@@ -75,6 +75,20 @@ def development_tool(function):
     return function
 
 
+def dev_exec_environment() -> dict[str, str]:
+    """ROS environment with the bundled sim_bringup helpers importable.
+
+    The path is appended before the shell sources ROS and the workspace, so a
+    sim_bringup built in the workspace still takes precedence.
+    """
+
+    environment = ros_runtime_environment()
+    environment["PYTHONPATH"] = os.pathsep.join(
+        part for part in (environment.get("PYTHONPATH", ""), str(BUNDLED_SCAFFOLD)) if part
+    )
+    return environment
+
+
 @development_tool
 def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600,
              project_dir: str | None = None) -> dict[str, object]:
@@ -100,7 +114,7 @@ def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600,
         process = subprocess.Popen(
             ["bash", "-lc", shell], cwd=directory, stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True,
-            env=ros_runtime_environment(),
+            env=dev_exec_environment(),
         )
         timed_out = False
         try:
