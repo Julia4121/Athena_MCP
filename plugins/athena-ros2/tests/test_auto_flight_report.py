@@ -11,13 +11,12 @@ import pytest
 from simulation import runner
 
 
-def test_runner_sources_available_px4_message_underlay(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("SIM_EVAL_PX4_MSGS_SETUP", "/opt/sim-eval-px4-msgs/install/setup.bash")
+def test_runner_sources_ros_then_the_built_workspace(tmp_path: Path) -> None:
+    assert runner._ros_setup_files(tmp_path) == [Path("/opt/ros/jazzy/setup.bash")]
     (tmp_path / "install").mkdir()
     (tmp_path / "install/setup.bash").touch()
     assert runner._ros_setup_files(tmp_path) == [
         Path("/opt/ros/jazzy/setup.bash"),
-        Path("/opt/sim-eval-px4-msgs/install/setup.bash"),
         tmp_path / "install/setup.bash",
     ]
 

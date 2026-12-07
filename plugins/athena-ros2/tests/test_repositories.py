@@ -60,7 +60,7 @@ class RepositoryPlacementTests(unittest.TestCase):
             "repositories._create_private_repository", return_value="git@github.com:Julia4121/new_sensor.git"
         ) as create:
             result = prepare_feature(self.workspace, "new_sensor", "Julia4121")
-        create.assert_called_once_with("new_sensor", "Julia4121", "test-token")
+        create.assert_called_once_with("new_sensor", "test-token")
         self.assertEqual(result["repository"], str(self.workspace / "src/new_sensor"))
         self.assertEqual(result["package_path"], str(self.workspace / "src/new_sensor"))
         self.assertTrue(result["created_repository"])

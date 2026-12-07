@@ -52,13 +52,13 @@ Restart Codex after installation. The plugin has two MCP entries:
 
 Pass the host folder Codex was launched in as `project_dir` on Athena tool calls. An explicit `ATHENA_WORKSPACE` overrides it. Athena uses that folder directly. Its `src` directory holds imported repositories, and feature packages can live at the workspace root or under `src`. Sessions using the same folder share their source, build outputs, and logs, with build writes serialized.
 
-Each active development session has its own container and network namespace. The container is removed at session close or after five minutes with no active Athena tool calls. A build, command, or simulation keeps it active until the call finishes. The selected host workspace retains source files, builds, and run evidence. Run any process you need to keep alive as a foreground tool call. Physical AAA jobs use the separate supervised stack and run one at a time across sessions.
+Each development session gets its own container, removed at session close or after five minutes without an active Athena tool call; the host workspace keeps source, builds, and evidence. Physical AAA jobs run one at a time across sessions. The [flight workflow](plugins/athena-ros2/docs/flight-workflow.md) describes sessions, ROS domains, and the AAA job order.
 
 Use the [Athena planning skill](plugins/athena-ros2/skills/athena-planning/SKILL.md) to clarify the task, agree on one scenario and its measurable criteria, and choose which tests it needs. The [ROS development skill](plugins/athena-ros2/skills/ros2-development/SKILL.md) implements the scenario and steering in the feature's source repository.
 
 The [Gazebo skill](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md) verifies the ROS application when simulation is needed. It can add larger layouts, more obstacles, and fault cases. The [AAA skill](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md) uses the same ROS launch and exact commit that passed the agreed in-bounds scenario with the Dev drone in simulation. Atlas supervises the physical run and records its results.
 
-Athena ships `sim_bringup` and `atlas_bringup`. Gazebo prepares the pinned PX4 messages and the bundled simulation package as needed. AAA imports the complete set of repositories from the platform's development, groundstation, and onboard manifests, using the bundled bringup packages for the numbered Athena entries. The feature repository owns the AAA scenario module and manifest.
+Athena ships the `sim_bringup` and `atlas_bringup` ROS packages and stages them for each run. The feature repository owns its AAA scenario module and manifest; see [examples](plugins/athena-ros2/examples/aaa/README.md).
 
 ## Simulation
 
@@ -72,10 +72,12 @@ Each run stores its MCAP, logs, and flight report under `/home/ws/agent/athena/s
 
 ## Local checks
 
+The tests need ROS 2, `px4_msgs`, and the plugin's locked Python dependencies, so they run inside the development image. Run every plugin and `atlas_bringup` test with:
+
 ```bash
-cd plugins/athena-ros2
-uv sync --locked
-uv run --locked python -m unittest tests.test_repositories tests.test_aaa_workflow -v
+plugins/athena-ros2/scripts/run_tests.sh
 ```
+
+The script mounts the plugin read-only and uses the `px4_msgs` build that Athena caches for the current image; the first `build_packages` or `run_simulation_test` call that needs `px4_msgs` creates it. Arguments go to pytest, for example `plugins/athena-ros2/scripts/run_tests.sh tests/test_flight.py -k land`.
 
 The plugin source is under `plugins/athena-ros2`.

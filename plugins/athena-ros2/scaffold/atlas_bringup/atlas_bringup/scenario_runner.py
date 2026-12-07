@@ -13,7 +13,10 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
@@ -38,12 +41,13 @@ from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import String
 
 from .config import (
+    BRIDGE_URL,
     DASHBOARD_PROGRESS_TOPIC,
     DASHBOARD_UI_URL,
     EMERGENCY_LAND_CONFIRM_TIMEOUT_SECONDS,
     PX4_FAILSAFE_STALE_SECONDS,
+    PX4_STALE_SECONDS,
     RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
-    RUNNER_DASHBOARD_BRIDGE_URL,
 )
 from .dashboard import SNAPSHOT_PATH, DashboardProgressReporter, utc_timestamp
 from .preflight import (
@@ -52,10 +56,17 @@ from .preflight import (
     flight_fault,
     unexpected_offboard_publisher,
 )
-from .px4_topics import px4_topic_for_message
+from .px4_topics import px4_topic_for_message, vehicle_command
 
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 PX4_CUSTOM_MAIN_MODE_POSCTL = 3
+BRIDGE_UNAVAILABLE_LIMIT_SECONDS = 30.0
+VICON_ADVANCE_STALE_SECONDS = 0.5
+LANDING_CONFIRM_SECONDS = 90.0
+
+
+class _Cancelled(Exception):
+    """The operator cancelled the scenario on the dashboard before arming."""
 
 
 class FlightSupervisor(Node):
@@ -111,40 +122,99 @@ class FlightSupervisor(Node):
         message.data = json.dumps(payload, allow_nan=False)
         self.progress.publish(message)
 
-    def command(self, command: int, param1: float = 0.0, param2: float = 0.0) -> None:
-        message = VehicleCommand()
-        message.timestamp = self.get_clock().now().nanoseconds // 1000
-        message.command = command
-        message.param1 = param1
-        message.param2 = param2
-        message.target_system = message.target_component = 1
-        message.source_system = message.source_component = 1
-        message.from_external = True
-        self.commands.publish(message)
+    def command(self, command: int, *parameters: float) -> None:
+        timestamp_us = self.get_clock().now().nanoseconds // 1000
+        self.commands.publish(
+            vehicle_command(VehicleCommand, command, timestamp_us, parameters)
+        )
 
     def disarmed_and_landed(self) -> bool:
         monitor = self.monitor
         now = time.monotonic()
         return bool(
             monitor.control is not None
-            and now - monitor.control_at < 3
+            and now - monitor.control_at < PX4_STALE_SECONDS
             and not monitor.control.flag_armed
             and monitor.landed is not None
-            and now - monitor.landed_at < 3
+            and now - monitor.landed_at < PX4_STALE_SECONDS
             and monitor.landed.landed
         )
 
     def armed(self) -> bool:
         return bool(
             self.monitor.control is not None
-            and time.monotonic() - self.monitor.control_at < 3
+            and time.monotonic() - self.monitor.control_at < PX4_STALE_SECONDS
             and self.monitor.control.flag_armed
         )
+
+
+@contextmanager
+def _supervisor() -> Iterator[FlightSupervisor]:
+    """Spin a FlightSupervisor in the background for the duration of a run."""
+
+    rclpy.init()
+    try:
+        node = FlightSupervisor()
+        executor = SingleThreadedExecutor()
+        executor.add_node(node)
+        spin = threading.Thread(target=executor.spin, daemon=True)
+        spin.start()
+        try:
+            yield node
+        finally:
+            executor.shutdown(timeout_sec=2)
+            spin.join(timeout=2)
+            node.destroy_node()
+    finally:
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+def _notify(node: FlightSupervisor, message: str, **extra: str) -> None:
+    """Add an operator notice to the dashboard event log."""
+
+    node.publish(
+        {
+            "schema_version": 1,
+            "kind": "operator_notice",
+            "timestamp": utc_timestamp(),
+            **extra,
+            "message": message,
+        }
+    )
+
+
+def _write_json(path: Path, value: dict[str, Any]) -> None:
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
 def _snapshot(url: str) -> dict[str, Any]:
     with urlopen(f"{url.rstrip('/')}{SNAPSHOT_PATH}", timeout=2) as response:
         return json.load(response)
+
+
+class _BridgeSnapshots:
+    """Read bridge snapshots, failing once the bridge stays unreachable too long."""
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.unavailable_since: float | None = None
+
+    def read(self) -> dict[str, Any] | None:
+        try:
+            snapshot = _snapshot(self.url)
+        except (OSError, ValueError):
+            now = time.monotonic()
+            if self.unavailable_since is None:
+                self.unavailable_since = now
+            elif now - self.unavailable_since > BRIDGE_UNAVAILABLE_LIMIT_SECONDS:
+                raise RuntimeError(
+                    "Atlas dashboard bridge has been unavailable for "
+                    f"{BRIDGE_UNAVAILABLE_LIMIT_SECONDS:g} seconds"
+                ) from None
+            return None
+        self.unavailable_since = None
+        return snapshot
 
 
 def _cancelled(snapshot: dict[str, Any], run_id: str, scenario_id: str) -> bool:
@@ -189,10 +259,8 @@ def _px4_probe(check: str) -> dict[str, Any]:
         payload = json.load(response)
     if not isinstance(payload, dict) or payload.get("ok") is not True:
         raise RuntimeError(f"PX4 {check} check failed: {payload}")
-    if check == "health" and payload.get("armed") is not False:
-        raise RuntimeError(f"PX4 health check did not confirm disarm: {payload}")
-    if check == "disarmed" and payload.get("armed") is not False:
-        raise RuntimeError(f"PX4 disarmed check did not confirm disarm: {payload}")
+    if payload.get("armed") is not False:
+        raise RuntimeError(f"PX4 {check} check did not confirm disarm: {payload}")
     return payload
 
 
@@ -200,11 +268,11 @@ def _landing_confirmed(node: FlightSupervisor) -> bool:
     if node.disarmed_and_landed():
         return True
     monitor = node.monitor
-    if monitor.control is not None and time.monotonic() - monitor.control_at < 3:
+    if monitor.control is not None and time.monotonic() - monitor.control_at < PX4_STALE_SECONDS:
         return False
     if (
         monitor.landed is None
-        or time.monotonic() - monitor.landed_at >= 3
+        or time.monotonic() - monitor.landed_at >= PX4_STALE_SECONDS
         or not monitor.landed.landed
     ):
         return False
@@ -257,12 +325,7 @@ def _maybe_request_position(node: FlightSupervisor) -> None:
                 _px4_probe("health")
             except (OSError, ValueError, RuntimeError) as exc:
                 node.position_request_attempted = True
-                node.publish({
-                    "schema_version": 1,
-                    "kind": "operator_notice",
-                    "timestamp": utc_timestamp(),
-                    "message": f"PX4 health blocked the Position mode request: {exc}",
-                })
+                _notify(node, f"PX4 health blocked the Position mode request: {exc}")
             else:
                 node.position_health_checked_at = time.monotonic()
         # The probe can outlast sparse PX4 control messages. Wait for a fresh
@@ -280,27 +343,23 @@ def _maybe_request_position(node: FlightSupervisor) -> None:
             )
             node.position_request_attempted = True
             node.position_request_at = time.monotonic()
-            node.publish({
-                "schema_version": 1,
-                "kind": "operator_notice",
-                "timestamp": utc_timestamp(),
-                "message": "Requested Position mode while landed and disarmed; waiting for PX4 confirmation.",
-            })
+            _notify(
+                node,
+                "Requested Position mode while landed and disarmed; waiting for PX4 confirmation.",
+            )
     if node.position_request_at is not None and now - node.position_request_at >= 3:
         node.position_request_at = None
         control = node.monitor.control
         if (
             control is None
-            or now - node.monitor.control_at > 3
+            or now - node.monitor.control_at > PX4_STALE_SECONDS
             or control.flag_control_auto_enabled
             or not control.flag_control_position_enabled
         ):
-            node.publish({
-                "schema_version": 1,
-                "kind": "operator_notice",
-                "timestamp": utc_timestamp(),
-                "message": "PX4 did not confirm Position mode. Select Position on the RC before confirming.",
-            })
+            _notify(
+                node,
+                "PX4 did not confirm Position mode. Select Position on the RC before confirming.",
+            )
 
 
 def _recover_ros_component(
@@ -354,13 +413,15 @@ def _wait_ready(
     node: FlightSupervisor,
     run_id: str,
     scenario_id: str,
-    dashboard_url: str,
+    bridge_url: str,
     artifact_dir: Path,
-) -> bool:
+) -> None:
+    """Publish readiness until the drone is ready; raise _Cancelled on cancel."""
+
     recovery_at = time.monotonic() + 30
     recovered = False
     last_report = 0.0
-    dashboard_unavailable_since: float | None = None
+    bridge = _BridgeSnapshots(bridge_url)
     while True:
         if node.armed():
             raise RuntimeError("PX4 armed unexpectedly during origin readiness")
@@ -372,18 +433,10 @@ def _wait_ready(
             ready = _publish_readiness(node, run_id, scenario_id)
             last_report = now
             if ready:
-                return True
-        try:
-            if _cancelled(_snapshot(dashboard_url), run_id, scenario_id):
-                return False
-            dashboard_unavailable_since = None
-        except (OSError, ValueError):
-            if dashboard_unavailable_since is None:
-                dashboard_unavailable_since = now
-            elif now - dashboard_unavailable_since > 30:
-                raise RuntimeError(
-                    "Atlas dashboard bridge has been unavailable for 30 seconds"
-                )
+                return
+        snapshot = bridge.read()
+        if snapshot is not None and _cancelled(snapshot, run_id, scenario_id):
+            raise _Cancelled
         if now >= recovery_at and not recovered and _landing_confirmed(node):
             reasons = _readiness(node).reasons
             if any(
@@ -403,14 +456,7 @@ def _wait_ready(
                 diagnosis = (
                     "PX4 or placement is not ready. Check the listed preflight issues."
                 )
-            node.publish(
-                {
-                    "schema_version": 1,
-                    "kind": "operator_notice",
-                    "timestamp": utc_timestamp(),
-                    "message": diagnosis,
-                }
-            )
+            _notify(node, diagnosis)
             recovered = True
         time.sleep(0.1)
 
@@ -419,10 +465,12 @@ def _wait_for_approval(
     node: FlightSupervisor,
     reporter: DashboardProgressReporter,
     scenario_id: str,
-    dashboard_url: str,
+    bridge_url: str,
     nonce: str,
-) -> bool:
-    dashboard_unavailable_since: float | None = None
+) -> None:
+    """Wait for the operator to approve this request; raise _Cancelled on cancel."""
+
+    bridge = _BridgeSnapshots(bridge_url)
     while True:
         if node.armed():
             raise RuntimeError("PX4 armed unexpectedly before current confirmation")
@@ -431,31 +479,71 @@ def _wait_for_approval(
         # MAVLink probe can outlast the dashboard's one-second freshness gate;
         # PX4 health is checked again after approval, just before arming.
         _publish_readiness(node, reporter.run_id, scenario_id)
-        try:
-            scenario = _snapshot(dashboard_url).get("scenario") or {}
-        except (OSError, ValueError):
-            if dashboard_unavailable_since is None:
-                dashboard_unavailable_since = time.monotonic()
-            elif time.monotonic() - dashboard_unavailable_since > 30:
-                raise RuntimeError(
-                    "Atlas dashboard bridge has been unavailable for 30 seconds"
-                )
-            time.sleep(0.2)
-            continue
-        dashboard_unavailable_since = None
+        scenario = (bridge.read() or {}).get("scenario") or {}
         if (
             scenario.get("run_id") == reporter.run_id
             and scenario.get("scenario_id") == scenario_id
         ):
             if scenario.get("confirmation_status") == "cancelled":
-                return False
+                raise _Cancelled
             if (
                 scenario.get("confirmation_id") == nonce
                 and scenario.get("confirmation_status") == "approved"
             ):
                 reporter.confirmation_received()
-                return True
+                return
         time.sleep(0.2)
+
+
+def _checked_before_arming(
+    node: FlightSupervisor,
+) -> tuple[Readiness, dict[str, Any]] | None:
+    """Re-check readiness and PX4 health after approval; None asks again."""
+
+    if not _readiness(node).ready:
+        return None
+    try:
+        health = _px4_probe("health")
+    except (OSError, ValueError, RuntimeError) as exc:
+        _notify(node, f"PX4 fence or RC health changed before arming: {exc}")
+        return None
+    # The health probe can take seconds; sample both ground baselines only
+    # after readiness is still valid, immediately before arming.
+    readiness = _readiness(node)
+    return (readiness, health) if readiness.ready else None
+
+
+def _preflight_record(
+    node: FlightSupervisor,
+    readiness: Readiness,
+    health: dict[str, Any],
+    approval_id: str,
+) -> dict[str, Any]:
+    pose = node.monitor.pose
+    local = node.monitor.local
+    if pose is None or local is None:
+        raise RuntimeError("Approved Vicon or PX4 position is unavailable")
+    return {
+        "ready": True,
+        "x_m": readiness.x_m,
+        "y_m": readiness.y_m,
+        "yaw_deg": readiness.yaw_deg,
+        "vicon_ground_m": {
+            "x": float(pose.pose.position.x),
+            "y": float(pose.pose.position.y),
+            "z": float(pose.pose.position.z),
+        },
+        "px4_local_ground_ned_m": {
+            "x": float(local.x),
+            "y": float(local.y),
+            "z": float(local.z),
+            "heading_rad": float(local.heading),
+        },
+        "px4_health": health,
+        "checked_at": utc_timestamp(),
+        "approval_id": approval_id,
+        "checked_at_monotonic": time.monotonic(),
+    }
 
 
 def _recording_topics(manifest: dict[str, Any]) -> list[str]:
@@ -515,31 +603,79 @@ def _stop_process(process: subprocess.Popen[Any] | None, timeout: float = 8) -> 
 
 
 def _land_and_wait(
-    node: FlightSupervisor,
-    reporter: DashboardProgressReporter,
-    reason: str,
-    dashboard_url: str,
-    scenario_id: str,
+    node: FlightSupervisor, reporter: DashboardProgressReporter, reason: str
 ) -> bool:
+    """Request landing and hold until PX4 confirms touchdown and disarm."""
+
     node.command(VehicleCommand.VEHICLE_CMD_NAV_LAND)
     reporter.finish_scenario(
         succeeded=False, message=f"Failsafe landing requested: {reason}"
     )
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + LANDING_CONFIRM_SECONDS
     while True:
         if _landing_confirmed(node):
             return True
         if time.monotonic() > deadline:
-            node.publish(
-                {
-                    "schema_version": 1,
-                    "kind": "operator_notice",
-                    "timestamp": utc_timestamp(),
-                    "message": "Landing or disarm is unconfirmed. Attend the drone; Atlas is holding.",
-                }
+            _notify(
+                node,
+                "Landing or disarm is unconfirmed. Attend the drone; Atlas is holding.",
             )
             deadline = float("inf")
         time.sleep(0.2)
+
+
+def _fail_in_flight(
+    node: FlightSupervisor,
+    reporter: DashboardProgressReporter,
+    result: dict[str, Any],
+    error: str,
+) -> dict[str, Any]:
+    result.update(status="failed", flight_started=True, error=error)
+    result["landing_confirmed"] = _land_and_wait(node, reporter, error)
+    return result
+
+
+def _in_flight_fault(monitor: PreflightMonitor, now: float) -> str | None:
+    """Return why PX4 or Vicon state is unsafe before touchdown, or None."""
+
+    control = monitor.control
+    if control is None or now - monitor.control_at > PX4_STALE_SECONDS:
+        return "PX4 control mode became stale during flight"
+    if not control.flag_armed:
+        return "PX4 disarmed before confirmed touchdown"
+    if (
+        monitor.failsafe is None
+        or now - monitor.failsafe_at > PX4_FAILSAFE_STALE_SECONDS
+    ):
+        return "PX4 failsafe flags became stale during flight"
+    if fault := flight_fault(monitor.failsafe):
+        return fault
+    if (
+        monitor.status is not None
+        and now - monitor.status_at < PX4_STALE_SECONDS
+        and monitor.status.failsafe
+    ):
+        return "PX4 reported failsafe"
+    if monitor.pose is None or now - monitor.pose_advanced_at > VICON_ADVANCE_STALE_SECONDS:
+        return "Vicon pose stopped advancing during flight"
+    local = monitor.local
+    if local is None or now - monitor.local_at > PX4_STALE_SECONDS:
+        return "PX4 local position became stale during flight"
+    if not local.xy_valid or not local.z_valid or local.dead_reckoning:
+        return "PX4 local position fusion became invalid during flight"
+    estimator = monitor.estimator
+    if estimator is None or now - monitor.estimator_at > PX4_STALE_SECONDS:
+        return "PX4 estimator status became stale during flight"
+    if (
+        not estimator.cs_ev_pos
+        or not estimator.cs_ev_yaw
+        or not estimator.cs_ev_hgt
+        or estimator.reject_hor_pos
+        or estimator.reject_ver_pos
+        or estimator.reject_yaw
+    ):
+        return "PX4 external-vision fusion became invalid during flight"
+    return None
 
 
 def _watch_child(
@@ -587,7 +723,11 @@ def _watch_child(
     while process.poll() is None:
         now = time.monotonic()
         landed = node.monitor.landed
-        if landed is not None and now - node.monitor.landed_at < 3 and not landed.landed:
+        if (
+            landed is not None
+            and now - node.monitor.landed_at < PX4_STALE_SECONDS
+            and not landed.landed
+        ):
             airborne_seen = True
         # The vehicle reports landed before takeoff. It is touchdown evidence
         # only after this attempt has reported an airborne state.
@@ -623,50 +763,8 @@ def _watch_child(
             error = "Scenario deadline exceeded"
         elif active and now - active[1] > budgets[active[0]]:
             error = f"Step {active[0]} exceeded its {budgets[active[0]]}s budget"
-        elif not touchdown_confirmed and (
-            node.monitor.control is None or now - node.monitor.control_at > 3
-        ):
-            error = "PX4 control mode became stale during flight"
-        elif not touchdown_confirmed and not node.monitor.control.flag_armed:
-            error = "PX4 disarmed before confirmed touchdown"
-        elif not touchdown_confirmed and (
-            node.monitor.failsafe is None
-            or now - node.monitor.failsafe_at > PX4_FAILSAFE_STALE_SECONDS
-        ):
-            error = "PX4 failsafe flags became stale during flight"
-        elif not touchdown_confirmed and (fault := flight_fault(node.monitor.failsafe)):
-            error = fault
-        elif not touchdown_confirmed and node.monitor.status is not None and now - node.monitor.status_at < 3 and node.monitor.status.failsafe:
-            error = "PX4 reported failsafe"
-        elif not touchdown_confirmed and (
-            node.monitor.pose is None or now - node.monitor.pose_advanced_at > 0.5
-        ):
-            error = "Vicon pose stopped advancing during flight"
-        elif not touchdown_confirmed and (
-            node.monitor.local is None
-            or now - node.monitor.local_at > 3
-        ):
-            error = "PX4 local position became stale during flight"
-        elif not touchdown_confirmed and (
-            not node.monitor.local.xy_valid
-            or not node.monitor.local.z_valid
-            or node.monitor.local.dead_reckoning
-        ):
-            error = "PX4 local position fusion became invalid during flight"
-        elif not touchdown_confirmed and (
-            node.monitor.estimator is None
-            or now - node.monitor.estimator_at > 3
-        ):
-            error = "PX4 estimator status became stale during flight"
-        elif not touchdown_confirmed and (
-            not node.monitor.estimator.cs_ev_pos
-            or not node.monitor.estimator.cs_ev_yaw
-            or not node.monitor.estimator.cs_ev_hgt
-            or node.monitor.estimator.reject_hor_pos
-            or node.monitor.estimator.reject_ver_pos
-            or node.monitor.estimator.reject_yaw
-        ):
-            error = "PX4 external-vision fusion became invalid during flight"
+        elif not touchdown_confirmed:
+            error = _in_flight_fault(node.monitor, now)
         if error:
             _stop_process(process)
             break
@@ -704,206 +802,121 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
         "landing_confirmed": False,
         "artifact_dir": str(artifact_dir),
     }
-    rclpy.init()
-    node = FlightSupervisor()
-    executor = SingleThreadedExecutor()
-    executor.add_node(node)
-    import threading
+    with _supervisor() as node:
+        reporter = DashboardProgressReporter(
+            manifest["scenarios"], args.run_id, node.publish
+        )
 
-    spin = threading.Thread(target=executor.spin, daemon=True)
-    spin.start()
-    reporter = DashboardProgressReporter(
-        manifest["scenarios"], args.run_id, node.publish
-    )
-    recorder: subprocess.Popen[str] | None = None
-    try:
-        # A volatile ROS progress event sent before discovery is lost, leaving
-        # the dashboard without the confirmation card for this run.
-        bridge_deadline = time.monotonic() + 5
-        while node.count_subscribers(DASHBOARD_PROGRESS_TOPIC) < 1:
-            if time.monotonic() >= bridge_deadline:
-                raise RuntimeError(
-                    "Atlas dashboard bridge is not subscribed to scenario progress"
-                )
-            time.sleep(0.1)
-        nonce = reporter.request_scenario_confirmation(args.scenario_id)
-        if not nonce:
-            raise ValueError(f"Unknown scenario {args.scenario_id}")
-        if not _wait_ready(
-            node, args.run_id, args.scenario_id, args.dashboard_url, artifact_dir
-        ):
-            result["status"] = "cancelled"
-            return result
-        recorder = _start_recorder(manifest, artifact_dir)
-        while True:
-            if not _wait_for_approval(
-                node, reporter, args.scenario_id, args.dashboard_url, nonce
-            ):
-                result["status"] = "cancelled"
-                return result
-            preflight = _readiness(node)
-            if not preflight.ready:
-                nonce = reporter.request_scenario_confirmation(args.scenario_id)
-                if not _wait_ready(node, args.run_id, args.scenario_id, args.dashboard_url, artifact_dir):
-                    result["status"] = "cancelled"
-                    return result
-                continue
-            try:
-                px4_health = _px4_probe("health")
-            except (OSError, ValueError, RuntimeError) as exc:
-                node.publish({
-                    "schema_version": 1,
-                    "kind": "operator_notice",
-                    "timestamp": utc_timestamp(),
-                    "message": f"PX4 fence or RC health changed before arming: {exc}",
-                })
-                nonce = reporter.request_scenario_confirmation(args.scenario_id)
-                if not _wait_ready(node, args.run_id, args.scenario_id, args.dashboard_url, artifact_dir):
-                    result["status"] = "cancelled"
-                    return result
-                continue
-            # The health probe can take seconds; sample both ground baselines
-            # only after readiness is still valid, immediately before arming.
-            preflight = _readiness(node)
-            if not preflight.ready:
-                nonce = reporter.request_scenario_confirmation(args.scenario_id)
-                if not _wait_ready(node, args.run_id, args.scenario_id, args.dashboard_url, artifact_dir):
-                    result["status"] = "cancelled"
-                    return result
-                continue
-            pose = node.monitor.pose
-            local = node.monitor.local
-            if pose is None or local is None:
-                raise RuntimeError("Approved Vicon or PX4 position is unavailable")
-            result["preflight"] = {
-                "ready": True,
-                "x_m": preflight.x_m,
-                "y_m": preflight.y_m,
-                "yaw_deg": preflight.yaw_deg,
-                "vicon_ground_m": {
-                    "x": float(pose.pose.position.x),
-                    "y": float(pose.pose.position.y),
-                    "z": float(pose.pose.position.z),
-                },
-                "px4_local_ground_ned_m": {
-                    "x": float(local.x),
-                    "y": float(local.y),
-                    "z": float(local.z),
-                    "heading_rad": float(local.heading),
-                },
-                "px4_health": px4_health,
-                "checked_at": utc_timestamp(),
-            }
-            result["preflight"]["approval_id"] = nonce
-            result["preflight"]["checked_at_monotonic"] = time.monotonic()
-            (artifact_dir / "preflight.json").write_text(
-                json.dumps(result["preflight"], indent=2) + "\n", encoding="utf-8"
-            )
-            arm_requested_at = time.monotonic()
-            node.command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0)
-            reporter.arm_requested()
-            arm_deadline = time.monotonic() + RUNNER_ARM_AUTH_TIMEOUT_SECONDS
-            while time.monotonic() < arm_deadline and node.monitor.armed_seen_at < arm_requested_at:
-                time.sleep(0.1)
-            if node.monitor.armed_seen_at >= arm_requested_at and node.armed():
-                result["flight_started"] = True
-                break
-            if node.monitor.armed_seen_at >= arm_requested_at:
-                result["flight_started"] = True
-                result["status"] = "failed"
-                result["error"] = "PX4 armed but disarmed before scenario startup"
-                result["landing_confirmed"] = _land_and_wait(
-                    node, reporter, result["error"], args.dashboard_url, args.scenario_id
-                )
-                return result
-            reporter.finish_scenario(
-                succeeded=False,
-                message="PX4 did not arm in 10 seconds. Check PX4 Messages and SH authorization before confirming again.",
-            )
-            if node.armed():
-                result["flight_started"] = True
-                result["status"] = "failed"
-                result["error"] = "PX4 armed after the SH acknowledgement deadline"
-                result["landing_confirmed"] = _land_and_wait(
-                    node, reporter, result["error"], args.dashboard_url, args.scenario_id
-                )
-                return result
-            if not _landing_confirmed(node):
-                _land_and_wait(
-                    node,
-                    reporter,
-                    "Arm status uncertain after SH timeout",
-                    args.dashboard_url,
-                    args.scenario_id,
-                )
+        def request_confirmation() -> str:
+            """Show a fresh approval request and wait for live readiness."""
+
             nonce = reporter.request_scenario_confirmation(args.scenario_id)
-            if not _wait_ready(
-                node, args.run_id, args.scenario_id, args.dashboard_url, artifact_dir
-            ):
-                result["status"] = "cancelled"
-                return result
-        reporter.start_scenario(args.scenario_id)
-        error = _watch_child(node, reporter, scenario, args.manifest, artifact_dir)
-        if error:
-            result["status"] = "failed"
-            result["error"] = error
-            result["landing_confirmed"] = _land_and_wait(
-                node, reporter, error, args.dashboard_url, args.scenario_id
+            if not nonce:
+                raise ValueError(f"Unknown scenario {args.scenario_id}")
+            _wait_ready(
+                node, args.run_id, args.scenario_id, args.bridge_url, artifact_dir
             )
-        else:
+            return nonce
+
+        recorder: subprocess.Popen[str] | None = None
+        try:
+            # A volatile ROS progress event sent before discovery is lost, leaving
+            # the dashboard without the confirmation card for this run.
+            bridge_deadline = time.monotonic() + 5
+            while node.count_subscribers(DASHBOARD_PROGRESS_TOPIC) < 1:
+                if time.monotonic() >= bridge_deadline:
+                    raise RuntimeError(
+                        "Atlas dashboard bridge is not subscribed to scenario progress"
+                    )
+                time.sleep(0.1)
+            nonce = request_confirmation()
+            recorder = _start_recorder(manifest, artifact_dir)
+            while not result["flight_started"]:
+                _wait_for_approval(
+                    node, reporter, args.scenario_id, args.bridge_url, nonce
+                )
+                checked = _checked_before_arming(node)
+                if checked is None:
+                    nonce = request_confirmation()
+                    continue
+                result["preflight"] = _preflight_record(node, *checked, nonce)
+                _write_json(artifact_dir / "preflight.json", result["preflight"])
+                arm_requested_at = time.monotonic()
+                node.command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0)
+                reporter.arm_requested()
+                arm_deadline = time.monotonic() + RUNNER_ARM_AUTH_TIMEOUT_SECONDS
+                while (
+                    time.monotonic() < arm_deadline
+                    and node.monitor.armed_seen_at < arm_requested_at
+                ):
+                    time.sleep(0.1)
+                if node.monitor.armed_seen_at >= arm_requested_at:
+                    if not node.armed():
+                        return _fail_in_flight(
+                            node,
+                            reporter,
+                            result,
+                            "PX4 armed but disarmed before scenario startup",
+                        )
+                    result["flight_started"] = True
+                    break
+                reporter.finish_scenario(
+                    succeeded=False,
+                    message=(
+                        f"PX4 did not arm in {RUNNER_ARM_AUTH_TIMEOUT_SECONDS:g} seconds. "
+                        "Check PX4 Messages and SH authorization before confirming again."
+                    ),
+                )
+                if node.armed():
+                    return _fail_in_flight(
+                        node,
+                        reporter,
+                        result,
+                        "PX4 armed after the SH acknowledgement deadline",
+                    )
+                if not _landing_confirmed(node):
+                    _land_and_wait(node, reporter, "Arm status uncertain after SH timeout")
+                nonce = request_confirmation()
+            reporter.start_scenario(args.scenario_id)
+            error = _watch_child(node, reporter, scenario, args.manifest, artifact_dir)
+            if error:
+                return _fail_in_flight(node, reporter, result, error)
             landing_confirmed = _landing_confirmed(node)
             if not landing_confirmed:
                 node.command(VehicleCommand.VEHICLE_CMD_NAV_LAND)
-            deadline = time.monotonic() + 90
+            deadline = time.monotonic() + LANDING_CONFIRM_SECONDS
             while not landing_confirmed and time.monotonic() < deadline:
                 time.sleep(0.2)
                 landing_confirmed = _landing_confirmed(node)
-            if landing_confirmed:
-                result["status"] = "passed"
-                result["landing_confirmed"] = True
-                reporter.finish_scenario(succeeded=True)
-            else:
-                result["status"] = "failed"
-                result["error"] = (
-                    "Scenario ended but landing or disarm was not confirmed"
-                )
-                result["landing_confirmed"] = _land_and_wait(
+            if not landing_confirmed:
+                return _fail_in_flight(
                     node,
                     reporter,
-                    result["error"],
-                    args.dashboard_url,
-                    args.scenario_id,
+                    result,
+                    "Scenario ended but landing or disarm was not confirmed",
                 )
-        return result
-    except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - landing must run for unexpected runtime faults.
-        result["status"] = (
-            "failed" if result["flight_started"] or node.armed() else "startup_failed"
-        )
-        result["error"] = f"{type(exc).__name__}: {exc}"
-        if result["status"] == "failed":
-            result["flight_started"] = True
-            result["landing_confirmed"] = _land_and_wait(
-                node, reporter, result["error"], args.dashboard_url, args.scenario_id
-            )
-        else:
+            result["status"] = "passed"
+            result["landing_confirmed"] = True
+            reporter.finish_scenario(succeeded=True)
+            return result
+        except _Cancelled:
+            result["status"] = "cancelled"
+            return result
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - landing must run for unexpected runtime faults.
+            error = f"{type(exc).__name__}: {exc}"
+            if result["flight_started"] or node.armed():
+                return _fail_in_flight(node, reporter, result, error)
+            result["status"] = "startup_failed"
+            result["error"] = error
             result["landing_confirmed"] = _landing_confirmed(node)
-        return result
-    finally:
-        _stop_process(recorder)
-        (artifact_dir / "result.json").write_text(
-            json.dumps(result, indent=2) + "\n", encoding="utf-8"
-        )
-        executor.shutdown(timeout_sec=2)
-        spin.join(timeout=2)
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+            return result
+        finally:
+            _stop_process(recorder)
+            _write_json(artifact_dir / "result.json", result)
 
 
 def emergency_land(artifact_dir: Path, run_id: str, scenario_id: str) -> dict[str, Any]:
     """Request landing after a runner crash and report whether PX4 confirms it."""
-
-    import threading
 
     artifact_dir.mkdir(parents=True, exist_ok=True)
     result: dict[str, Any] = {
@@ -914,44 +927,30 @@ def emergency_land(artifact_dir: Path, run_id: str, scenario_id: str) -> dict[st
         "error": "Scenario runner exited without a reliable result",
         "artifact_dir": str(artifact_dir),
     }
-    rclpy.init()
-    node = FlightSupervisor()
-    executor = SingleThreadedExecutor()
-    executor.add_node(node)
-    spin = threading.Thread(target=executor.spin, daemon=True)
-    spin.start()
-    try:
-        deadline = time.monotonic() + EMERGENCY_LAND_CONFIRM_TIMEOUT_SECONDS
-        next_command = 0.0
-        while time.monotonic() < deadline:
-            if _landing_confirmed(node):
-                result["landing_confirmed"] = True
-                break
-            now = time.monotonic()
-            if now >= next_command:
-                node.command(VehicleCommand.VEHICLE_CMD_NAV_LAND)
-                node.publish({
-                    "schema_version": 1,
-                    "kind": "operator_notice",
-                    "timestamp": utc_timestamp(),
-                    "run_id": run_id,
-                    "scenario_id": scenario_id,
-                    "message": "Atlas runner failed; failsafe landing requested. Inspect the drone.",
-                })
-                next_command = now + 2.0
-            time.sleep(0.2)
-        if not result["landing_confirmed"]:
-            result["error"] += "; landing or disarm could not be confirmed"
-        return result
-    finally:
-        (artifact_dir / "emergency_result.json").write_text(
-            json.dumps(result, indent=2) + "\n", encoding="utf-8"
-        )
-        executor.shutdown(timeout_sec=2)
-        spin.join(timeout=2)
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+    with _supervisor() as node:
+        try:
+            deadline = time.monotonic() + EMERGENCY_LAND_CONFIRM_TIMEOUT_SECONDS
+            next_command = 0.0
+            while time.monotonic() < deadline:
+                if _landing_confirmed(node):
+                    result["landing_confirmed"] = True
+                    break
+                now = time.monotonic()
+                if now >= next_command:
+                    node.command(VehicleCommand.VEHICLE_CMD_NAV_LAND)
+                    _notify(
+                        node,
+                        "Atlas runner failed; failsafe landing requested. Inspect the drone.",
+                        run_id=run_id,
+                        scenario_id=scenario_id,
+                    )
+                    next_command = now + 2.0
+                time.sleep(0.2)
+            if not result["landing_confirmed"]:
+                result["error"] += "; landing or disarm could not be confirmed"
+            return result
+        finally:
+            _write_json(artifact_dir / "emergency_result.json", result)
 
 
 def main() -> int:
@@ -961,7 +960,11 @@ def main() -> int:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--attempt", type=int, default=1)
     parser.add_argument("--artifact-dir", type=Path, required=True)
-    parser.add_argument("--dashboard-url", default=RUNNER_DASHBOARD_BRIDGE_URL)
+    parser.add_argument(
+        "--bridge-url",
+        default=BRIDGE_URL,
+        help="Atlas dashboard bridge (port 8765) used for approval and cancellation.",
+    )
     parser.add_argument("--confirm-flight", action="store_true")
     parser.add_argument("--emergency-land", action="store_true")
     args = parser.parse_args()
@@ -988,9 +991,7 @@ def main() -> int:
             "error": f"{type(exc).__name__}: {exc}",
             "artifact_dir": str(args.artifact_dir),
         }
-        (args.artifact_dir / "result.json").write_text(
-            json.dumps(result, indent=2) + "\n", encoding="utf-8"
-        )
+        _write_json(args.artifact_dir / "result.json", result)
     print(json.dumps(result), flush=True)
     return 0 if result["status"] in {"passed", "cancelled"} else 1
 

@@ -15,7 +15,7 @@ from pathlib import Path
 from simulation.config import PLUGIN_ROOT
 from workspace import (
     git, needs_px4, platform_root, prepare_directories, px4_msgs_cache, resolve_workspace, restore_px4_msgs,
-    save_px4_msgs, stage_dependencies, workspace_lock,
+    ros_packages, save_px4_msgs, stage_dependencies, workspace_lock,
 )
 
 IDLE_SECONDS = 300
@@ -154,15 +154,17 @@ class DevelopmentContainer:
             guard = workspace_lock(self.workspace) if writes_build or dependencies else nullcontext()
             with guard:
                 prepare_directories(self.workspace)
-                if dependencies is None and (
-                    tool == "run_simulation_test" or (tool == "build_packages" and needs_px4(self.workspace, arguments["packages"]))
-                ):
-                    dependencies = "px4"
+                discovered = None
+                if dependencies is None and tool in {"build_packages", "run_simulation_test"}:
+                    # One scan serves the dependency check, the cache restore, and staging.
+                    discovered = list(ros_packages(self.workspace))
+                    if tool == "run_simulation_test" or needs_px4(self.workspace, arguments["packages"], discovered):
+                        dependencies = "px4"
                 cache = self._px4_msgs_cache() if dependencies == "px4" else None
                 if cache:
-                    self._quietly(restore_px4_msgs, cache)
+                    self._quietly(restore_px4_msgs, cache, discovered)
                 if dependencies:
-                    stage_dependencies(self.platform, self.workspace, dependencies)
+                    stage_dependencies(self.platform, self.workspace, dependencies, discovered)
                 with self._lock:
                     self._start()
                 result = self._call_worker(tool, arguments)
@@ -193,10 +195,10 @@ class DevelopmentContainer:
                 self._px4_cache = False
         return self._px4_cache or None
 
-    def _quietly(self, action, cache: Path) -> None:
+    def _quietly(self, action, *arguments) -> None:
         # The cache only saves time; a failure falls back to cloning and building.
         try:
-            action(self.workspace, cache)
+            action(self.workspace, *arguments)
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
 

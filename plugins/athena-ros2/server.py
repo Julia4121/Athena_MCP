@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import uuid
@@ -21,6 +20,7 @@ from pydantic import validate_call
 from pydantic_core import to_jsonable_python
 
 from development_container import DevelopmentContainer
+from processes import stop_group, tail
 from simulation import config
 from simulation.runner import BUNDLED_SCAFFOLD, ApplicationLaunch, SpawnPose, ros_runtime_environment, run_test
 from simulation.world import WorldObject, build_world_file
@@ -55,8 +55,6 @@ def development_tool(function):
     async def run_tool(*args, **kwargs):
         arguments = signature.bind(*args, **kwargs).arguments
         workspace = resolve_workspace(arguments.pop("project_dir", None))
-        if arguments.get("workspace_path", "/home/ws") != "/home/ws":
-            raise ValueError("workspace_path is /home/ws inside the container; pass the host folder as project_dir.")
         if local_runtime():
             # No development container or px4_msgs staging: the caller's image
             # provides the ROS underlay and mounts the workspace at /home/ws.
@@ -89,10 +87,21 @@ def dev_exec_environment() -> dict[str, str]:
     return environment
 
 
+OUTPUT_TAIL_BYTES = 32000
+
+
 @development_tool
 def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600,
              project_dir: str | None = None) -> dict[str, object]:
-    """Run a development command in the session's ROS container."""
+    """Run a bash command in the session's ROS 2 Jazzy container.
+
+    The workspace is mounted at /home/ws. ROS and, once built, the workspace's
+    install/setup.bash are already sourced, and sim_bringup is importable. The
+    full output goes to log_path under /home/ws/agent/athena/commands;
+    output_tail holds its last 32 KB. After timeout_seconds (1 to 3600) the
+    command's process group is stopped and timed_out is true. Pass the Codex
+    launch folder as project_dir.
+    """
 
     if not command.strip():
         raise ValueError("command must not be empty")
@@ -121,26 +130,22 @@ def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600,
             exit_code = process.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                exit_code = process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                exit_code = process.wait()
-    with log_path.open("rb") as log:
-        log.seek(max(0, log_path.stat().st_size - 32000))
-        output_tail = log.read().decode(errors="replace")
+            exit_code = stop_group(process)
     return {
         "exit_code": exit_code,
         "timed_out": timed_out,
         "log_path": str(log_path),
-        "output_tail": output_tail,
+        "output_tail": tail(log_path, OUTPUT_TAIL_BYTES),
     }
 
 
 @development_tool
 def build_packages(packages: list[str], project_dir: str | None = None) -> dict[str, object]:
-    """Build named ROS packages and their workspace dependencies. Pass the Codex host folder as project_dir."""
+    """Build named ROS packages and their workspace dependencies with colcon.
+
+    Stages the pinned px4_msgs first when a package depends on it. Returns the
+    same fields as dev_exec. Pass the Codex launch folder as project_dir.
+    """
     if not packages or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", package) for package in packages):
         raise ValueError("Provide at least one valid ROS package name.")
     command = ["colcon", "build", *colcon_sources(CONTAINER_WORKSPACE), "--packages-up-to", *packages]
@@ -166,25 +171,28 @@ WORKER_TOOLS["build_atlas"] = validate_call(build_atlas)
 
 @development_tool
 def build_world(
-    workspace_path: str,
     base_world_sdf: str,
     output_world_sdf: str,
     objects: list[WorldObject],
     project_dir: str | None = None,
 ) -> dict[str, object]:
-    """Add pillars, tables, chairs, and boxes to a copy of an empty supported room SDF."""
+    """Add pillars, tables, chairs, and boxes to a copy of an empty supported room SDF.
 
-    return build_world_file(workspace_path, base_world_sdf, output_world_sdf, objects)
+    Paths are container paths under /home/ws; output_world_sdf must differ from
+    base_world_sdf. Object coordinates are Gazebo world metres (ENU) on the room
+    floor. Gazebo validates the result before it is written.
+    """
+
+    return build_world_file(CONTAINER_WORKSPACE, base_world_sdf, output_world_sdf, objects)
 
 
 @development_tool
 def run_simulation_test(
-    workspace_path: str,
     world_sdf: str,
     spawn_pose: SpawnPose,
+    test_argv: list[str],
     drone_sdf: str | None = None,
     application_launch: ApplicationLaunch | None = None,
-    test_argv: list[str] | None = None,
     timeout_seconds: int = config.TEST_TIMEOUT_SECONDS,
     record_topics: list[str] | None = None,
     px4_parameters: dict[str, int | float] | None = None,
@@ -196,21 +204,29 @@ def run_simulation_test(
     rerun_after_pass_reason: str | None = None,
     project_dir: str | None = None,
 ) -> dict[str, object]:
-    """Run a Gazebo, PX4, and ROS test and return observed evidence.
+    """Start Gazebo, PX4 SITL, and a rosbag, run test_argv, and return the observed evidence.
 
-    Supply drone_sdf for the default X500-compatible model. Select
-    drone_model="dev_drone" for Dev PX4 defaults, with an optional drone_sdf
-    to use a configured Dev model in place of the bundled SDF.
-    Flight tests require touchdown and disarm. Select failsafe for a planned
-    PX4 response test or diagnostic for a ground-only probe.
+    test_argv is the scenario command, run from /home/ws, for example
+    ["python3", "/home/ws/agent/athena/tests/hover.py"]. Paths are container
+    paths under /home/ws. spawn_pose is in Gazebo world coordinates (ENU,
+    metres, radians); put z_m on the floor surface, plus 0.058 m for the Dev
+    drone. application_launch starts an installed ROS launch file before the
+    test.
+
+    drone_model="dev_drone" uses the bundled Dev SDF and its PX4 parameters;
+    drone_sdf replaces that SDF. The default "x500" model needs drone_sdf.
+
+    test_kind: "flight" must take off, touch down, and disarm, with no
+    unplanned failsafe and no contact other than landing gear on the floor.
+    "failsafe" tests a planned PX4 response. "diagnostic" is ground-only.
+
     Set headed=True when the user wants to watch the run in a Gazebo window.
-    A flight fails on any contact other than landing gear on the floor. After a
-    flight passes, another flight is refused unless rerun_after_pass_reason
-    names a plan requirement the passing run misses.
+    After a flight passes, another flight is refused unless
+    rerun_after_pass_reason names a plan requirement the passing run misses.
     """
 
     return run_test(
-        workspace_path,
+        CONTAINER_WORKSPACE,
         drone_sdf,
         world_sdf,
         spawn_pose,

@@ -56,18 +56,18 @@ class AAAWorkflowTests(unittest.TestCase):
         sha = result["source_revision"]["sha"]
         path.write_text(json.dumps(result))
         self.assertEqual(
-            aaa._verified_simulation(self.settings, "src/new_sensor", sha, "/home/ws/agent/athena/simulation/run-1/result.json"),
+            aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, "/home/ws/agent/athena/simulation/run-1/result.json"),
             str(path),
         )
         result["source_revision_end"]["dirty"] = True
         path.write_text(json.dumps(result))
         with self.assertRaisesRegex(ValueError, "clean, published"):
-            aaa._verified_simulation(self.settings, "src/new_sensor", sha, str(path))
+            aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path))
         result["source_revision_end"]["dirty"] = False
         result["source_revision"]["dirty"] = True
         path.write_text(json.dumps(result))
         with self.assertRaisesRegex(ValueError, "clean, published"):
-            aaa._verified_simulation(self.settings, "src/new_sensor", sha, str(path))
+            aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path))
 
     def test_simulation_evidence_must_identify_the_dev_drone(self) -> None:
         path = self.simulation_path
@@ -78,7 +78,7 @@ class AAAWorkflowTests(unittest.TestCase):
                 result["inputs"] = inputs
                 path.write_text(json.dumps(result))
                 with self.assertRaisesRegex(ValueError, "Dev drone"):
-                    aaa._verified_simulation(self.settings, "src/new_sensor", sha, str(path))
+                    aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path))
 
     def test_simulation_evidence_must_confirm_the_planned_flight_landed_and_disarmed(self) -> None:
         path = self.simulation_path
@@ -91,7 +91,7 @@ class AAAWorkflowTests(unittest.TestCase):
                 result = self._passing_simulation() | change
                 path.write_text(json.dumps(result))
                 with self.assertRaisesRegex(ValueError, "touchdown and disarm"):
-                    aaa._verified_simulation(self.settings, "src/new_sensor", result["source_revision"]["sha"], str(path))
+                    aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", result["source_revision"]["sha"], str(path))
 
     def test_deployment_uses_hotspot_when_pi_git_is_unreachable_in_aaa(self) -> None:
         job_dir = self.workspace / "deploy-job"
@@ -118,10 +118,10 @@ class AAAWorkflowTests(unittest.TestCase):
             return f"{platform_sha}\n{source_sha}\n/opt/ros/new_sensor"
 
         with patch.object(aaa, "_verified_simulation", return_value="/tmp/sim-result.json"), patch.object(
-            aaa, "_manifest_repository", return_value="git@github.com:Julia4121/new_sensor.git"
+            aaa, "_manifest_url", return_value="git@github.com:Julia4121/new_sensor.git"
         ), patch.object(aaa, "feature_checkout", return_value=self.workspace / "src/new_sensor"), patch.object(
             aaa, "_require_clean_commit"
-        ), patch.object(aaa, "_git", side_effect=[
+        ), patch.object(aaa, "git", side_effect=[
             "git@github.com:Julia4121/drone_platform.git", platform_sha + "\trefs/heads/main",
             "git@github.com:Julia4121/new_sensor.git", source_sha + "\trefs/heads/main",
         ]
@@ -148,7 +148,7 @@ class AAAWorkflowTests(unittest.TestCase):
         job_dir.mkdir()
         request = {
             "deploy_job_id": "d" * 32,
-            "bench_job_id": "b" * 32,
+            "check_job_id": "c" * 32,
             "prepare_job_id": "p" * 32,
             "scenario_id": "test-hover",
             "pi_package": "new_sensor",
@@ -176,8 +176,8 @@ class AAAWorkflowTests(unittest.TestCase):
                 "simulation_result": str(self.simulation_path),
                 "repository_path": "src/new_sensor", "checkout": str(self.workspace / "src/new_sensor"),
             }}
-        if job_id == "b" * 32:
-            return {"kind": "bench", "state": "succeeded", "result": {
+        if job_id == "c" * 32:
+            return {"kind": "check", "state": "succeeded", "result": {
                 "deploy_job_id": "d" * 32, "package_name": "new_sensor",
                 "pi_launch_file": "test.launch.py", "pi_launch_arguments": ["scenario:=aaa"],
                 "source_sha": "a" * 40,
@@ -195,8 +195,8 @@ class AAAWorkflowTests(unittest.TestCase):
         result_path.write_text(json.dumps(self.runner_result))
         return 0
 
-    def test_bench_check_stops_launch_after_disarm(self) -> None:
-        job_dir = self.workspace / "bench-job"
+    def test_pi_check_stops_launch_after_disarm(self) -> None:
+        job_dir = self.workspace / "check-job"
         job_dir.mkdir()
         request = {
             "deploy_job_id": "d" * 32,
@@ -219,8 +219,8 @@ class AAAWorkflowTests(unittest.TestCase):
         self.assertTrue(result["disarmed_confirmed"])
         stop.assert_called_once_with(123)
 
-    def test_bench_check_keeps_launch_if_disarm_is_uncertain(self) -> None:
-        job_dir = self.workspace / "bench-job"
+    def test_pi_check_keeps_launch_if_disarm_is_uncertain(self) -> None:
+        job_dir = self.workspace / "check-job"
         job_dir.mkdir()
         request = {
             "deploy_job_id": "d" * 32, "pi_launch_file": "test.launch.py",
@@ -240,7 +240,7 @@ class AAAWorkflowTests(unittest.TestCase):
         stop.assert_not_called()
         self.assertFalse(json.loads((job_dir / "outcome.json").read_text())["disarmed_confirmed"])
 
-    def test_flight_reuses_bench_launch_and_stops_after_disarm(self) -> None:
+    def test_flight_reuses_checked_launch_and_stops_after_disarm(self) -> None:
         job_dir, request = self._flight_inputs()
         for field in ("pi_package", "pi_launch_file", "pi_launch_arguments"):
             del request[field]
@@ -272,7 +272,7 @@ class AAAWorkflowTests(unittest.TestCase):
         run.assert_not_called()
         ssh.assert_not_called()
 
-    def test_flight_rejects_launch_inputs_that_differ_from_bench(self) -> None:
+    def test_flight_rejects_launch_inputs_that_differ_from_check(self) -> None:
         job_dir, request = self._flight_inputs()
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
             aaa, "_require_clean_commit"
@@ -398,11 +398,30 @@ class AAAWorkflowTests(unittest.TestCase):
         stop.assert_called_once_with(123)
         self.assertEqual(json.loads((job_dir / "outcome.json").read_text())["runner_result"]["status"], "cancelled")
 
+    def test_dashboard_start_polls_until_configured(self) -> None:
+        job_dir = self.workspace / "dashboard-job"
+        job_dir.mkdir()
+        replies: list = [OSError("refused"), {"configured": False}, ValueError("partial"), {"configured": True}]
+
+        def get_json(_url: str, _timeout: int = 3) -> dict:
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with patch.object(aaa, "_get_json", side_effect=get_json), patch.object(
+            aaa.subprocess, "Popen"
+        ) as start, patch.object(aaa.time, "sleep") as sleep:
+            aaa._start_dashboard(self.settings, job_dir)
+        start.assert_called_once()
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(replies, [])
+
     def test_failed_job_status_keeps_recovery_outcome(self) -> None:
         job_dir = self.workspace / "agent/athena/aaa/jobs" / ("a" * 32)
         job_dir.mkdir(parents=True)
         request_path = job_dir / "request.json"
-        request_path.write_text(json.dumps({"kind": "bench", "payload": {}, "workspace": str(self.workspace)}))
+        request_path.write_text(json.dumps({"kind": "check", "payload": {}, "workspace": str(self.workspace)}))
 
         def failed_check(_settings: aaa.Settings, path: Path, _payload: dict) -> None:
             aaa._write_json(path / "outcome.json", {"disarmed_confirmed": False})

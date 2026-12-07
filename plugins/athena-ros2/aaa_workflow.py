@@ -10,7 +10,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -20,17 +19,30 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-import yaml
-
 from development_container import DevelopmentContainer
+from processes import stop_group, tail
 from simulation.config import PLUGIN_ROOT
-from workspace import REPOSITORY_PATH, SHA, feature_checkout, platform_root, repository_identity, resolve_workspace, workspace_lock
+from workspace import (
+    CONTAINER_WORKSPACE, REPOSITORY_PATH, SHA, feature_checkout, git, manifest_pins, platform_root,
+    repository_identity, resolve_workspace, workspace_lock,
+)
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
 AAA_PI = "192.168.200.28"
 HOTSPOT_PI = "10.42.0.92"
 DASHBOARD_URL = "http://127.0.0.1:8081"
 BRIDGE_URL = "http://127.0.0.1:8765"
+SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=5")
+PI_WORKSPACE = "~/drone-platform/workspace"
+PI_ROS_SETUP = "source /opt/ros/jazzy/setup.bash && source $HOME/drone-platform/workspace/install/setup.bash"
+CONTAINER_ROS_SETUP = "source /opt/ros/jazzy/setup.bash && source /home/ws/install/setup.bash"
+# Job kinds and the result each must hold before a later job may use it.
+JOB_KINDS = {
+    "deploy": "pinned Pi deployment",
+    "check": "propellers-off Pi check",
+    "prepare": "AAA preparation",
+    "flight": "AAA flight",
+}
 
 
 @dataclass(frozen=True)
@@ -63,14 +75,6 @@ def _write_json(path: Path, value: dict) -> None:
     temporary.replace(path)
 
 
-def _tail(path: Path, limit: int = 4000) -> str:
-    if not path.is_file():
-        return ""
-    with path.open("rb") as stream:
-        stream.seek(max(0, path.stat().st_size - limit))
-        return stream.read().decode(errors="replace")
-
-
 def _run(arguments: list[str], *, timeout: int = 30, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(arguments, capture_output=True, text=True, timeout=timeout, env=env, check=False)
     if result.returncode:
@@ -84,50 +88,74 @@ def _run_logged(arguments: list[str], log_path: Path, *, timeout: int | None, en
         try:
             return process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-            raise TimeoutError(f"Command exceeded {timeout}s; inspect {log_path}")
+            stop_group(process)
+            raise TimeoutError(f"Command exceeded {timeout}s; inspect {log_path}") from None
+
+
+def _ssh_command(address: str, command: str) -> list[str]:
+    return ["ssh", *SSH_OPTIONS, f"pi@{address}", command]
 
 
 def _ssh(address: str, command: str, *, timeout: int = 30) -> str:
-    return _run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", f"pi@{address}", command],
-        timeout=timeout,
-    )
+    return _run(_ssh_command(address, command), timeout=timeout)
 
 
-def _git(checkout: Path, *arguments: str) -> str:
-    return _run(["git", "-C", str(checkout), *arguments])
+def _copy_pi_log(remote_log: str, local_log: Path) -> None:
+    _run(["scp", "-q", *SSH_OPTIONS, f"pi@{AAA_PI}:{remote_log}", str(local_log)], timeout=30)
+
+
+def _require_pi_source(repository_path: str, sha: str) -> str:
+    """Confirm the Pi checkout is still at the deployed commit, and return that commit."""
+
+    observed = _ssh(AAA_PI, f"git -C {PI_WORKSPACE}/{shlex.quote(repository_path)} rev-parse HEAD")
+    if observed != sha:
+        raise ValueError(f"Pi source commit changed since deployment: {observed}")
+    return observed
 
 
 def _require_clean_commit(checkout: Path, sha: str) -> None:
-    if _git(checkout, "rev-parse", "HEAD") != sha:
+    if git(checkout, "rev-parse", "HEAD") != sha:
         raise ValueError(f"{checkout} is not at expected commit {sha}")
-    if _git(checkout, "status", "--porcelain=v1", "--untracked-files=all"):
+    if git(checkout, "status", "--porcelain=v1", "--untracked-files=all"):
         raise ValueError(f"{checkout} has unpublished local changes")
 
 
-def _manifest_repository(settings: Settings, path: str, sha: str, manifest_name: str) -> str:
+def _require_identifier(value: str, name: str) -> str:
+    if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
+        raise ValueError(f"Invalid {name}")
+    return value
+
+
+def _manifest_url(settings: Settings, path: str, sha: str) -> str:
+    """Return the source URL that the development and onboard manifests both pin at sha."""
+
     if not REPOSITORY_PATH.fullmatch(path):
         raise ValueError("repository_path must be a path under src without traversal")
-    manifest = yaml.safe_load((settings.platform / "manifests" / manifest_name).read_text(encoding="utf-8"))
-    entry = manifest.get("repositories", {}).get(path)
-    if not isinstance(entry, dict) or entry.get("type") != "git" or entry.get("version") != sha:
-        raise ValueError(f"{manifest_name} does not pin {path} at {sha}")
-    url = entry.get("url")
-    if not isinstance(url, str) or not url:
-        raise ValueError(f"{manifest_name} has no URL for {path}")
-    return url
+    urls = set()
+    for name in ("onboard.repos", "development.repos"):
+        pin = manifest_pins(settings.platform, (name,)).get(Path(path))
+        if pin is None or pin.sha != sha:
+            raise ValueError(f"{name} does not pin {path} at {sha}")
+        urls.add(pin.url)
+    if len(urls) != 1:
+        raise ValueError("Development and onboard manifests use different source URLs")
+    return urls.pop()
 
 
-def _verified_simulation(settings: Settings, path: str, sha: str, raw_result_path: str, *, checkout: Path | None = None) -> str:
+def _job_result(settings: Settings, request: dict, kind: str) -> dict:
+    """Return the result of the successful job of this kind that request names."""
+
+    field = f"{kind}_job_id"
+    job = read_job(request[field], settings)
+    if job.get("kind") != kind or job.get("state") != "succeeded":
+        raise ValueError(f"{field} must identify a successful {JOB_KINDS[kind]}")
+    return job["result"]
+
+
+def _verified_simulation(settings: Settings, checkout: Path, sha: str, raw_result_path: str) -> str:
     result_path = Path(raw_result_path)
-    if result_path.is_absolute() and result_path.is_relative_to("/home/ws"):
-        result_path = settings.workspace / result_path.relative_to("/home/ws")
+    if result_path.is_absolute() and result_path.is_relative_to(CONTAINER_WORKSPACE):
+        result_path = settings.workspace / result_path.relative_to(CONTAINER_WORKSPACE)
     result_path = result_path.resolve()
     if not result_path.is_relative_to(settings.workspace / "agent/athena/simulation"):
         raise ValueError("simulation_result_path must be an Athena simulation result in this workspace")
@@ -141,7 +169,7 @@ def _verified_simulation(settings: Settings, path: str, sha: str, raw_result_pat
         or result.get("timed_out") is True
         or result.get("diagnostics")
         or not result.get("recording", {}).get("metadata_written")
-        or revision.get("repository_path") != (_container_path(settings, checkout) if checkout else str(Path("/home/ws") / path))
+        or revision.get("repository_path") != _container_path(settings, checkout)
         or revision.get("sha") != sha
         or revision.get("dirty") is not False
         or result.get("source_revision_end") != revision
@@ -183,6 +211,10 @@ def _pi_disarmed(settings: Settings, address: str) -> None:
         raise RuntimeError(f"PX4 disarm is not confirmed: {result}")
 
 
+def _published_main(checkout: Path) -> str:
+    return git(checkout, "ls-remote", "origin", "refs/heads/main").split()[0]
+
+
 def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
     path = request["repository_path"]
     package = request["package_name"]
@@ -192,66 +224,58 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
         raise ValueError("An operator must confirm propellers are removed before deployment")
     if not IDENTIFIER.fullmatch(package) or not SHA.fullmatch(source_sha) or not SHA.fullmatch(platform_sha):
         raise ValueError("Invalid package name or commit SHA")
-    source_url = _manifest_repository(settings, path, source_sha, "onboard.repos")
-    if _manifest_repository(settings, path, source_sha, "development.repos") != source_url:
-        raise ValueError("Development and onboard manifests use different source URLs")
+    source_url = _manifest_url(settings, path, source_sha)
     checkout = feature_checkout(settings.workspace, path, source_url)
-    simulation_result = _verified_simulation(settings, path, source_sha, request["simulation_result_path"], checkout=checkout)
+    simulation_result = _verified_simulation(settings, checkout, source_sha, request["simulation_result_path"])
     _require_clean_commit(settings.platform, platform_sha)
     _require_clean_commit(checkout, source_sha)
-    platform_url = _git(settings.platform, "remote", "get-url", "origin")
-    if _git(settings.platform, "ls-remote", "origin", "refs/heads/main").split()[0] != platform_sha:
+    platform_url = git(settings.platform, "remote", "get-url", "origin")
+    if _published_main(settings.platform) != platform_sha:
         raise ValueError("Publish the platform main commit before Pi deployment")
-    if repository_identity(_git(checkout, "remote", "get-url", "origin")) != repository_identity(source_url):
+    if repository_identity(git(checkout, "remote", "get-url", "origin")) != repository_identity(source_url):
         raise ValueError("The feature checkout origin differs from the platform pin")
-    if _git(checkout, "ls-remote", "origin", "refs/heads/main").split()[0] != source_sha:
+    if _published_main(checkout) != source_sha:
         raise ValueError("Publish the feature main commit before Pi deployment")
 
+    # A failure keeps whichever Pi route works, for operator recovery.
+    network = str(settings.platform / "scripts/networking/operator_network.sh")
     address = AAA_PI
     used_hotspot = False
-    try:
+    if not _pi_git_access(address, platform_url, source_url):
+        _run([network, "pi"], timeout=90)
+        address = HOTSPOT_PI
+        used_hotspot = True
         if not _pi_git_access(address, platform_url, source_url):
-            network = settings.platform / "scripts/networking/operator_network.sh"
-            _run([str(network), "pi"], timeout=90)
-            address = HOTSPOT_PI
-            used_hotspot = True
-            if not _pi_git_access(address, platform_url, source_url):
-                raise RuntimeError("The Pi cannot fetch both Git repositories over the hotspot")
-        _pi_disarmed(settings, address)
-        log = job_dir / "deployment.log"
-        remote = "cd ~/drone-platform/repo && python3 scripts/onboard/deploy.py ros"
-        code = _run_logged(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", f"pi@{address}", remote],
-            log, timeout=3600,
-        )
-        if code:
-            raise RuntimeError(f"Pi ROS deployment exited {code}; inspect {log}: {_tail(log)}")
-        check = (
-            "git -C ~/drone-platform/repo rev-parse HEAD && "
-            "git -C ~/drone-platform/workspace/" + shlex.quote(path) + " rev-parse HEAD && "
-            "bash -lc " + shlex.quote(
-                "source /opt/ros/jazzy/setup.bash && source ~/drone-platform/workspace/install/setup.bash && ros2 pkg prefix " + shlex.quote(package)
-            )
-        )
-        lines = _ssh(address, check).splitlines()
-        if len(lines) < 3 or lines[0] != platform_sha or lines[1] != source_sha:
-            raise RuntimeError(f"Pi commit verification failed: {lines}")
-        if used_hotspot:
-            _run([str(settings.platform / "scripts/networking/operator_network.sh"), "normal"], timeout=60)
-        return {
-            "platform_sha": platform_sha,
-            "source_sha": source_sha,
-            "package_prefix": lines[-1],
-            "deployment_log": str(log),
-            "simulation_result": simulation_result,
-            "repository_path": path,
-            "checkout": str(checkout),
-            "package_name": package,
-            "used_hotspot": used_hotspot,
-        }
-    except Exception:
-        # On failure, retain the working Pi route for operator recovery.
-        raise
+            raise RuntimeError("The Pi cannot fetch both Git repositories over the hotspot")
+    _pi_disarmed(settings, address)
+    log = job_dir / "deployment.log"
+    code = _run_logged(
+        _ssh_command(address, "cd ~/drone-platform/repo && python3 scripts/onboard/deploy.py ros"),
+        log, timeout=3600,
+    )
+    if code:
+        raise RuntimeError(f"Pi ROS deployment exited {code}; inspect {log}: {tail(log)}")
+    check = (
+        "git -C ~/drone-platform/repo rev-parse HEAD && "
+        f"git -C {PI_WORKSPACE}/{shlex.quote(path)} rev-parse HEAD && "
+        "bash -lc " + shlex.quote(f"{PI_ROS_SETUP} && ros2 pkg prefix {shlex.quote(package)}")
+    )
+    lines = _ssh(address, check).splitlines()
+    if len(lines) < 3 or lines[0] != platform_sha or lines[1] != source_sha:
+        raise RuntimeError(f"Pi commit verification failed: {lines}")
+    if used_hotspot:
+        _run([network, "normal"], timeout=60)
+    return {
+        "platform_sha": platform_sha,
+        "source_sha": source_sha,
+        "package_prefix": lines[-1],
+        "deployment_log": str(log),
+        "simulation_result": simulation_result,
+        "repository_path": path,
+        "checkout": str(checkout),
+        "package_name": package,
+        "used_hotspot": used_hotspot,
+    }
 
 
 def _get_json(url: str, timeout: int = 3) -> dict:
@@ -281,12 +305,12 @@ def _scenario(manifest: Path, scenario_id: str, package: str) -> dict:
 
 
 def _stage_atlas(job_dir: Path, checkout: Path, sha: str, scenario_id: str, feature_package: str) -> tuple[Path, Path]:
-    if not IDENTIFIER.fullmatch(scenario_id):
-        raise ValueError("Invalid scenario_id")
+    """Copy the bundled atlas_bringup and add the scenario files from the deployed feature commit."""
+
     _require_clean_commit(checkout, sha)
     source = f"{sha}:athena/aaa/{scenario_id}"
-    manifest_text = _git(checkout, "show", f"{source}/manifest.json")
-    module_text = _git(checkout, "show", f"{source}/scenario.py")
+    manifest_text = git(checkout, "show", f"{source}/manifest.json")
+    module_text = git(checkout, "show", f"{source}/scenario.py")
     package = shutil.copytree(
         PLUGIN_ROOT / "scaffold/atlas_bringup", job_dir / "atlas_bringup",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
@@ -315,27 +339,32 @@ def _bringup_digest(package: Path) -> str:
 
 
 def _container_path(settings: Settings, host_path: Path) -> str:
-    return str(Path("/home/ws") / host_path.resolve().relative_to(settings.workspace))
+    return str(CONTAINER_WORKSPACE / host_path.resolve().relative_to(settings.workspace))
+
+
+def _atlas_shell(settings: Settings, atlas_setup: Path, command: str) -> str:
+    """A drone-aaa shell command with ROS, the workspace, and the staged atlas_bringup sourced."""
+
+    return f"{CONTAINER_ROS_SETUP} && source {shlex.quote(_container_path(settings, atlas_setup))} && {command}"
 
 
 def _docker_ros(settings: Settings, arguments: list[str], atlas_setup: Path) -> list[str]:
-    shell = (
-        "source /opt/ros/jazzy/setup.bash && "
-        "source /home/ws/install/setup.bash && source " + shlex.quote(_container_path(settings, atlas_setup))
-        + " && exec " + shlex.join(arguments)
-    )
     return [
         "docker", "exec",
         "--user", f"{os.getuid()}:{os.getgid()}",
-        "--workdir", "/home/ws", "drone-aaa", "bash", "-lc", shell,
+        "--workdir", str(CONTAINER_WORKSPACE), "drone-aaa", "bash", "-lc",
+        _atlas_shell(settings, atlas_setup, "exec " + shlex.join(arguments)),
     ]
 
 
 def _start_dashboard(settings: Settings, job_dir: Path) -> None:
+    health_url = DASHBOARD_URL + "/api/atlas/px4-checker"
     try:
-        health = _get_json(DASHBOARD_URL + "/api/atlas/px4-checker")
+        health = _get_json(health_url)
     except OSError:
         health = None
+    except ValueError as exc:
+        raise RuntimeError(f"Port 8081 serves something other than the Atlas dashboard: {exc}") from exc
     if health is not None:
         if health.get("configured") is not True or health.get("drone_platform_path") != str(settings.platform):
             raise RuntimeError("Port 8081 has an Atlas dashboard configured for another platform")
@@ -351,10 +380,11 @@ def _start_dashboard(settings: Settings, job_dir: Path) -> None:
         log.close()
     for _ in range(30):
         try:
-            if _get_json(DASHBOARD_URL + "/api/atlas/px4-checker", 1).get("configured") is True:
+            if _get_json(health_url, 1).get("configured") is True:
                 return
-        except OSError:
-            time.sleep(0.3)
+        except (OSError, ValueError):
+            pass  # Still starting.
+        time.sleep(0.3)
     raise RuntimeError(f"Atlas dashboard did not start; inspect {job_dir / 'dashboard.log'}")
 
 
@@ -385,12 +415,10 @@ def _start_staged_bridge(settings: Settings, job_dir: Path, atlas_setup: Path) -
             raise RuntimeError("Previous Atlas bridge is still listening on port 8765.")
     pid_path = job_dir / "bridge.pid"
     bridge_log = job_dir / "atlas_bringup.log"
-    shell = (
-        "source /opt/ros/jazzy/setup.bash && source /home/ws/install/setup.bash && source "
-        + shlex.quote(_container_path(settings, atlas_setup))
-        + " && echo $$ > " + shlex.quote(_container_path(settings, pid_path))
-        + " && exec ros2 launch atlas_bringup atlas_bringup.launch.py >> "
-        + shlex.quote(_container_path(settings, bridge_log)) + " 2>&1"
+    shell = _atlas_shell(
+        settings, atlas_setup,
+        f"echo $$ > {shlex.quote(_container_path(settings, pid_path))} && "
+        f"exec ros2 launch atlas_bringup atlas_bringup.launch.py >> {shlex.quote(_container_path(settings, bridge_log))} 2>&1",
     )
     _run([
         "docker", "exec", "-d", "--user", f"{os.getuid()}:{os.getgid()}", "drone-aaa", "bash", "-lc", shell,
@@ -401,26 +429,27 @@ def _start_staged_bridge(settings: Settings, job_dir: Path, atlas_setup: Path) -
                 _get_json(BRIDGE_URL + "/v1/atlas/snapshot", 1)
                 _write_json(previous, {"container": identity, "pid": int(pid_path.read_text())})
                 return bridge_log
-        except OSError:
+        except (OSError, ValueError):
             pass
         time.sleep(0.5)
     raise RuntimeError(f"Atlas bridge did not start; inspect {bridge_log}")
 
 
-def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> dict:
-    deployment = read_job(request["deploy_job_id"], settings)
-    if deployment.get("kind") != "deploy" or deployment.get("state") != "succeeded":
-        raise ValueError("deploy_job_id must identify a successful pinned Pi deployment")
-    deployed = deployment["result"]
+def _deployed_checkout(settings: Settings, deployed: dict) -> Path:
     checkout = Path(deployed["checkout"]).resolve()
     if not checkout.is_relative_to(settings.workspace):
         raise ValueError("The deployment belongs to a different workspace")
-    scenario_id = request["scenario_id"]
+    return checkout
+
+
+def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> dict:
+    deployed = _job_result(settings, request, "deploy")
+    checkout = _deployed_checkout(settings, deployed)
+    scenario_id = _require_identifier(request["scenario_id"], "scenario_id")
     package, manifest = _stage_atlas(job_dir, checkout, deployed["source_sha"], scenario_id, deployed["package_name"])
     bringup_digest = _bringup_digest(package)
     atlas_install = job_dir / "atlas_install"
     atlas_setup = atlas_install / "setup.bash"
-    runtime_workspace = Path("/home/ws")
     targets = ("px4_ros_bridge", "vicon_receiver", "vicon_velocity_estimator", "drone_bringup")
     with closing(DevelopmentContainer(platform=settings.platform, workspace=settings.workspace)) as development:
         build = development.call("build_atlas", {
@@ -428,9 +457,9 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
             "install": _container_path(settings, atlas_install),
             "targets": targets,
         }, dependencies="aaa")
-    build_log = settings.workspace / Path(build["log_path"]).relative_to(runtime_workspace)
+    build_log = settings.workspace / Path(build["log_path"]).relative_to(CONTAINER_WORKSPACE)
     if build["timed_out"] or build["exit_code"] != 0 or not atlas_setup.is_file():
-        raise RuntimeError(f"atlas_bringup build failed; inspect {build_log}: {_tail(build_log)}")
+        raise RuntimeError(f"atlas_bringup build failed; inspect {build_log}: {tail(build_log)}")
     if _bringup_digest(package) != bringup_digest:
         raise ValueError("Staged AAA bringup or scenario changed during the build; prepare AAA again")
     install_digest = _bringup_digest(atlas_install)
@@ -443,7 +472,7 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
         log, timeout=1800, env=env,
     )
     if code:
-        raise RuntimeError(f"AAA preparation failed; inspect {log}: {_tail(log)}")
+        raise RuntimeError(f"AAA preparation failed; inspect {log}: {tail(log)}")
     bridge_log = _start_staged_bridge(settings, job_dir, atlas_setup)
     dashboard_request = Request(
         DASHBOARD_URL + "/api/atlas/connect",
@@ -477,9 +506,7 @@ def _start_pi_launch(run_id: str, package: str, launch_file: str, arguments: lis
         raise ValueError("pi_launch_arguments must be nonempty strings")
     remote_dir = f"/home/pi/drone-platform/test-runs/{run_id}"
     remote_log = f"{remote_dir}/{package}.log"
-    ros = "source /opt/ros/jazzy/setup.bash && source $HOME/drone-platform/workspace/install/setup.bash && exec " + shlex.join(
-        ["ros2", "launch", package, launch_file, *arguments]
-    )
+    ros = f"{PI_ROS_SETUP} && exec " + shlex.join(["ros2", "launch", package, launch_file, *arguments])
     command = (
         f"mkdir -p {remote_dir} || exit; "
         f"setsid bash -lc {shlex.quote(ros)} </dev/null >{remote_log} 2>&1 & echo $!"
@@ -509,15 +536,11 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
 
     if request.get("props_removed_confirmed") is not True:
         raise ValueError("An operator must freshly confirm propellers are removed for the Pi check")
-    deploy_job_id = request["deploy_job_id"]
-    deploy_job = read_job(deploy_job_id, settings)
-    if deploy_job.get("kind") != "deploy" or deploy_job.get("state") != "succeeded":
-        raise ValueError("deploy_job_id must identify a successful pinned Pi deployment")
-    deployed = deploy_job["result"]
+    deployed = _job_result(settings, request, "deploy")
     package = deployed["package_name"]
     launch_file = request["pi_launch_file"]
-    arguments = request.get("pi_launch_arguments", [])
-    expected_topics = request.get("expected_topics", [])
+    arguments = request.get("pi_launch_arguments") or []
+    expected_topics = request.get("expected_topics") or []
     if not isinstance(expected_topics, list) or any(
         not isinstance(topic, str) or not topic.startswith("/") or " " in topic
         for topic in expected_topics
@@ -526,12 +549,7 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     duration = request.get("duration_seconds", 10)
     if not isinstance(duration, int) or not 5 <= duration <= 60:
         raise ValueError("duration_seconds must be an integer from 5 to 60")
-    pi_sha = _ssh(
-        AAA_PI,
-        "git -C ~/drone-platform/workspace/" + shlex.quote(deployed["repository_path"]) + " rev-parse HEAD",
-    )
-    if pi_sha != deployed["source_sha"]:
-        raise ValueError(f"Pi source commit changed since deployment: {pi_sha}")
+    pi_sha = _require_pi_source(deployed["repository_path"], deployed["source_sha"])
     _pi_disarmed(settings, AAA_PI)
     pid, remote_log = _start_pi_launch(job_dir.name, package, launch_file, arguments)
     error: str | None = None
@@ -542,10 +560,7 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     try:
         time.sleep(duration)
         _ssh(AAA_PI, f"kill -0 -- -{pid}")
-        ros = (
-            "source /opt/ros/jazzy/setup.bash && "
-            "source $HOME/drone-platform/workspace/install/setup.bash && ros2 topic list --no-daemon"
-        )
+        ros = f"{PI_ROS_SETUP} && ros2 topic list --no-daemon"
         topics = _ssh(AAA_PI, "bash -lc " + shlex.quote(ros), timeout=30).splitlines()
         missing = sorted(set(expected_topics) - set(topics))
         if missing:
@@ -561,14 +576,11 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
         error = (error + "; " if error else "") + f"Pi cleanup or disarm failed: {exc}"
     if stopped:
         try:
-            _run([
-                "scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-                f"pi@{AAA_PI}:{remote_log}", str(local_log),
-            ], timeout=30)
+            _copy_pi_log(remote_log, local_log)
         except Exception as exc:
             error = (error + "; " if error else "") + f"Pi log copy failed: {exc}"
     outcome = {
-        "deploy_job_id": deploy_job_id,
+        "deploy_job_id": request["deploy_job_id"],
         "package_name": package,
         "pi_launch_file": launch_file,
         "pi_launch_arguments": arguments,
@@ -602,24 +614,13 @@ def _emergency_land(settings: Settings, job_dir: Path, run_id: str, scenario_id:
 
 
 def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
-    deploy_job = read_job(request["deploy_job_id"], settings)
-    if deploy_job.get("kind") != "deploy" or deploy_job.get("state") != "succeeded":
-        raise ValueError("deploy_job_id must identify a successful pinned Pi deployment")
-    bench_job = read_job(request["bench_job_id"], settings)
-    if bench_job.get("kind") != "bench" or bench_job.get("state") != "succeeded":
-        raise ValueError("bench_job_id must identify a successful propellers-off Pi check")
-    bench = bench_job["result"]
-    if bench["deploy_job_id"] != request["deploy_job_id"]:
+    deployed = _job_result(settings, request, "deploy")
+    checked = _job_result(settings, request, "check")
+    if checked["deploy_job_id"] != request["deploy_job_id"]:
         raise ValueError("The Pi check belongs to another deployment")
-    prepare_job = read_job(request["prepare_job_id"], settings)
-    if prepare_job.get("kind") != "prepare" or prepare_job.get("state") != "succeeded":
-        raise ValueError("prepare_job_id must identify a successful AAA preparation")
-    prepared = prepare_job["result"]
+    prepared = _job_result(settings, request, "prepare")
     run_id = str(prepared["run_id"])
-    scenario_id = request["scenario_id"]
-    if not IDENTIFIER.fullmatch(scenario_id):
-        raise ValueError("Invalid scenario_id")
-    deployed = deploy_job["result"]
+    scenario_id = _require_identifier(request["scenario_id"], "scenario_id")
     if (prepared.get("scenario_id"), prepared.get("deploy_job_id"), prepared.get("source_sha")) != (
         scenario_id, request["deploy_job_id"], deployed["source_sha"],
     ):
@@ -635,14 +636,12 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     ):
         raise ValueError("Staged AAA bringup or scenario changed; prepare AAA again")
     _scenario(manifest, scenario_id, deployed["package_name"])
-    checkout = Path(deployed["checkout"]).resolve()
-    if not checkout.is_relative_to(settings.workspace):
-        raise ValueError("The deployment belongs to a different workspace")
+    checkout = _deployed_checkout(settings, deployed)
     _require_clean_commit(checkout, deployed["source_sha"])
-    package = bench["package_name"]
-    launch_file = bench["pi_launch_file"]
-    launch_arguments = bench["pi_launch_arguments"]
-    if package != deployed["package_name"] or bench["source_sha"] != deployed["source_sha"]:
+    package = checked["package_name"]
+    launch_file = checked["pi_launch_file"]
+    launch_arguments = checked["pi_launch_arguments"]
+    if package != deployed["package_name"] or checked["source_sha"] != deployed["source_sha"]:
         raise ValueError("The Pi check differs from the deployed package or source commit")
     for field, checked_value in (
         ("pi_package", package),
@@ -652,19 +651,12 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         supplied_value = request.get(field)
         if supplied_value is not None and supplied_value != checked_value:
             raise ValueError(f"{field} differs from the verified propellers-off Pi check")
-    simulation_result = _verified_simulation(
-        settings, deployed["repository_path"], deployed["source_sha"], deployed["simulation_result"], checkout=checkout,
-    )
+    simulation_result = _verified_simulation(settings, checkout, deployed["source_sha"], deployed["simulation_result"])
     _run(_docker_ros(settings, [
         "python3", "-c",
         "import importlib; importlib.import_module(" + repr("atlas_bringup.scenarios." + scenario_id) + ")",
     ], atlas_setup), timeout=30)
-    pi_sha = _ssh(
-        AAA_PI,
-        "git -C ~/drone-platform/workspace/" + shlex.quote(deployed["repository_path"]) + " rev-parse HEAD",
-    )
-    if pi_sha != deployed["source_sha"]:
-        raise ValueError(f"Pi source commit changed since deployment: {pi_sha}")
+    pi_sha = _require_pi_source(deployed["repository_path"], deployed["source_sha"])
     _pi_disarmed(settings, AAA_PI)
     pid: int | None = None
     remote_log: str | None = None
@@ -721,10 +713,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         if launch_stopped and remote_log is not None:
             local_path = job_dir / "pi_launch.log"
             try:
-                _run([
-                    "scp", "-q", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-                    f"pi@{AAA_PI}:{remote_log}", str(local_path),
-                ], timeout=30)
+                _copy_pi_log(remote_log, local_path)
                 local_pi_log = str(local_path)
             except Exception as exc:
                 pi_log_copy_error = str(exc)
@@ -742,7 +731,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         "landing_confirmed": touchdown_confirmed,
         "artifact_dir": str(artifact),
         "dashboard_url": DASHBOARD_URL,
-        "deployed_source_sha": deploy_job["result"]["source_sha"],
+        "deployed_source_sha": deployed["source_sha"],
         "observed_pi_sha": pi_sha,
         "simulation_result": simulation_result,
     }
@@ -760,6 +749,8 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
 
 
 def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[str, str]:
+    if kind not in JOB_KINDS:
+        raise ValueError(f"Unknown AAA job kind: {kind}")
     settings = Settings.from_env(project_dir)
     with workspace_lock(settings.workspace):
         settings.jobs.mkdir(parents=True, exist_ok=True)
@@ -788,7 +779,7 @@ def read_job(job_id: str, settings: Settings) -> dict[str, object]:
     logs = sorted(status_path.parent.glob("*.log"), key=lambda path: path.stat().st_mtime)
     status["logs"] = [str(path) for path in logs]
     if logs:
-        status["latest_log_tail"] = _tail(logs[-1], 2000)
+        status["latest_log_tail"] = tail(logs[-1], 2000)
     outcome = status_path.parent / "outcome.json"
     if outcome.is_file() and "outcome" not in status:
         status["outcome"] = json.loads(outcome.read_text(encoding="utf-8"))
@@ -831,7 +822,7 @@ def run_job(request_path: Path) -> None:
                 prepared.unlink(missing_ok=True)
                 result = prepare(settings, job_dir, job_id, payload)
                 _write_json(prepared, {"job_id": job_id, "workspace": str(settings.workspace)})
-            elif kind == "bench":
+            elif kind == "check":
                 result = check_onboard(settings, job_dir, payload)
             elif kind == "flight":
                 expected = {"job_id": payload["prepare_job_id"], "workspace": str(settings.workspace)}

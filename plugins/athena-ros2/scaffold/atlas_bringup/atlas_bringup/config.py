@@ -1,9 +1,17 @@
-"""Dashboard and operator-confirmation settings for Atlas runs."""
+"""Dashboard and operator-confirmation settings for Atlas runs.
 
-DASHBOARD_BIND_HOST_ENVIRONMENT_VARIABLE = "ATLAS_DASHBOARD_BIND_HOST"
-DASHBOARD_BIND_HOST_DEFAULT = "127.0.0.1"
-DASHBOARD_PORT_ENVIRONMENT_VARIABLE = "ATLAS_DASHBOARD_PORT"
-DASHBOARD_PORT_DEFAULT = 8765
+The bridge (``dashboard_bridge``) is this package's ROS-to-HTTP server on port
+8765. The dashboard UI on port 8081 is the separate Atlas dashboard that proxies
+the bridge and owns PX4 health and operator prompts.
+"""
+
+# The environment variable names predate the bridge/UI split; keep them stable.
+BRIDGE_BIND_HOST_ENVIRONMENT_VARIABLE = "ATLAS_DASHBOARD_BIND_HOST"
+BRIDGE_BIND_HOST_DEFAULT = "127.0.0.1"
+BRIDGE_PORT_ENVIRONMENT_VARIABLE = "ATLAS_DASHBOARD_PORT"
+BRIDGE_PORT_DEFAULT = 8765
+BRIDGE_URL = f"http://127.0.0.1:{BRIDGE_PORT_DEFAULT}"
+DASHBOARD_UI_URL = "http://127.0.0.1:8081"
 DASHBOARD_PROGRESS_TOPIC = "/atlas/dashboard/scenario_progress"
 DASHBOARD_POSE_TOPIC_DEFAULT = "/vicon/tas/tas"
 DASHBOARD_VEHICLE_CONTROL_MODE_TOPIC_DEFAULT = "/fmu/out/vehicle_control_mode"
@@ -20,11 +28,8 @@ DASHBOARD_ROOM = {
     "yaw_rad": 0.0,
 }
 
-RUNNER_CONFIRMATION_TIMEOUT_SECONDS = None
 RUNNER_ARM_AUTH_TIMEOUT_SECONDS = 11.0
 EMERGENCY_LAND_CONFIRM_TIMEOUT_SECONDS = 90.0
-RUNNER_DASHBOARD_BRIDGE_URL = "http://127.0.0.1:8765"
-DASHBOARD_UI_URL = "http://127.0.0.1:8081"
 ORIGIN_HORIZONTAL_TOLERANCE_M = 0.15
 ORIGIN_YAW_TOLERANCE_DEG = 10.0
 ORIGIN_STABLE_SECONDS = 2.0

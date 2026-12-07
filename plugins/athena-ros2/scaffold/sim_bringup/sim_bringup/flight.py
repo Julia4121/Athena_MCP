@@ -6,6 +6,7 @@ action is running. Feature assertions belong to the scenario, not this module.
 
 from __future__ import annotations
 
+import functools
 import math
 import time
 from collections.abc import Callable, Sequence
@@ -61,14 +62,10 @@ def _clamp(value: float, limit: float) -> float:
     return max(-limit, min(limit, value))
 
 
-def _distance(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
-    return math.dist(a, b)
-
-
 def _route_lengths(points: Sequence[tuple[float, float, float]]) -> list[float]:
     lengths = [0.0]
     for start, end in pairwise(points):
-        length = _distance(start, end)
+        length = math.dist(start, end)
         if length <= 1e-6:
             raise ValueError(
                 "Consecutive path points must have different positions; use turn_to for an in-place turn."
@@ -148,11 +145,25 @@ def _project_progress(
         projected = tuple(
             a + fraction * component for a, component in zip(start, vector)
         )
-        error = _distance(position, projected)
+        error = math.dist(position, projected)
         if error < best_error:
             best_error = error
             best_progress = segment_start + fraction * (segment_end - segment_start)
     return best_progress, best_error
+
+
+def _neutral_on_failure(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Center the pilot's sticks when a flight action fails, so the test can inspect the failure."""
+
+    @functools.wraps(method)
+    def wrapper(self: FlightSession, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(self, *args, **kwargs)
+        except Exception:
+            self._neutral_manual()
+            raise
+
+    return wrapper
 
 
 class FlightSession:
@@ -196,6 +207,18 @@ class FlightSession:
     _status_max_age_seconds: ClassVar[float] = 15.0
     # PX4 accepts Offboard only after the application has streamed for a while.
     _application_prime_seconds: ClassVar[float] = 1.0
+    # VEHICLE_CMD_DO_SET_MODE parameters for Auto Land: PX4 custom mode, main mode AUTO, sub mode LAND.
+    _auto_land_mode_params: ClassVar[tuple[float, float, float]] = (1.0, 4.0, 6.0)
+
+    # Defaults for state that __init__ sets, so a partly built session reads None.
+    _status: Any | None = None
+    _position: Any | None = None
+    _land: Any | None = None
+    _origin: tuple[float, float, float] | None = None
+    _manual_stream: Any | None = None
+    _offboard_stream: Any | None = None
+    _command_publisher: Any | None = None
+    _application_offboard: dict[str, float | None] | None = None
 
     def __init__(self, node: Any) -> None:
         import rclpy
@@ -245,6 +268,7 @@ class FlightSession:
         self._offboard_publishers: list[Any] = []
         self._command_publisher: Any | None = None
         self._command_acks: list[Any] = []
+        self._application_offboard: dict[str, float | None] | None = None
         self._closed = False
 
     def __enter__(self) -> Self:
@@ -565,7 +589,7 @@ class FlightSession:
     def _ensure_command_channel(self, deadline: float) -> None:
         """Create the VehicleCommand publisher and ack subscription once, and wait for PX4 to match."""
 
-        if getattr(self, "_command_publisher", None) is None:
+        if self._command_publisher is None:
             ack_topic = self._support.resolve_px4_topic(
                 self.node, "/fmu/out/vehicle_command_ack", self._remaining(deadline)
             )
@@ -593,19 +617,9 @@ class FlightSession:
             raise TimeoutError(
                 f"No time left to send PX4 command {command}; {self._state()}"
             )
-        if len(parameters) > 7 or any(not math.isfinite(float(value)) for value in parameters):
-            raise ValueError("VehicleCommand needs at most seven finite parameters.")
+        message = self._support.vehicle_command(self._types["command"], command, parameters)
         self._ensure_command_channel(deadline)
-        message = self._types["command"]()
         message.timestamp = self._clock.now_us()
-        message.command = command
-        for index, value in enumerate(parameters, start=1):
-            setattr(message, f"param{index}", float(value))
-        message.target_system = 1
-        message.target_component = 1
-        message.source_system = 1
-        message.source_component = 1
-        message.from_external = True
         self._command_acks.clear()
         self._command_publisher.publish(message)
         ack_window = min(5.0, self._remaining(deadline))
@@ -781,7 +795,7 @@ class FlightSession:
             raise ValueError(f"Unsupported PX4 mode {mode!r}.")
         deadline = self._deadline(timeout_seconds)
         self._ensure_manual_stream(deadline)
-        restore_offboard = mode != "offboard" and getattr(self, "_offboard_stream", None) is not None
+        restore_offboard = mode != "offboard" and self._offboard_stream is not None
         if mode == "offboard":
             self._ensure_offboard_stream(deadline)
         else:
@@ -911,6 +925,7 @@ class FlightSession:
             throttle=throttle,
         )
 
+    @_neutral_on_failure
     def _navigate(
         self,
         points: Sequence[tuple[float, float, float]],
@@ -933,105 +948,101 @@ class FlightSession:
         last_progress_at = started
         last_position_ns = self._position_received_ns
         settled_since: float | None = None
-        try:
-            while time.monotonic() < deadline:
-                self._require_active(points[-1])
-                try:
-                    sample = self._next_position(last_position_ns, deadline)
-                except TimeoutError as exc:
-                    raise TimeoutError(
-                        f"Flight path did not settle before deadline; "
-                        f"{self._state(points[-1], progress)}, length_m={total}, "
-                        f"maximum_cross_track_error_m={max_error}"
-                    ) from exc
-                last_position_ns = self._position_received_ns
-                current = self._position_tuple()
-                lookahead = max(tolerance_m, min(0.7, speed_mps * 0.6))
-                projected, cross_track = _project_progress(
-                    current,
-                    points,
-                    lengths,
-                    max(0.0, progress - tolerance_m),
-                    min(total, progress + lookahead + tolerance_m),
-                )
-                if cross_track <= max(2.0 * tolerance_m, 0.4):
-                    progress = max(progress, projected)
-                max_error = max(max_error, cross_track)
-                scheduled = min(total, speed_mps * (time.monotonic() - started))
-                target_progress = min(total, scheduled, progress + lookahead)
-                if self._mode == "stabilized" and points[0][2] - points[-1][2] >= 0.5:
-                    # The takeoff ramp can leave the vehicle climbing quickly.
-                    # Lead that climb so the new path does not command a descent.
-                    target_progress = min(total, progress + max(lookahead, 0.7))
-                target, yaw = _route_pose(points, yaws, lengths, target_progress)
-                remaining = max(0.0, total - progress)
-                local_speed = min(
-                    speed_mps, math.sqrt(2.0 * max(remaining - tolerance_m * 0.5, 0.0))
-                )
-                if target_progress >= total - 1e-6:
-                    # Route progress can finish while cross-track error remains.
-                    # Keep position control active until the endpoint settles.
-                    endpoint_distance = _distance(current, points[-1])
-                    local_speed = min(
-                        speed_mps,
-                        max(
-                            local_speed,
-                            math.sqrt(2.0 * max(endpoint_distance - tolerance_m * 0.5, 0.0)),
-                        ),
-                    )
-                self._control(target, yaw, local_speed)
-                endpoint_error = _distance(current, points[-1])
-                velocity = math.sqrt(
-                    sample.vx * sample.vx
-                    + sample.vy * sample.vy
-                    + sample.vz * sample.vz
-                )
-                now = time.monotonic()
-                if progress >= last_progress_m + 0.1:
-                    last_progress_m = progress
-                    last_progress_at = now
-                elif (
-                    now - last_progress_at >= 12.0
-                    and progress < total - tolerance_m
-                    and endpoint_error > max(tolerance_m, 0.4)
-                ):
-                    raise TimeoutError(
-                        f"Flight path stalled for {now - last_progress_at:.1f}s; "
-                        f"{self._state(points[-1], progress)}, length_m={total:.2f}, "
-                        f"endpoint_error_m={endpoint_error:.2f}, "
-                        f"speed_mps={velocity:.2f}, cross_track_error_m={cross_track:.2f}"
-                    )
-                yaw_error = abs(_wrap(yaws[-1] - sample.heading))
-                settled = (
-                    target_progress >= total - 1e-6
-                    and progress >= total - tolerance_m
-                    and endpoint_error <= tolerance_m
-                    and velocity <= 0.12
-                    and yaw_error <= math.radians(10)
-                )
-                if settled:
-                    settled_since = settled_since or time.monotonic()
-                    if time.monotonic() - settled_since >= 0.5:
-                        self._held_yaw = yaws[-1]
-                        if self._mode != "offboard":
-                            self._neutral_manual()
-                        return {
-                            **self._snapshot(),
-                            "progress_m": progress,
-                            "path_length_m": total,
-                            "maximum_cross_track_error_m": max_error,
-                            "endpoint_error_m": endpoint_error,
-                            "duration_seconds": time.monotonic() - started,
-                        }
-                else:
-                    settled_since = None
-            raise TimeoutError(
-                f"Flight path did not settle before deadline; {self._state(points[-1], progress)}, "
-                f"length_m={total}, maximum_cross_track_error_m={max_error}"
+        while time.monotonic() < deadline:
+            self._require_active(points[-1])
+            try:
+                sample = self._next_position(last_position_ns, deadline)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"Flight path did not settle before deadline; "
+                    f"{self._state(points[-1], progress)}, length_m={total}, "
+                    f"maximum_cross_track_error_m={max_error}"
+                ) from exc
+            last_position_ns = self._position_received_ns
+            current = self._position_tuple()
+            lookahead = max(tolerance_m, min(0.7, speed_mps * 0.6))
+            projected, cross_track = _project_progress(
+                current,
+                points,
+                lengths,
+                max(0.0, progress - tolerance_m),
+                min(total, progress + lookahead + tolerance_m),
             )
-        except Exception:
-            self._neutral_manual()
-            raise
+            if cross_track <= max(2.0 * tolerance_m, 0.4):
+                progress = max(progress, projected)
+            max_error = max(max_error, cross_track)
+            scheduled = min(total, speed_mps * (time.monotonic() - started))
+            target_progress = min(total, scheduled, progress + lookahead)
+            if self._mode == "stabilized" and points[0][2] - points[-1][2] >= 0.5:
+                # The takeoff ramp can leave the vehicle climbing quickly.
+                # Lead that climb so the new path does not command a descent.
+                target_progress = min(total, progress + max(lookahead, 0.7))
+            target, yaw = _route_pose(points, yaws, lengths, target_progress)
+            remaining = max(0.0, total - progress)
+            local_speed = min(
+                speed_mps, math.sqrt(2.0 * max(remaining - tolerance_m * 0.5, 0.0))
+            )
+            if target_progress >= total - 1e-6:
+                # Route progress can finish while cross-track error remains.
+                # Keep position control active until the endpoint settles.
+                endpoint_distance = math.dist(current, points[-1])
+                local_speed = min(
+                    speed_mps,
+                    max(
+                        local_speed,
+                        math.sqrt(2.0 * max(endpoint_distance - tolerance_m * 0.5, 0.0)),
+                    ),
+                )
+            self._control(target, yaw, local_speed)
+            endpoint_error = math.dist(current, points[-1])
+            velocity = math.sqrt(
+                sample.vx * sample.vx
+                + sample.vy * sample.vy
+                + sample.vz * sample.vz
+            )
+            now = time.monotonic()
+            if progress >= last_progress_m + 0.1:
+                last_progress_m = progress
+                last_progress_at = now
+            elif (
+                now - last_progress_at >= 12.0
+                and progress < total - tolerance_m
+                and endpoint_error > max(tolerance_m, 0.4)
+            ):
+                raise TimeoutError(
+                    f"Flight path stalled for {now - last_progress_at:.1f}s; "
+                    f"{self._state(points[-1], progress)}, length_m={total:.2f}, "
+                    f"endpoint_error_m={endpoint_error:.2f}, "
+                    f"speed_mps={velocity:.2f}, cross_track_error_m={cross_track:.2f}"
+                )
+            yaw_error = abs(_wrap(yaws[-1] - sample.heading))
+            settled = (
+                target_progress >= total - 1e-6
+                and progress >= total - tolerance_m
+                and endpoint_error <= tolerance_m
+                and velocity <= 0.12
+                and yaw_error <= math.radians(10)
+            )
+            if settled:
+                settled_since = settled_since or time.monotonic()
+                if time.monotonic() - settled_since >= 0.5:
+                    self._held_yaw = yaws[-1]
+                    if self._mode != "offboard":
+                        self._neutral_manual()
+                    return {
+                        **self._snapshot(),
+                        "progress_m": progress,
+                        "path_length_m": total,
+                        "maximum_cross_track_error_m": max_error,
+                        "endpoint_error_m": endpoint_error,
+                        "duration_seconds": time.monotonic() - started,
+                    }
+            else:
+                settled_since = None
+        raise TimeoutError(
+            f"Flight path did not settle before deadline; {self._state(points[-1], progress)}, "
+            f"length_m={total}, maximum_cross_track_error_m={max_error}"
+        )
 
     def goto(
         self,
@@ -1048,7 +1059,7 @@ class FlightSession:
         target = self._absolute(pose)
         yaw = float(self._position.heading) if pose.yaw_rad is None else pose.yaw_rad
         start = self._position_tuple()
-        if _distance(start, target) <= 1e-6:
+        if math.dist(start, target) <= 1e-6:
             if abs(_wrap(yaw - self._position.heading)) > math.radians(5):
                 self.turn_to(yaw, timeout_seconds=self._remaining(deadline))
             return self._hold(target, yaw, 0.5, deadline)
@@ -1084,7 +1095,7 @@ class FlightSession:
                 last_yaw = pose.yaw_rad
             yaws.append(last_yaw)
         _route_lengths(absolute)
-        if _distance(self._position_tuple(), absolute[0]) > tolerance_m:
+        if math.dist(self._position_tuple(), absolute[0]) > tolerance_m:
             approach = Pose(
                 points[0].north_m, points[0].east_m, points[0].up_m, points[0].yaw_rad
             )
@@ -1102,37 +1113,33 @@ class FlightSession:
             deadline=deadline,
         )
 
+    @_neutral_on_failure
     def _manual_takeoff_until_liftoff(self, deadline: float) -> float:
         """Ramp bounded climb input until fresh position data confirms ascent."""
 
-        try:
-            self._require_active()
-            input_limit = (
-                self._stabilized_takeoff_input_limit
-                if self._mode == "stabilized"
-                else self._manual_input_limit
-            )
-            start_z = float(self._position.z)
+        self._require_active()
+        input_limit = (
+            self._stabilized_takeoff_input_limit
+            if self._mode == "stabilized"
+            else self._manual_input_limit
+        )
+        start_z = float(self._position.z)
+        last_position_ns = self._position_received_ns
+        started = time.monotonic()
+        while time.monotonic() < deadline:
+            sample = self._next_position(last_position_ns, deadline)
             last_position_ns = self._position_received_ns
-            started = time.monotonic()
-            while time.monotonic() < deadline:
-                sample = self._next_position(last_position_ns, deadline)
-                last_position_ns = self._position_received_ns
-                climbed_m = start_z - float(sample.z)
-                if climbed_m >= self._manual_takeoff_liftoff_m:
-                    return climbed_m
-                ramp = min(
-                    1.0,
-                    max(0.0, (time.monotonic() - started) / self._manual_takeoff_ramp_seconds),
-                )
-                self._set_manual(throttle=ramp * input_limit)
-            raise TimeoutError(
-                f"PX4 position did not confirm liftoff before deadline; {self._state()}"
+            climbed_m = start_z - float(sample.z)
+            if climbed_m >= self._manual_takeoff_liftoff_m:
+                return climbed_m
+            ramp = min(
+                1.0,
+                max(0.0, (time.monotonic() - started) / self._manual_takeoff_ramp_seconds),
             )
-        except Exception:
-            # Keep the manual stream alive and neutral while the test inspects the failure.
-            self._neutral_manual()
-            raise
+            self._set_manual(throttle=ramp * input_limit)
+        raise TimeoutError(
+            f"PX4 position did not confirm liftoff before deadline; {self._state()}"
+        )
 
     def takeoff(
         self,
@@ -1177,18 +1184,7 @@ class FlightSession:
                 raise RuntimeError(f"PX4 status is stale before mode selection; {self._state()}")
             self.set_mode(mode, timeout_seconds=self._remaining(deadline))
             if not already_armed:
-                try:
-                    if mode == "stabilized":
-                        self._arming_stabilized = True
-                        self._set_manual(throttle=-1.0)
-                        self._prime(self._manual_stream, 12, deadline)
-                    self._wait_preflight_checks(deadline)
-                    self._arm_until_confirmed(deadline)
-                except Exception:
-                    self._neutral_manual()
-                    raise
-                finally:
-                    self._arming_stabilized = False
+                self._arm_in_mode(mode, deadline)
                 self._anchor_origin_at_arming()
             if mode in {"position", "altitude", "stabilized"}:
                 self._manual_takeoff_until_liftoff(deadline)
@@ -1201,6 +1197,21 @@ class FlightSession:
             )
         except TimeoutError as exc:
             raise TimeoutError(f"{self._takeoff_shortfall(up_m)}; {exc}") from exc
+
+    @_neutral_on_failure
+    def _arm_in_mode(self, mode: str, deadline: float) -> None:
+        """Arm in a selected mode once PX4 passes its pre-arm checks."""
+
+        try:
+            if mode == "stabilized":
+                # Stabilized arming needs minimum throttle.
+                self._arming_stabilized = True
+                self._set_manual(throttle=-1.0)
+                self._prime(self._manual_stream, 12, deadline)
+            self._wait_preflight_checks(deadline)
+            self._arm_until_confirmed(deadline)
+        finally:
+            self._arming_stabilized = False
 
     def _takeoff_shortfall(self, up_m: float) -> str:
         """Say how far a timed-out takeoff got, so tuning starts from the altitude gap."""
@@ -1216,6 +1227,7 @@ class FlightSession:
             "commanded climb; check the model's thrust and MPC_THR_HOVER before raising the timeout"
         )
 
+    @_neutral_on_failure
     def _hold(
         self,
         target: tuple[float, float, float],
@@ -1230,36 +1242,33 @@ class FlightSession:
         last_ns = self._position_received_ns
         maximum_drift = 0.0
         elapsed = 0.0
-        try:
-            while elapsed < duration_seconds:
-                self._require_active(target)
-                self._next_position(last_ns, deadline)
-                last_ns = self._position_received_ns
-                self._control(target, yaw, 0.0)
-                maximum_drift = max(
-                    maximum_drift, _distance(self._position_tuple(), target)
-                )
-                now_us = self._position_timestamp_us()
-                elapsed = (
-                    (now_us - start_us) / 1e6
-                    if start_us and now_us
-                    else time.monotonic() - started
-                )
-                if elapsed < duration_seconds and time.monotonic() >= deadline:
-                    raise TimeoutError(f"Hold timed out; {self._state(target)}")
-            self._held_yaw = yaw
-            if self._mode != "offboard":
-                self._neutral_manual()
-            return {
-                **self._snapshot(),
-                "maximum_drift_m": maximum_drift,
-                "duration_seconds": elapsed,
-                "wall_seconds": time.monotonic() - started,
-            }
-        except Exception:
+        while elapsed < duration_seconds:
+            self._require_active(target)
+            self._next_position(last_ns, deadline)
+            last_ns = self._position_received_ns
+            self._control(target, yaw, 0.0)
+            maximum_drift = max(
+                maximum_drift, math.dist(self._position_tuple(), target)
+            )
+            now_us = self._position_timestamp_us()
+            elapsed = (
+                (now_us - start_us) / 1e6
+                if start_us and now_us
+                else time.monotonic() - started
+            )
+            if elapsed < duration_seconds and time.monotonic() >= deadline:
+                raise TimeoutError(f"Hold timed out; {self._state(target)}")
+        self._held_yaw = yaw
+        if self._mode != "offboard":
             self._neutral_manual()
-            raise
+        return {
+            **self._snapshot(),
+            "maximum_drift_m": maximum_drift,
+            "duration_seconds": elapsed,
+            "wall_seconds": time.monotonic() - started,
+        }
 
+    @_neutral_on_failure
     def turn_to(
         self,
         yaw_rad: float,
@@ -1280,26 +1289,22 @@ class FlightSession:
         target = self._position_tuple()
         settled_since: float | None = None
         last_ns = self._position_received_ns
-        try:
-            while time.monotonic() < deadline:
-                self._next_position(last_ns, deadline)
-                last_ns = self._position_received_ns
-                self._control(target, yaw_rad, 0.0)
-                if abs(_wrap(yaw_rad - self._position.heading)) <= tolerance_rad:
-                    settled_since = settled_since or time.monotonic()
-                    if time.monotonic() - settled_since >= 0.5:
-                        self._held_yaw = yaw_rad
-                        if self._mode != "offboard":
-                            self._neutral_manual()
-                        return self._snapshot()
-                else:
-                    settled_since = None
-            raise TimeoutError(
-                f"Yaw did not settle before deadline; {self._state(target)}"
-            )
-        except Exception:
-            self._neutral_manual()
-            raise
+        while time.monotonic() < deadline:
+            self._next_position(last_ns, deadline)
+            last_ns = self._position_received_ns
+            self._control(target, yaw_rad, 0.0)
+            if abs(_wrap(yaw_rad - self._position.heading)) <= tolerance_rad:
+                settled_since = settled_since or time.monotonic()
+                if time.monotonic() - settled_since >= 0.5:
+                    self._held_yaw = yaw_rad
+                    if self._mode != "offboard":
+                        self._neutral_manual()
+                    return self._snapshot()
+            else:
+                settled_since = None
+        raise TimeoutError(
+            f"Yaw did not settle before deadline; {self._state(target)}"
+        )
 
     def hover(
         self, duration_seconds: float, *, timeout_seconds: float | None = None
@@ -1328,7 +1333,7 @@ class FlightSession:
     def _wait_application_offboard(self, deadline: float) -> None:
         """Wait until the application has streamed OffboardControlMode for about a second."""
 
-        stream = getattr(self, "_application_offboard", None)
+        stream = self._application_offboard
         if stream is None:
             stream = self._application_offboard = {"first": None, "last": None}
 
@@ -1431,9 +1436,9 @@ class FlightSession:
             self._wait_state(lambda status: status.nav_state == offboard, deadline, "offboard mode")
         self._mode = "offboard"
         started = time.monotonic()
-        stream = getattr(self, "_application_offboard", None)
+        stream = self._application_offboard
         priming_to_offboard = (
-            started - stream["first"] if stream and stream.get("first") is not None else None
+            started - stream["first"] if stream and stream["first"] is not None else None
         )
         entry_timestamp_us = int(getattr(self._status, "timestamp", 0) or 0)
         samples = 0
@@ -1481,12 +1486,7 @@ class FlightSession:
         if self._px4_failsafe():
             # PX4 owns the vehicle during a failsafe and refuses session control.
             return
-        if (
-            not test_owned
-            or getattr(self, "_origin", None) is None
-            or getattr(self, "_position", None) is None
-            or not self._valid_position()
-        ):
+        if not test_owned or self._origin is None or self._position is None or not self._valid_position():
             return
         x, y, z = self._position_tuple()
         if self._origin[2] - z <= self._landing_approach_m + 0.3:
@@ -1499,11 +1499,22 @@ class FlightSession:
         )
 
     def _px4_failsafe(self) -> bool:
-        status = getattr(self, "_status", None)
+        status = self._status
         return bool(
             status is not None
             and self._fresh(self._status_received_ns)
             and getattr(status, "failsafe", False)
+        )
+
+    def _landed(self) -> bool:
+        """Fresh land-detector evidence that the vehicle is on the ground."""
+
+        return self._land is not None and self._fresh(self._land_received_ns) and bool(self._land.landed)
+
+    def _disarmed(self) -> bool:
+        return (
+            self._fresh(self._status_received_ns)
+            and self._status.arming_state == self._types["status"].ARMING_STATE_DISARMED
         )
 
     def land(self, timeout_seconds: float = 45) -> dict[str, Any]:
@@ -1517,15 +1528,8 @@ class FlightSession:
         self._require_ready()
         deadline = self._deadline(timeout_seconds)
         status_type = self._types["status"]
-        if (
-            self._fresh(self._status_received_ns)
-            and self._status.arming_state == status_type.ARMING_STATE_DISARMED
-        ):
-            if (
-                self._land is not None
-                and self._fresh(self._land_received_ns)
-                and self._land.landed
-            ):
+        if self._disarmed():
+            if self._landed():
                 return {**self._snapshot(), "landed": True, "disarmed": True}
             raise RuntimeError(
                 f"PX4 is disarmed without fresh landed evidence; {self._state()}"
@@ -1548,15 +1552,10 @@ class FlightSession:
             # lost. Accept only a fresh observed transition, never the send alone.
             missing_land_ack = True
             observation_deadline = min(deadline, time.monotonic() + 5.0)
+
         def landed_or_landing(status: Any) -> bool:
-            return (
-                status.nav_state == status_type.NAVIGATION_STATE_AUTO_LAND
-                or (
-                    status.arming_state == status_type.ARMING_STATE_DISARMED
-                    and self._land is not None
-                    and self._fresh(self._land_received_ns)
-                    and self._land.landed
-                )
+            return status.nav_state == status_type.NAVIGATION_STATE_AUTO_LAND or (
+                status.arming_state == status_type.ARMING_STATE_DISARMED and self._landed()
             )
 
         try:
@@ -1569,7 +1568,7 @@ class FlightSession:
             try:
                 self._command(
                     self._types["command"].VEHICLE_CMD_DO_SET_MODE,
-                    (1.0, 4.0, 6.0),
+                    self._auto_land_mode_params,
                     deadline,
                 )
             except TimeoutError:
@@ -1578,16 +1577,7 @@ class FlightSession:
         self._mode = None
         self._stop_offboard()
         while time.monotonic() < deadline:
-            landed = (
-                self._land is not None
-                and self._fresh(self._land_received_ns)
-                and self._land.landed
-            )
-            if (
-                landed
-                and self._fresh(self._status_received_ns)
-                and self._status.arming_state == status_type.ARMING_STATE_DISARMED
-            ):
+            if self._landed() and self._disarmed():
                 self._stop_manual()
                 return {**self._snapshot(), "landed": True, "disarmed": True}
             self._spin(deadline)
@@ -1610,7 +1600,7 @@ class FlightSession:
         self._closed = True
         self._stop_offboard()
         self._stop_manual()
-        if getattr(self, "_command_publisher", None) is not None:
+        if self._command_publisher is not None:
             self.node.destroy_publisher(self._command_publisher)
             self._command_publisher = None
         for subscription in self._subscriptions:

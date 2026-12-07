@@ -15,15 +15,16 @@ Ask the user to return to the same conversation with the saved SDF path for each
 
 ## Generate and inspect
 
-Run [configure_sdf.py](../../../scripts/configure_sdf.py) on the laptop. Generation uses the Python environment of the configurator checkout at `~/Projects/agentic.worktrees/sim_gap_reduction`. If it is elsewhere, set `ATHENA_CONFIGURATOR_ROOT` to its path. Set `configurator_root` to that same checkout path and `sdf_tool` to the linked script's absolute path.
+Run [configure_sdf.py](../../../scripts/configure_sdf.py) on the laptop with the Python environment of the configurator checkout. The checkout defaults to `~/Projects/agentic.worktrees/sim_gap_reduction`; `ATHENA_CONFIGURATOR_ROOT` overrides it. Set `sdf_tool` to the linked script's absolute path.
 
 ```bash
+configurator_root="${ATHENA_CONFIGURATOR_ROOT:-$HOME/Projects/agentic.worktrees/sim_gap_reduction}"
 "$configurator_root/.venv/bin/python" "$sdf_tool" drone --output "$drone_sdf" < drone.json
 "$configurator_root/.venv/bin/python" "$sdf_tool" environment --model-sdf "$drone_sdf" --output "$world_sdf" < environment.json
 python3 "$sdf_tool" inspect-drone "$drone_sdf"
 ```
 
-For an empty configurator room, such as a plan's "empty TripleA room", use this manifest with `"environment"` set to `"tripleA"` (34 × 15.5 × 10.8 m) or `"basement"` (30 × 2.5 × 3.5 m). Do not write a room SDF by hand: the generator adds the Gazebo systems that the drone's PX4 sensors need, and without them PX4 never reports a local position.
+For an empty configurator room, such as a plan's "empty TripleA room", pass this manifest as `environment.json` with `"environment"` set to `"tripleA"` (34 × 15.5 × 10.8 m) or `"basement"` (30 × 2.5 × 3.5 m), and write the output under `agent/athena/fixtures/<scenario-id>/`. Do not write a room SDF by hand: the generator adds the Gazebo systems that the drone's PX4 sensors need, and without them PX4 never reports a local position.
 
 ```json
 {"environment": "tripleA", "pillars": {"shape": "circular", "radius_m": 0.2, "length_m": 0.4, "width_m": 0.4, "count": 0, "placement": "manual", "positions": []}, "objects": []}

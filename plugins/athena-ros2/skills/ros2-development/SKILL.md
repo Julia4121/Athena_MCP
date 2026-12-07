@@ -3,9 +3,9 @@ name: ros2-development
 description: Develop or review ROS 2 nodes, packages, interfaces, launch files, configuration, and tests. Use for ROS 2 work, not ROS 1-only projects.
 ---
 
-Pass the absolute host folder Codex launched in as `project_dir` on every Athena tool call. The container sees the selected workspace at `/home/ws`. An explicit `ATHENA_WORKSPACE` overrides the launch folder.
-
 # ROS 2 development
+
+Pass the absolute host folder Codex launched in as `project_dir` on every Athena tool call. The container sees the selected workspace at `/home/ws`. An explicit `ATHENA_WORKSPACE` overrides the launch folder.
 
 Follow the task's ROS interface and workspace conventions. Preserve specified topics, services, actions, messages, parameters, nodes, executables, language, and package layout unless the task requires otherwise.
 

@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import pytest
 
 SCENARIO = (
-    Path(__file__).resolve().parents[1]
-    / "atlas_bringup/scenarios/aaa-vicon-origin-hover-land-v1.py"
+    Path(__file__).resolve().parents[3]
+    / "examples/aaa/aaa-vicon-origin-hover-land-v1/scenario.py"
 )
 spec = importlib.util.spec_from_file_location("atlas_test_direct_offboard", SCENARIO)
 assert spec is not None and spec.loader is not None

@@ -76,3 +76,29 @@ def test_recovered_or_diagnostic_runs_do_not_count_as_passes(tmp_path: Path) -> 
     _record(run_root, "20260101T000100Z-b", fingerprint, inputs={"test_kind": "diagnostic"})
     _record(run_root, "20260101T000200Z-c", fingerprint, diagnostics=["Collision"])
     assert runner._guard_rerun_after_pass(run_root, fingerprint, None) is None
+
+
+def test_fingerprint_covers_a_package_at_the_workspace_root(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    (workspace / "demo").mkdir(parents=True)
+    (workspace / "package.xml").write_text("<package><name>demo</name></package>", encoding="utf-8")
+    (workspace / "demo" / "node.py").write_text("A = 1\n", encoding="utf-8")
+    for generated in ("build/demo/node.py", "install/x.py", "log/latest.txt", "agent/athena/x.json", ".git/HEAD"):
+        path = workspace / generated
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("generated", encoding="utf-8")
+    assert sorted(runner._code_fingerprint(workspace, [])) == ["demo/node.py", "package.xml"]
+
+
+def test_fingerprint_rehashes_only_changed_files(monkeypatch, tmp_path: Path) -> None:
+    workspace, _, argv = _workspace(tmp_path)
+    first = runner._code_fingerprint(workspace, argv)
+    hashed: list[str] = []
+    sha256 = runner._sha256
+    monkeypatch.setattr(runner, "_sha256", lambda path: hashed.append(path.name) or sha256(path))
+    assert runner._code_fingerprint(workspace, argv) == first
+    assert hashed == []
+    (workspace / "src" / "pkg" / "pkg" / "node.py").write_text("A = 22\n", encoding="utf-8")
+    changed = runner._code_fingerprint(workspace, argv)
+    assert hashed == ["node.py"]
+    assert changed["src/pkg/pkg/node.py"] != first["src/pkg/pkg/node.py"]

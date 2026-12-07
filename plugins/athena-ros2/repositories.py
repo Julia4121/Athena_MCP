@@ -6,13 +6,11 @@ import argparse
 import json
 import os
 import re
-import subprocess
-import urllib.error
 import urllib.request
 from collections import Counter
 from pathlib import Path
 
-from workspace import git_root, ros_packages
+from workspace import git, git_root, ros_packages
 
 PACKAGE_NAME = re.compile(r"[a-z][a-z0-9_]*")
 
@@ -71,7 +69,7 @@ def _token_for_owner(owner: str) -> str:
     return token
 
 
-def _create_private_repository(name: str, owner: str, token: str) -> str:
+def _create_private_repository(name: str, token: str) -> str:
     response = _github_request(
         "POST", "/user/repos", token,
         {"name": name, "private": True, "auto_init": False},
@@ -83,13 +81,11 @@ def _create_private_repository(name: str, owner: str, token: str) -> str:
 
 def _init_checkout(path: Path, remote_url: str) -> None:
     path.mkdir(parents=True, exist_ok=False)
-    for command in (
-        ["git", "init", "-b", "main", str(path)],
-        ["git", "-C", str(path), "remote", "add", "origin", remote_url],
-    ):
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
-        if result.returncode:
-            raise RuntimeError(f"Created {remote_url}, but local Git setup failed: {result.stderr.strip()}")
+    try:
+        git(path, "init", "-b", "main")
+        git(path, "remote", "add", "origin", remote_url)
+    except ValueError as exc:
+        raise RuntimeError(f"Created {remote_url}, but local Git setup failed: {exc}") from exc
 
 
 def prepare_feature(workspace: Path, package_name: str, owner: str) -> dict[str, str | bool]:
@@ -111,7 +107,7 @@ def prepare_feature(workspace: Path, package_name: str, owner: str) -> dict[str,
     if root.exists():
         raise ValueError(f"Checkout path already exists: {root}")
     token = _token_for_owner(owner)
-    url = _create_private_repository(package_name, owner, token)
+    url = _create_private_repository(package_name, token)
     _init_checkout(root, url)
     return {
         "layout": layout,

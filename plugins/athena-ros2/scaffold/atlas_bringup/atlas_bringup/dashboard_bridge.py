@@ -13,10 +13,10 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 
 from .config import (
-    DASHBOARD_BIND_HOST_DEFAULT,
-    DASHBOARD_BIND_HOST_ENVIRONMENT_VARIABLE,
-    DASHBOARD_PORT_DEFAULT,
-    DASHBOARD_PORT_ENVIRONMENT_VARIABLE,
+    BRIDGE_BIND_HOST_DEFAULT,
+    BRIDGE_BIND_HOST_ENVIRONMENT_VARIABLE,
+    BRIDGE_PORT_DEFAULT,
+    BRIDGE_PORT_ENVIRONMENT_VARIABLE,
     DASHBOARD_POSE_TOPIC_DEFAULT,
     DASHBOARD_PROGRESS_TOPIC,
     DASHBOARD_ROOM,
@@ -39,14 +39,14 @@ class DashboardBridgeNode(Node):
         pose_topic = str(self.get_parameter("pose_topic").value)
         control_topic = str(self.get_parameter("vehicle_control_mode_topic").value)
         bind_host = os.getenv(
-            DASHBOARD_BIND_HOST_ENVIRONMENT_VARIABLE,
-            DASHBOARD_BIND_HOST_DEFAULT,
+            BRIDGE_BIND_HOST_ENVIRONMENT_VARIABLE,
+            BRIDGE_BIND_HOST_DEFAULT,
         )
         try:
             bind_port = int(
                 os.getenv(
-                    DASHBOARD_PORT_ENVIRONMENT_VARIABLE,
-                    str(DASHBOARD_PORT_DEFAULT),
+                    BRIDGE_PORT_ENVIRONMENT_VARIABLE,
+                    str(BRIDGE_PORT_DEFAULT),
                 )
             )
         except ValueError as exc:
@@ -108,9 +108,7 @@ class DashboardBridgeNode(Node):
             mode = "Position"
         else:
             mode = "Manual"
-        self.dashboard_state.update_status(
-            bool(message.flag_armed), None, mode,
-        )
+        self.dashboard_state.update_status(bool(message.flag_armed), mode)
 
     def _progress_callback(self, message: String) -> None:
         try:

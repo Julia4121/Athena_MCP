@@ -10,7 +10,6 @@ import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import time
 import uuid
@@ -20,14 +19,16 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 
+from processes import stop_group, stop_groups, tail
 from simulation import config
-from workspace import colcon_sources, ros_packages
 from simulation.evidence import (
     contact_topics,
     list_topics_with_status,
     select_topics,
     wait_for_recording,
 )
+from simulation.sdf import write_sdf
+from workspace import colcon_sources, git, ros_packages
 
 SIMULATION_LOCK_PATH = Path("/tmp/athena-ros2-simulation.lock")
 BUNDLED_SCAFFOLD = config.PLUGIN_ROOT / "scaffold" / "sim_bringup"
@@ -89,14 +90,21 @@ def _validate_application_launch(
         raise ValueError(f"Application launch file is not installed: {launch_file}")
 
 
+def _join_paths(*values: str | Path | None) -> str:
+    """Join search paths in order, dropping empty and repeated entries."""
+
+    parts: list[str] = []
+    for value in values:
+        for part in str(value or "").split(os.pathsep):
+            if part and part not in parts:
+                parts.append(part)
+    return os.pathsep.join(parts)
+
+
 def _with_bundled_models(value: str | None) -> str:
     """Append the bundled model roots to a resource path, keeping existing entries first."""
 
-    parts = [part for part in (value or "").split(os.pathsep) if part]
-    for root in (str(config.MODEL_ROOT), str(config.ENVIRONMENT_MODELS)):
-        if root not in parts:
-            parts.append(root)
-    return os.pathsep.join(parts)
+    return _join_paths(value, config.MODEL_ROOT, config.ENVIRONMENT_MODELS)
 
 
 def ros_runtime_environment() -> dict[str, str]:
@@ -122,19 +130,22 @@ def ros_runtime_environment() -> dict[str, str]:
 
 def _ros_setup_files(workspace: Path) -> list[Path]:
     files = [Path("/opt/ros/jazzy/setup.bash")]
-    if underlay := os.environ.get("SIM_EVAL_PX4_MSGS_SETUP"):
-        files.append(Path(underlay))
     if (workspace / "install/setup.bash").is_file():
         files.append(workspace / "install/setup.bash")
     return files
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _write_json(path: Path, value: object) -> None:
+    """Replace a JSON file in one step, so readers never see a partial document."""
+
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}")
+    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(path)
 
 
 def _read_status(path: Path) -> dict[str, object]:
@@ -145,43 +156,20 @@ def _read_status(path: Path) -> dict[str, object]:
     return value if isinstance(value, dict) else {}
 
 
-def _pid_active(pid: int) -> bool:
-    try:
-        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except (FileNotFoundError, ProcessLookupError):
-        return False
-    state = raw.rsplit(")", 1)[1].strip().split()[0]
-    return state != "Z"
-
-
 def _cleanup_bringup_children(status_path: Path) -> dict[str, bool]:
     """Stop child process groups even when ros2 launch exits before its node."""
 
     status = _read_status(status_path)
     pids: dict[str, int] = {}
-    supervisor_pid = status.get("supervisor_pid")
-    if isinstance(supervisor_pid, int):
-        pids["supervisor"] = supervisor_pid
+    if isinstance(status.get("supervisor_pid"), int):
+        pids["supervisor"] = status["supervisor_pid"]
     children = status.get("processes", {})
     if isinstance(children, dict):
-        for name, value in children.items():
-            if isinstance(value, dict) and isinstance(value.get("pid"), int):
-                pids[str(name)] = value["pid"]
-    for pid in pids.values():
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and any(_pid_active(pid) for pid in pids.values()):
-        time.sleep(0.1)
-    for pid in pids.values():
-        if _pid_active(pid):
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-    return {name: _pid_active(pid) for name, pid in pids.items()}
+        pids.update({
+            str(name): value["pid"] for name, value in children.items()
+            if isinstance(value, dict) and isinstance(value.get("pid"), int)
+        })
+    return stop_groups(pids)
 
 
 def _source_env(setup_files: list[Path], inherited: dict[str, str]) -> dict[str, str]:
@@ -222,25 +210,6 @@ def _start(command: list[str], *, env: dict[str, str], cwd: Path, log_path: Path
     return process, log
 
 
-def _stop(process: subprocess.Popen[bytes] | None, *, grace: float = config.SHUTDOWN_GRACE_SECONDS) -> int | None:
-    if process is None:
-        return None
-    # The group can outlive its leader (for example, a crashed launch process).
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
-        process.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=3)
-    return process.returncode
-
-
 def _effective_drone_sdf(drone: Path, world: Path, run_dir: Path) -> tuple[Path, bool]:
     """Avoid loading the Gazebo Sensors system twice for configurator SDFs."""
 
@@ -262,10 +231,7 @@ def _effective_drone_sdf(drone: Path, world: Path, run_dir: Path) -> tuple[Path,
     for plugin in duplicate_plugins:
         model.remove(plugin)
     effective = run_dir / "effective_drone.sdf"
-    ET.indent(tree, space="  ")
-    tree.write(effective, encoding="utf-8", xml_declaration=True)
-    with effective.open("ab") as stream:
-        stream.write(b"\n")
+    write_sdf(tree, effective)
     return effective, True
 
 
@@ -318,11 +284,8 @@ def _nonvisual_sdfs(drone: Path, world: Path, run_dir: Path) -> tuple[Path, Path
         raise RuntimeError("Nonvisual SDF preparation changed flight sensors or collision geometry.")
     effective_drone = run_dir / "nonvisual_drone.sdf"
     effective_world = run_dir / "nonvisual_world.sdf"
-    for tree, destination in ((drone_tree, effective_drone), (world_tree, effective_world)):
-        ET.indent(tree, space="  ")
-        tree.write(destination, encoding="utf-8", xml_declaration=True)
-        with destination.open("ab") as stream:
-            stream.write(b"\n")
+    write_sdf(drone_tree, effective_drone)
+    write_sdf(world_tree, effective_world)
     written_drone = ET.parse(effective_drone).getroot()
     written_world = ET.parse(effective_world).getroot()
     if (
@@ -338,8 +301,6 @@ def _nonvisual_sdfs(drone: Path, world: Path, run_dir: Path) -> tuple[Path, Path
 
 
 def _resolve_drone_sdf(drone_model: config.DroneModel, drone_sdf: str | None) -> Path:
-    if drone_model not in ("x500", "dev_drone"):
-        raise ValueError(f"Unsupported drone_model {drone_model!r}. Choose 'x500' or 'dev_drone'.")
     if drone_sdf:
         return Path(drone_sdf).expanduser().resolve()
     if drone_model == "dev_drone":
@@ -347,9 +308,7 @@ def _resolve_drone_sdf(drone_model: config.DroneModel, drone_sdf: str | None) ->
     raise ValueError("drone_sdf is required for the X500-compatible model.")
 
 
-def _preflight(workspace: Path, drone: Path, world: Path, timeout_seconds: int) -> None:
-    if not workspace.is_dir():
-        raise ValueError("The ROS workspace must exist.")
+def _preflight(drone: Path, world: Path, timeout_seconds: int) -> None:
     if not drone.is_file() or not world.is_file():
         raise ValueError("The selected drone SDF and world_sdf must be existing files in this container.")
     if not 1 <= timeout_seconds <= config.MAX_TEST_TIMEOUT_SECONDS:
@@ -396,29 +355,73 @@ def _preflight(workspace: Path, drone: Path, world: Path, timeout_seconds: int) 
 
 
 CODE_FINGERPRINT_FILE = "code_fingerprint.json"
+FINGERPRINT_CACHE_FILE = "fingerprint_cache.json"
 _FINGERPRINT_SKIP_PARTS = {"vendor", "__pycache__", "build", "install", "log"}
+SCENARIO_COMPLETE = (
+    "The scenario is complete: report the passing run's evidence, keep the code that passed, "
+    "and list further changes as follow-ups."
+)
+RERUN_RULE = (
+    "Another full flight needs rerun_after_pass_reason naming a plan requirement that the "
+    "passing run misses."
+)
+
+
+def _source_files(workspace: Path):
+    """Yield the workspace's own source files: src, plus the root when it is a ROS package."""
+
+    top = workspace if (workspace / "package.xml").is_file() else workspace / "src"
+    for directory, names, files in os.walk(top):
+        current = Path(directory)
+        names[:] = [
+            name for name in names
+            if not name.startswith(".") and name not in _FINGERPRINT_SKIP_PARTS
+            and not (current == workspace and name == "agent")
+        ]
+        for name in files:
+            if not name.startswith(".") and name not in _FINGERPRINT_SKIP_PARTS:
+                yield current / name
 
 
 def _code_fingerprint(workspace: Path, test_argv: list[str] | None) -> dict[str, str]:
-    """Hash the workspace sources and the test files named in test_argv."""
+    """Hash the workspace sources and the test files named in test_argv.
 
-    paths: set[Path] = set()
-    source = workspace / "src"
-    if source.is_dir():
-        for path in source.rglob("*"):
-            parts = path.relative_to(source).parts
-            if path.is_file() and not any(
-                part.startswith(".") or part in _FINGERPRINT_SKIP_PARTS for part in parts
-            ):
-                paths.add(path)
+    A file whose size and timestamps match the cache from an earlier run keeps
+    its cached hash, so an unchanged workspace is not read again.
+    """
+
+    paths = set(_source_files(workspace))
     for argument in test_argv or []:
         candidate = Path(argument)
         if candidate.is_absolute() and candidate.is_file() and candidate.is_relative_to(workspace):
             paths.add(candidate)
-    return {
-        str(path.relative_to(workspace)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(paths)
-    }
+    cache_path = workspace / "agent" / "athena" / "simulation" / FINGERPRINT_CACHE_FILE
+    try:
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cache = {}
+    if not isinstance(cache, dict):
+        cache = {}
+    fingerprint: dict[str, str] = {}
+    entries: dict[str, list] = {}
+    for path in sorted(paths):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        name = str(path.relative_to(workspace))
+        key = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+        cached = cache.get(name)
+        digest = cached[3] if isinstance(cached, list) and len(cached) == 4 and cached[:3] == key else _sha256(path)
+        fingerprint[name] = digest
+        entries[name] = [*key, digest]
+    if entries != cache:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_json(cache_path, entries)
+        except OSError:
+            pass  # The cache only saves time.
+    return fingerprint
 
 
 def _flight_passed(result: dict) -> bool:
@@ -467,9 +470,7 @@ def _guard_rerun_after_pass(
             detail = "Files changed since that pass: " + ", ".join(changed[:12])
         raise ValueError(
             f"Flight run {previous_dir.name} already passed every test assertion. {detail}. "
-            "The scenario is complete: report that run's evidence and keep the code that passed, "
-            "and list further changes as follow-ups. Rerun only if that passing run misses a plan "
-            "requirement; then pass rerun_after_pass_reason naming the requirement."
+            f"{SCENARIO_COMPLETE} {RERUN_RULE}"
         )
     return {"previous_pass": previous_dir.name, "reason": reason.strip(), "changed_files": changed}
 
@@ -484,18 +485,6 @@ def _validate_px4_parameters(values: dict[str, int | float] | None) -> dict[str,
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError(f"PX4 parameter {name} needs a finite numeric value.")
     return parameters
-
-
-def _result_path(run_dir: Path) -> Path:
-    return run_dir / "result.json"
-
-
-def _log_tail(path: Path, limit: int = 1500) -> str:
-    if not path.is_file():
-        return ""
-    with path.open("rb") as stream:
-        stream.seek(max(0, path.stat().st_size - limit))
-        return stream.read().decode("utf-8", errors="replace").strip()
 
 
 _FAILSAFE_FLAG_LOOKBACK_NS = 5_000_000_000
@@ -552,12 +541,25 @@ def _scenario_steps(events_path: Path) -> list[dict[str, object]]:
     return steps[-MAX_SCENARIO_STEPS:]
 
 
+def _gear_collisions(drone_model: str | None) -> set[str]:
+    if drone_model == "dev_drone":
+        return {"foot_0", "foot_1", "foot_2", "foot_3"}
+    return {"base_link_collision_3", "base_link_collision_4"}
+
+
 def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict[str, object]) -> None:
     """Summarize a finalized bag without hiding a report failure from the caller."""
 
     report_path = run_dir / "flight_report.json"
+    inputs = result.get("inputs") or {}
     command = ["python3", str(BUNDLED_SCAFFOLD / "sim_bringup" / "flight_report.py"), str(run_dir),
                "--output", str(report_path)]
+    spawn_yaw = (inputs.get("spawn_pose") or {}).get("yaw_rad")
+    if spawn_yaw is not None:
+        command.append(f"--spawn-yaw={float(spawn_yaw)!r}")
+    for option, key in (("--run-id", "run_id"), ("--last-phase", "last_phase")):
+        if result.get(key):
+            command.append(f"{option}={result[key]}")
     events_path = run_dir / "scenario_events.jsonl"
     if events_path.is_file():
         command.extend(["--events", str(events_path)])
@@ -574,40 +576,34 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
             "final_nav_state", "final_arming_state", "final_landed",
             "airborne_observed", "ended_landed_and_disarmed",
         )}
-        summary["contact_count"] = len(report.get("contacts", []))
-        gear_collisions = (
-            {"foot_0", "foot_1", "foot_2", "foot_3"}
-            if result.get("inputs", {}).get("drone_model") == "dev_drone"
-            else {"base_link_collision_3", "base_link_collision_4"}
-        )
-        gear_floor_speeds = []
-        for contact in report.get("contacts", []):
+        contacts = report.get("contacts", [])
+        summary["contact_count"] = len(contacts)
+        gear_collisions = _gear_collisions(inputs.get("drone_model"))
+        gear_floor_speeds: list[float] = []
+        unexpected: list[str] = []
+        for contact in contacts:
             pair = (contact.get("collision_a", ""), contact.get("collision_b", ""))
-            if not (any("floor_collision" in name for name in pair)
+            context = contact.get("time_context") or {}
+            if (any("floor_collision" in name for name in pair)
                     and any(name.rsplit("::", 1)[-1] in gear_collisions for name in pair)):
-                continue
-            position = (contact.get("time_context") or {}).get("position_at_start") or {}
-            speed = position.get("speed_m_s")
-            if isinstance(speed, (int, float)) and math.isfinite(speed):
-                gear_floor_speeds.append(float(speed))
-        unexpected = []
-        for contact in report.get("contacts", []):
-            pair = (contact.get("collision_a", ""), contact.get("collision_b", ""))
-            if not (any("floor_collision" in name for name in pair)
-                    and any(name.rsplit("::", 1)[-1] in gear_collisions for name in pair)):
-                start = (contact.get("time_context") or {}).get("start_seconds_from_bag_start")
+                speed = (context.get("position_at_start") or {}).get("speed_m_s")
+                if isinstance(speed, (int, float)) and math.isfinite(speed):
+                    gear_floor_speeds.append(float(speed))
+            else:
+                start = context.get("start_seconds_from_bag_start")
                 unexpected.append(f"{pair[0]} with {pair[1]}" + (
                     f" from {start:.1f} s" if isinstance(start, (int, float)) else ""
                 ))
         summary["unexpected_contacts"] = unexpected
-        if unexpected and result.get("inputs", {}).get("test_kind") == "flight":
+        flight = inputs.get("test_kind") == "flight"
+        if unexpected and flight:
             result["diagnostics"].append(
                 "Collision: contacts other than landing gear on the floor were recorded: "
                 + "; ".join(unexpected[:5])
             )
         failsafe = _armed_failsafe(report)
         summary["armed_failsafe"] = failsafe
-        if failsafe and result.get("inputs", {}).get("test_kind") == "flight":
+        if failsafe and flight:
             result["diagnostics"].append(
                 f"Failsafe: PX4 entered a failsafe while armed {failsafe['seconds_after_arming']:.1f} s "
                 f"after arming ({' -> '.join(failsafe['nav_states'])}); flags that tripped: "
@@ -688,31 +684,18 @@ def _source_revision(workspace: Path, source_repository_path: str | None) -> dic
     source = Path(source_repository_path).expanduser().resolve()
     if not source.is_dir() or not (source == workspace or source.is_relative_to(workspace / "src")):
         raise ValueError("source_repository_path must be the workspace or a checkout under workspace/src")
-    root = subprocess.run(
-        ["git", "-C", str(source), "rev-parse", "--show-toplevel"],
-        capture_output=True, text=True, check=False,
-    )
-    if root.returncode or Path(root.stdout.strip()).resolve() != source:
+    root = git(source, "rev-parse", "--show-toplevel", required=False)
+    if root is None or Path(root).resolve() != source:
         raise ValueError("source_repository_path must name the root of its Git checkout")
-    sha = subprocess.run(
-        ["git", "-C", str(source), "rev-parse", "HEAD"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    status = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(source), "status", "--porcelain=v1", "--untracked-files=all"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip()
-    return {"repository_path": str(source), "sha": sha, "dirty": bool(status)}
+    status = git(source, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")
+    return {"repository_path": str(source), "sha": git(source, "rev-parse", "HEAD"), "dirty": bool(status)}
 
 
 def _require_application_in_source(source_repository_path: str, package: str) -> None:
     source = Path(source_repository_path).expanduser().resolve()
     # Check the feature's files. A dependency checkout or staged harness can sit inside the workspace Git root.
-    files = subprocess.run(
-        ["git", "-C", str(source), "ls-files", "--cached", "--others", "--exclude-standard", "-z",
-         "--", "package.xml", ":(glob)**/package.xml"],
-        capture_output=True, text=True, check=True,
-    ).stdout
+    files = git(source, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
+                "--", "package.xml", ":(glob)**/package.xml")
     for name in filter(None, files.split("\0")):
         manifest = source / name
         if not manifest.is_file() or not manifest.resolve().is_relative_to(source):
@@ -722,8 +705,350 @@ def _require_application_in_source(source_repository_path: str, package: str) ->
     raise ValueError(f"The application package {package} is not in {source}")
 
 
+def _scaffold_digest(ros_distro: str) -> str:
+    digest = hashlib.sha256(ros_distro.encode() + b"\0")
+    for path in sorted(BUNDLED_SCAFFOLD.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+            digest.update(str(path.relative_to(BUNDLED_SCAFFOLD)).encode() + b"\0" + _sha256(path).encode())
+    return digest.hexdigest()[:16]
+
+
+class _Run:
+    """One simulation run: its result document, started processes, open logs, and phase timing."""
+
+    def __init__(self, workspace: Path, run_dir: Path, result: dict) -> None:
+        self.workspace = workspace
+        self.run_dir = run_dir
+        self.result = result
+        self.status_path = run_dir / "startup_status.json"
+        self.processes: dict[str, subprocess.Popen[bytes]] = {}
+        self.logs: list = []
+        self.env: dict[str, str] | None = None
+        self._phase_started = time.monotonic()
+
+    def close_phase(self) -> None:
+        now = time.monotonic()
+        self.result["phase_seconds"][self.result["last_phase"]] = round(now - self._phase_started, 3)
+        self._phase_started = now
+
+    def enter_phase(self, name: str) -> None:
+        self.close_phase()
+        self.result["last_phase"] = name
+
+    def start(self, name: str, command: list[str]) -> subprocess.Popen[bytes]:
+        """Start a process in its own group, logging to <name>.log in the run directory."""
+
+        log_path = self.run_dir / f"{name}.log"
+        process, log = _start(command, env=self.env, cwd=self.workspace, log_path=log_path)
+        self.processes[name] = process
+        self.logs.append(log)
+        self.result["artifacts"][f"{name}_log"] = str(log_path)
+        return process
+
+
+def _check_inputs(
+    workspace: Path, drone_model: config.DroneModel, drone_sdf: str | None, world: Path,
+    test_argv: list[str] | None, timeout_seconds: int, record_topics: list[str] | None,
+    px4_parameters: dict[str, int | float] | None, headed: bool,
+) -> tuple[Path, dict[str, int | float]]:
+    """Reject unusable inputs before anything starts; return the drone SDF and PX4 parameters."""
+
+    if not test_argv or any(not isinstance(part, str) or not part for part in test_argv):
+        raise ValueError("test_argv must be a non-empty list of command arguments.")
+    _require_executable(test_argv[0], workspace)
+    if headed and not os.environ.get("DISPLAY"):
+        raise ValueError("headed=True needs a desktop display; the Athena container has no DISPLAY.")
+    if record_topics and any(not topic.startswith("/") for topic in record_topics):
+        raise ValueError("record_topics must contain absolute ROS topic names.")
+    drone = _resolve_drone_sdf(drone_model, drone_sdf)
+    parameters = _validate_px4_parameters(px4_parameters)
+    if drone_model == "dev_drone":
+        parameters = {**config.DEV_DRONE_PX4_PARAMETERS, **parameters}
+    _preflight(drone, world, timeout_seconds)
+    return drone, parameters
+
+
+def _acquire_simulation_lock():
+    # PX4, XRCE, and the Gazebo service names are shared across workspaces.
+    lock = SIMULATION_LOCK_PATH.open("w")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        lock.close()
+        raise RuntimeError("Another Athena simulation run is active in this container.") from exc
+    return lock
+
+
+def _prepare_sdfs(run: _Run, drone: Path, world: Path, disable_rendering_sensors: bool) -> tuple[Path, Path]:
+    prepared_drone, effective_world = (
+        _nonvisual_sdfs(drone, world, run.run_dir) if disable_rendering_sensors else (drone, world)
+    )
+    effective_drone, normalized = _effective_drone_sdf(prepared_drone, effective_world, run.run_dir)
+    run.result["preparation"] = {
+        "effective_drone_sdf": str(effective_drone),
+        "effective_world_sdf": str(effective_world),
+        "disable_rendering_sensors": disable_rendering_sensors,
+        "removed_duplicate_sensors_plugin": normalized,
+    }
+    if normalized or disable_rendering_sensors:
+        run.result["artifacts"]["effective_drone_sdf"] = str(effective_drone)
+    if disable_rendering_sensors:
+        run.result["artifacts"]["effective_world_sdf"] = str(effective_world)
+    return effective_drone, effective_world
+
+
+def _build_application(run: _Run, application_launch: ApplicationLaunch | None) -> dict[str, str]:
+    """Build the application and px4_msgs when present; return the sourced ROS environment."""
+
+    workspace = run.workspace
+    base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
+    packages = [application_launch.package] if application_launch else []
+    if "px4_msgs" not in packages and any(package.findtext("name") == "px4_msgs" for _, package in ros_packages(workspace)):
+        packages.append("px4_msgs")
+    if packages:
+        run.enter_phase("application_build")
+        built = subprocess.run(
+            [
+                "colcon", "--log-base", str(run.run_dir / "application_colcon_logs"),
+                "build", *colcon_sources(workspace), "--packages-up-to", *packages,
+            ],
+            cwd=workspace, env=base_env, capture_output=True, text=True,
+            timeout=600, check=False,
+        )
+        log = run.run_dir / "application_build.log"
+        log.write_text(built.stdout + built.stderr, encoding="utf-8")
+        run.result["artifacts"]["application_build_log"] = str(log)
+        if built.returncode:
+            raise RuntimeError(f"Application colcon build exited {built.returncode}; see application_build.log.")
+        base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
+    px4_msgs = subprocess.run(
+        ["ros2", "pkg", "prefix", "px4_msgs"], env=base_env,
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    if px4_msgs.returncode:
+        raise RuntimeError("px4_msgs is unavailable in the ROS workspace; build it with colcon before running a PX4 test.")
+    if application_launch is not None:
+        run.enter_phase("application_preflight")
+        _validate_application_launch(application_launch, workspace, base_env)
+    return base_env
+
+
+def _scaffold_install(run: _Run, base_env: dict[str, str]) -> Path:
+    """Build the bundled sim_bringup once per scaffold revision and reuse that install."""
+
+    run.enter_phase("scaffold_build")
+    root = run.workspace / "agent" / "athena" / "sim_bringup" / _scaffold_digest(base_env.get("ROS_DISTRO", ""))
+    install = root / "install"
+    run.result["artifacts"]["scaffold_install"] = str(install)
+    complete = root / "complete"
+    if complete.is_file():
+        return install
+    shutil.rmtree(root, ignore_errors=True)
+    shutil.copytree(BUNDLED_SCAFFOLD, root / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    built = subprocess.run(
+        [
+            "colcon", "--log-base", str(root / "log"),
+            "build", "--base-paths", str(root / "src"),
+            "--build-base", str(root / "build"), "--install-base", str(install),
+            "--packages-select", "sim_bringup",
+        ],
+        cwd=root, env=base_env, capture_output=True, text=True, timeout=180, check=False,
+    )
+    log = run.run_dir / "scaffold_build.log"
+    log.write_text(built.stdout + built.stderr, encoding="utf-8")
+    run.result["artifacts"]["scaffold_build_log"] = str(log)
+    if built.returncode:
+        raise RuntimeError(f"sim_bringup colcon build exited {built.returncode}; see scaffold_build.log.")
+    complete.touch()
+    return install
+
+
+def _run_environment(run: _Run, base_env: dict[str, str], scaffold: Path, drone: Path, world: Path) -> dict[str, str]:
+    environment = _source_env([*_ros_setup_files(run.workspace), scaffold / "setup.bash"], base_env)
+    # The bundled models come first, then the selected drone's and world's own model folders.
+    resource_roots = (config.MODEL_ROOT, config.ENVIRONMENT_MODELS, drone.parent.parent, drone.parent, world.parent)
+    for variable in ("GZ_SIM_RESOURCE_PATH", "SDF_PATH"):
+        environment[variable] = _join_paths(*resource_roots, environment.get(variable))
+    environment["GZ_PARTITION"] = "athena_" + run.result["run_id"].replace("-", "_")
+    environment["ATHENA_SIMULATION_RUN_DIR"] = str(run.run_dir)
+    if not Path("/dev/dri").exists():
+        environment.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+    return environment
+
+
+def _start_bringup(
+    run: _Run, drone: Path, world: Path, spawn_pose: SpawnPose,
+    parameters: dict[str, int | float], headed: bool,
+) -> None:
+    run.enter_phase("bringup")
+    result = run.result
+    bringup = run.start("bringup", [
+        "ros2", "launch", "sim_bringup", "simulation.launch.py",
+        f"world_sdf:={world}", f"drone_sdf:={drone}",
+        f"spawn_x:={spawn_pose.x_m}", f"spawn_y:={spawn_pose.y_m}",
+        f"spawn_z:={spawn_pose.z_m}", f"spawn_yaw:={spawn_pose.yaw_rad}",
+        f"log_dir:={run.run_dir / 'process_logs'}", f"status_file:={run.status_path}",
+        f"px4_parameters:={json.dumps(parameters, separators=(',', ':'))}",
+    ])
+    result["artifacts"]["process_logs"] = str(run.run_dir / "process_logs")
+    result["artifacts"]["startup_status"] = str(run.status_path)
+    deadline = time.monotonic() + config.STARTUP_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        status = _read_status(run.status_path)
+        result["readiness"] = status.get("readiness", {})
+        result["readiness_details"] = status.get("readiness_details", {})
+        if status.get("phase") == "ready":
+            break
+        if status.get("error") or bringup.poll() is not None:
+            if str(status.get("error", "")).startswith("TimeoutError:"):
+                result["timed_out"] = True
+                result["timeout_phase"] = "bringup"
+            raise RuntimeError("sim_bringup stopped before readiness: " + str(status.get("error") or bringup.returncode))
+        time.sleep(0.5)
+    else:
+        result["timed_out"] = True
+        result["timeout_phase"] = "bringup"
+        raise TimeoutError("sim_bringup did not become ready before the startup deadline.")
+    if headed:
+        # The bringup runs a headless server; attach a GUI client in the same
+        # Gazebo partition. Finalization stops it with the other processes.
+        run.start("gazebo_gui", ["gz", "sim", "-g"])
+
+
+def _start_recording(run: _Run, drone: Path, record_topics: list[str] | None) -> None:
+    run.enter_phase("evidence_recording")
+    result = run.result
+    available = list_topics_with_status(run.env)
+    contacts = contact_topics(drone)
+    topics, missing = select_topics(available, record_topics or [])
+    result["recording"] = {"ready": False, "topics": topics, "not_discovered_at_start": missing}
+    status_topic = next((topic for topic in topics if topic.startswith("/fmu/out/vehicle_status")), None)
+    if status_topic is None:
+        raise RuntimeError("PX4 vehicle status topic is unavailable for recorder readiness.")
+    bag = run.start("bag", ["ros2", "bag", "record", "--storage", "mcap", "-o", str(run.run_dir / "bag"), "--topics", *topics])
+    result["artifacts"]["bag"] = str(run.run_dir / "bag")
+    if not wait_for_recording(bag, status_topic, run.env):
+        raise RuntimeError("Rosbag did not subscribe to PX4 vehicle status; see bag.log.")
+    result["recording"]["ready"] = True
+    if not contacts:
+        return
+    ready = run.run_dir / "contact_monitor_ready.json"
+    monitor = run.start("contact_monitor", [
+        "ros2", "run", "sim_bringup", "contact_monitor", "--output", str(run.run_dir / "contacts.jsonl"),
+        "--ready-file", str(ready), *[part for topic in contacts for part in ("--topic", topic)],
+    ])
+    result["artifacts"]["contacts"] = str(run.run_dir / "contacts.jsonl")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not ready.is_file() and monitor.poll() is None:
+        time.sleep(0.25)
+    if not ready.is_file():
+        raise RuntimeError("Contact monitor did not become ready; see contact_monitor.log.")
+
+
+def _start_application(run: _Run, application_launch: ApplicationLaunch) -> None:
+    run.enter_phase("application_launch")
+    application = run.start("application", [
+        "ros2", "launch", application_launch.package, application_launch.file,
+        *[f"{key}:={value}" for key, value in application_launch.arguments.items()],
+    ])
+    time.sleep(1)
+    if application.poll() is not None:
+        raise RuntimeError(f"Application launch exited before the test started ({application.returncode}).")
+
+
+def _run_test_command(run: _Run, test_argv: list[str], timeout_seconds: int) -> None:
+    run.enter_phase("test")
+    result = run.result
+    test = run.start("test", test_argv)
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        test_code = test.poll()
+        if test_code is not None:
+            result["test_exit_code"] = test_code
+            run.enter_phase("test_finished")
+            return
+        for name in ("bringup", "application"):
+            if name in run.processes and (code := run.processes[name].poll()) is not None:
+                raise RuntimeError(f"{name} exited while the test was running ({code}).")
+        if time.monotonic() >= deadline:
+            result["timed_out"] = True
+            result["timeout_phase"] = "test"
+            result["diagnostics"].append(f"Test command exceeded {timeout_seconds} seconds.")
+            return
+        time.sleep(0.25)
+
+
+def _stop_processes(run: _Run, test_kind: config.TestKind) -> None:
+    result = run.result
+    result["process_exit_codes"] = {name: process.poll() for name, process in run.processes.items()}
+    cleanup_codes = {}
+    if result["recording"]["ready"]:
+        # Quiesce the controllers before checking PX4, with SITL and the bag still active.
+        for name in ("test", "application"):
+            if name in run.processes:
+                cleanup_codes[name] = stop_group(run.processes[name], grace=config.SHUTDOWN_GRACE_SECONDS)
+        result["flight_completion"] = (
+            _observe_flight_end(run.run_dir, run.env, recover=test_kind == "flight")
+            if test_kind != "diagnostic" else {}
+        )
+    for name, process in reversed(list(run.processes.items())):
+        if name not in cleanup_codes:
+            cleanup_codes[name] = stop_group(process, grace=config.SHUTDOWN_GRACE_SECONDS)
+    result["cleanup_exit_codes"] = dict(reversed(list(cleanup_codes.items())))
+    remaining = _cleanup_bringup_children(run.status_path)
+    result["cleanup_remaining_processes"] = remaining
+    if any(remaining.values()):
+        result["diagnostics"].append("Some bringup processes remained after cleanup; inspect cleanup_remaining_processes.")
+    for log in run.logs:
+        log.close()
+
+
+def _finalize(run: _Run, test_kind: config.TestKind, source_repository_path: str | None) -> None:
+    """Stop everything, check the evidence, and write result.json once."""
+
+    run.close_phase()
+    started = time.monotonic()
+    result = run.result
+    _stop_processes(run, test_kind)
+    result["recording"]["metadata_written"] = (run.run_dir / "bag" / "metadata.yaml").is_file()
+    if result["recording"]["ready"] and not result["recording"]["metadata_written"]:
+        result["diagnostics"].append("Rosbag did not write metadata.yaml; inspect bag.log.")
+    final_status = _read_status(run.status_path)
+    if final_status:
+        result["readiness"] = final_status.get("readiness", result["readiness"])
+        result["readiness_details"] = final_status.get("readiness_details", result.get("readiness_details", {}))
+        result["bringup_status"] = final_status
+    if source_repository_path is not None:
+        try:
+            result["source_revision_end"] = _source_revision(run.workspace, source_repository_path)
+            if result["source_revision_end"] != result.get("source_revision"):
+                result["diagnostics"].append("The source checkout changed during simulation.")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result["diagnostics"].append(f"Could not verify source checkout after simulation: {exc}")
+    if result["recording"]["metadata_written"] and run.env is not None:
+        _generate_flight_report(run.run_dir, run.env, result)
+    if "flight_completion" in result:
+        _verify_flight_completion(result)
+    if _flight_passed(result):
+        result["next_step"] = (
+            f"This flight passed every test assertion. {SCENARIO_COMPLETE} Do not edit the "
+            f"application, test, package files, or docs. {RERUN_RULE}"
+        )
+    if result["diagnostics"] or result["test_exit_code"] not in (None, 0):
+        result["failure_summary"] = {
+            "phase": result["last_phase"],
+            "reason": (
+                f"Test exited {result['test_exit_code']}"
+                if result["test_exit_code"] not in (None, 0) else result["diagnostics"][0]
+            ),
+            "test_log_tail": tail(run.run_dir / "test.log", 1500).strip(),
+        }
+    result["phase_seconds"]["finalization"] = round(time.monotonic() - started, 3)
+    _write_json(run.run_dir / "result.json", result)
+
+
 def run_test(
-    workspace_path: str,
+    workspace_path: str | Path,
     drone_sdf: str | None,
     world_sdf: str,
     spawn_pose: SpawnPose,
@@ -745,7 +1070,7 @@ def run_test(
     workspace = Path(workspace_path).expanduser().resolve()
     world = Path(world_sdf).expanduser().resolve()
     if not workspace.is_dir():
-        raise ValueError("workspace_path must be an existing directory in this container.")
+        raise ValueError("The ROS workspace must be an existing directory in this container.")
     run_root = workspace / "agent" / "athena" / "simulation"
     run_root.mkdir(parents=True, exist_ok=True)
     fingerprint = _code_fingerprint(workspace, test_argv)
@@ -756,9 +1081,7 @@ def run_test(
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     run_dir = run_root / run_id
     run_dir.mkdir()
-    (run_dir / CODE_FINGERPRINT_FILE).write_text(
-        json.dumps(fingerprint, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    _write_json(run_dir / CODE_FINGERPRINT_FILE, fingerprint)
     result: dict[str, object] = {
         "run_id": run_id,
         "artifact_dir": str(run_dir),
@@ -771,64 +1094,22 @@ def run_test(
         "timeout_phase": None,
         "diagnostics": [],
         "recording": {"ready": False, "topics": [], "not_discovered_at_start": []},
-        "artifacts": {"result": str(_result_path(run_dir))},
+        "artifacts": {"result": str(run_dir / "result.json")},
     }
     if rerun is not None:
         result["rerun_after_pass"] = rerun
-    processes: dict[str, subprocess.Popen[bytes]] = {}
-    logs: list[object] = []
+    run = _Run(workspace, run_dir, result)
     lock = None
-    phase_started = time.monotonic()
-
-    def enter_phase(name: str) -> None:
-        nonlocal phase_started
-        now = time.monotonic()
-        result["phase_seconds"][result["last_phase"]] = round(now - phase_started, 3)
-        result["last_phase"] = name
-        phase_started = now
-
-    startup_status_path = run_dir / "startup_status.json"
     try:
-        if test_kind not in ("flight", "failsafe", "diagnostic"):
-            raise ValueError(f"Unsupported test_kind {test_kind!r}.")
-        if not test_argv or any(not isinstance(part, str) or not part for part in test_argv):
-            raise ValueError("test_argv must be a non-empty list of command arguments.")
-        _require_executable(test_argv[0], workspace)
-        if headed and not os.environ.get("DISPLAY"):
-            raise ValueError("headed=True needs a desktop display; the Athena container has no DISPLAY.")
-        if record_topics and any(not topic.startswith("/") for topic in record_topics):
-            raise ValueError("record_topics must contain absolute ROS topic names.")
-        drone = _resolve_drone_sdf(drone_model, drone_sdf)
-        parameters = _validate_px4_parameters(px4_parameters)
-        if drone_model == "dev_drone":
-            parameters = {**config.DEV_DRONE_PX4_PARAMETERS, **parameters}
-        _preflight(workspace, drone, world, timeout_seconds)
+        drone, parameters = _check_inputs(
+            workspace, drone_model, drone_sdf, world, test_argv, timeout_seconds,
+            record_topics, px4_parameters, headed,
+        )
         result["source_revision"] = _source_revision(workspace, source_repository_path)
         if source_repository_path is not None and application_launch is not None:
             _require_application_in_source(source_repository_path, application_launch.package)
-        # PX4, XRCE, and the Gazebo service names are shared across workspaces.
-        lock = SIMULATION_LOCK_PATH.open("w")
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("Another Athena simulation run is active in this container.") from exc
-        prepared_drone, effective_world = (
-            _nonvisual_sdfs(drone, world, run_dir)
-            if disable_rendering_sensors else (drone, world)
-        )
-        effective_drone, normalized = _effective_drone_sdf(
-            prepared_drone, effective_world, run_dir
-        )
-        result["preparation"] = {
-            "effective_drone_sdf": str(effective_drone),
-            "effective_world_sdf": str(effective_world),
-            "disable_rendering_sensors": disable_rendering_sensors,
-            "removed_duplicate_sensors_plugin": normalized,
-        }
-        if normalized or disable_rendering_sensors:
-            result["artifacts"]["effective_drone_sdf"] = str(effective_drone)
-        if disable_rendering_sensors:
-            result["artifacts"]["effective_world_sdf"] = str(effective_world)
+        lock = _acquire_simulation_lock()
+        effective_drone, effective_world = _prepare_sdfs(run, drone, world, disable_rendering_sensors)
         result["inputs"] = {
             "drone_model": drone_model,
             "test_kind": test_kind,
@@ -845,173 +1126,14 @@ def run_test(
             "disable_rendering_sensors": disable_rendering_sensors,
             "headed": headed,
         }
-        base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
-        packages = [application_launch.package] if application_launch else []
-        if "px4_msgs" not in packages and any(package.findtext("name") == "px4_msgs" for _, package in ros_packages(workspace)):
-            packages.append("px4_msgs")
-        if packages:
-            enter_phase("application_build")
-            application_build = subprocess.run(
-                [
-                    "colcon", "--log-base", str(run_dir / "application_colcon_logs"),
-                    "build", *colcon_sources(workspace), "--packages-up-to", *packages,
-                ],
-                cwd=workspace, env=base_env, capture_output=True, text=True,
-                timeout=600, check=False,
-            )
-            application_build_log = run_dir / "application_build.log"
-            application_build_log.write_text(application_build.stdout + application_build.stderr, encoding="utf-8")
-            result["artifacts"]["application_build_log"] = str(application_build_log)
-            if application_build.returncode:
-                raise RuntimeError(f"Application colcon build exited {application_build.returncode}; see application_build.log.")
-            base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
-        px4_msgs = subprocess.run(
-            ["ros2", "pkg", "prefix", "px4_msgs"], env=base_env,
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        if px4_msgs.returncode:
-            raise RuntimeError("px4_msgs is unavailable in the ROS workspace; build it with colcon before running a PX4 test.")
+        base_env = _build_application(run, application_launch)
+        scaffold = _scaffold_install(run, base_env)
+        run.env = _run_environment(run, base_env, scaffold, drone, world)
+        _start_bringup(run, effective_drone, effective_world, spawn_pose, parameters, headed)
+        _start_recording(run, effective_drone, record_topics)
         if application_launch is not None:
-            enter_phase("application_preflight")
-            _validate_application_launch(application_launch, workspace, base_env)
-        enter_phase("scaffold_build")
-        scaffold = run_dir / "sim_bringup"
-        shutil.copytree(BUNDLED_SCAFFOLD, scaffold, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        build_command = [
-            "colcon", "--log-base", str(run_dir / "scaffold_colcon_logs"),
-            "build", "--base-paths", str(scaffold),
-            "--build-base", str(run_dir / "scaffold_build"),
-            "--install-base", str(run_dir / "scaffold_install"),
-            "--packages-select", "sim_bringup",
-        ]
-        built = subprocess.run(build_command, cwd=run_dir, env=base_env, capture_output=True, text=True, timeout=180, check=False)
-        (run_dir / "scaffold_build.log").write_text(built.stdout + built.stderr, encoding="utf-8")
-        result["artifacts"]["scaffold_build_log"] = str(run_dir / "scaffold_build.log")
-        if built.returncode:
-            raise RuntimeError(f"sim_bringup colcon build exited {built.returncode}; see scaffold_build.log.")
-        run_env = _source_env(
-            [*_ros_setup_files(workspace), run_dir / "scaffold_install/setup.bash"],
-            base_env,
-        )
-        resource_roots = [str(config.MODEL_ROOT), str(config.ENVIRONMENT_MODELS), str(drone.parent.parent), str(drone.parent), str(world.parent)]
-        run_env["GZ_SIM_RESOURCE_PATH"] = os.pathsep.join(resource_roots + [run_env.get("GZ_SIM_RESOURCE_PATH", "")])
-        run_env["SDF_PATH"] = os.pathsep.join(resource_roots + [run_env.get("SDF_PATH", "")])
-        run_env["GZ_PARTITION"] = "athena_" + run_id.replace("-", "_")
-        run_env["ATHENA_SIMULATION_RUN_DIR"] = str(run_dir)
-        if not Path("/dev/dri").exists():
-            run_env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
-        enter_phase("bringup")
-        bringup_command = [
-            "ros2", "launch", "sim_bringup", "simulation.launch.py",
-            f"world_sdf:={effective_world}", f"drone_sdf:={effective_drone}",
-            f"spawn_x:={spawn_pose.x_m}", f"spawn_y:={spawn_pose.y_m}",
-            f"spawn_z:={spawn_pose.z_m}", f"spawn_yaw:={spawn_pose.yaw_rad}",
-            f"log_dir:={run_dir / 'process_logs'}", f"status_file:={startup_status_path}",
-            f"resource_root:={config.MODEL_ROOT}",
-            f"px4_parameters:={json.dumps(parameters, separators=(',', ':'))}",
-        ]
-        bringup, log = _start(bringup_command, env=run_env, cwd=workspace, log_path=run_dir / "bringup.log")
-        processes["bringup"] = bringup
-        logs.append(log)
-        result["artifacts"]["bringup_log"] = str(run_dir / "bringup.log")
-        result["artifacts"]["process_logs"] = str(run_dir / "process_logs")
-        result["artifacts"]["startup_status"] = str(startup_status_path)
-        deadline = time.monotonic() + config.STARTUP_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            status = _read_status(startup_status_path)
-            result["readiness"] = status.get("readiness", {})
-            result["readiness_details"] = status.get("readiness_details", {})
-            if status.get("phase") == "ready":
-                break
-            if status.get("error") or bringup.poll() is not None:
-                if str(status.get("error", "")).startswith("TimeoutError:"):
-                    result["timed_out"] = True
-                    result["timeout_phase"] = "bringup"
-                raise RuntimeError("sim_bringup stopped before readiness: " + str(status.get("error") or bringup.returncode))
-            time.sleep(0.5)
-        else:
-            result["timed_out"] = True
-            result["timeout_phase"] = "bringup"
-            raise TimeoutError("sim_bringup did not become ready before the startup deadline.")
-        if headed:
-            # The bringup runs a headless server; attach a GUI client in the same
-            # Gazebo partition. Finalization stops it with the other processes.
-            gui, log = _start(["gz", "sim", "-g"], env=run_env, cwd=workspace, log_path=run_dir / "gazebo_gui.log")
-            processes["gazebo_gui"] = gui
-            logs.append(log)
-            result["artifacts"]["gazebo_gui_log"] = str(run_dir / "gazebo_gui.log")
-        enter_phase("evidence_recording")
-        available = list_topics_with_status(run_env)
-        contacts = contact_topics(effective_drone)
-        topics, missing = select_topics(available, record_topics or [])
-        result["recording"] = {"ready": False, "topics": topics, "not_discovered_at_start": missing}
-        status_topic = next((topic for topic in topics if topic.startswith("/fmu/out/vehicle_status")), None)
-        if status_topic is None:
-            raise RuntimeError("PX4 vehicle status topic is unavailable for recorder readiness.")
-        bag, log = _start(
-            ["ros2", "bag", "record", "--storage", "mcap", "-o", str(run_dir / "bag"), "--topics", *topics],
-            env=run_env, cwd=workspace, log_path=run_dir / "bag.log",
-        )
-        processes["bag"] = bag
-        logs.append(log)
-        result["artifacts"]["bag"] = str(run_dir / "bag")
-        result["artifacts"]["bag_log"] = str(run_dir / "bag.log")
-        if not wait_for_recording(bag, status_topic, run_env):
-            raise RuntimeError("Rosbag did not subscribe to PX4 vehicle status; see bag.log.")
-        result["recording"]["ready"] = True
-        if contacts:
-            contact_ready = run_dir / "contact_monitor_ready.json"
-            monitor, log = _start(
-                ["ros2", "run", "sim_bringup", "contact_monitor", "--output", str(run_dir / "contacts.jsonl"),
-                 "--ready-file", str(contact_ready), *[part for topic in contacts for part in ("--topic", topic)]],
-                env=run_env, cwd=workspace, log_path=run_dir / "contact_monitor.log",
-            )
-            processes["contact_monitor"] = monitor
-            logs.append(log)
-            result["artifacts"]["contacts"] = str(run_dir / "contacts.jsonl")
-            result["artifacts"]["contact_monitor_log"] = str(run_dir / "contact_monitor.log")
-            monitor_deadline = time.monotonic() + 15
-            while time.monotonic() < monitor_deadline and not contact_ready.is_file() and monitor.poll() is None:
-                time.sleep(0.25)
-            if not contact_ready.is_file():
-                raise RuntimeError("Contact monitor did not become ready; see contact_monitor.log.")
-        if application_launch is not None:
-            enter_phase("application_launch")
-            app_command = [
-                "ros2", "launch", application_launch.package, application_launch.file,
-                *[f"{key}:={value}" for key, value in application_launch.arguments.items()],
-            ]
-            app, log = _start(app_command, env=run_env, cwd=workspace, log_path=run_dir / "application.log")
-            processes["application"] = app
-            logs.append(log)
-            result["artifacts"]["application_log"] = str(run_dir / "application.log")
-            time.sleep(1)
-            if app.poll() is not None:
-                raise RuntimeError(f"Application launch exited before the test started ({app.returncode}).")
-        enter_phase("test")
-        test, log = _start(test_argv, env=run_env, cwd=workspace, log_path=run_dir / "test.log")
-        processes["test"] = test
-        logs.append(log)
-        result["artifacts"]["test_log"] = str(run_dir / "test.log")
-        deadline = time.monotonic() + timeout_seconds
-        while True:
-            test_code = test.poll()
-            if test_code is not None:
-                result["test_exit_code"] = test_code
-                enter_phase("test_finished")
-                break
-            for name in ("bringup", "application"):
-                if name not in processes:
-                    continue
-                code = processes[name].poll()
-                if code is not None:
-                    raise RuntimeError(f"{name} exited while the test was running ({code}).")
-            if time.monotonic() >= deadline:
-                result["timed_out"] = True
-                result["timeout_phase"] = "test"
-                result["diagnostics"].append(f"Test command exceeded {timeout_seconds} seconds.")
-                break
-            time.sleep(0.25)
+            _start_application(run, application_launch)
+        _run_test_command(run, test_argv, timeout_seconds)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
         result["diagnostics"].append(f"{type(exc).__name__}: {exc}")
         if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
@@ -1019,74 +1141,7 @@ def run_test(
             result["timeout_phase"] = result["last_phase"]
     finally:
         try:
-            result["phase_seconds"][result["last_phase"]] = round(
-                time.monotonic() - phase_started, 3
-            )
-            finalization_started = time.monotonic()
-            result["process_exit_codes"] = {name: process.poll() for name, process in processes.items()}
-            cleanup_codes = {}
-            if result["recording"]["ready"]:
-                # Quiesce the controllers before checking PX4, with SITL and the bag still active.
-                for name in ("test", "application"):
-                    if name in processes:
-                        cleanup_codes[name] = _stop(processes[name])
-                result["flight_completion"] = (
-                    _observe_flight_end(run_dir, run_env, recover=test_kind == "flight")
-                    if test_kind != "diagnostic" else {}
-                )
-            for name, process in reversed(list(processes.items())):
-                if name not in cleanup_codes:
-                    cleanup_codes[name] = _stop(process)
-            result["cleanup_exit_codes"] = dict(reversed(list(cleanup_codes.items())))
-            remaining = _cleanup_bringup_children(startup_status_path)
-            result["cleanup_remaining_processes"] = remaining
-            if any(remaining.values()):
-                result["diagnostics"].append("Some bringup processes remained after cleanup; inspect cleanup_remaining_processes.")
-            for log in logs:
-                log.close()
-            bag_path = run_dir / "bag"
-            result["recording"]["metadata_written"] = (bag_path / "metadata.yaml").is_file()
-            if result["recording"]["ready"] and not result["recording"]["metadata_written"]:
-                result["diagnostics"].append("Rosbag did not write metadata.yaml; inspect bag.log.")
-            final_status = _read_status(startup_status_path)
-            if final_status:
-                result["readiness"] = final_status.get("readiness", result["readiness"])
-                result["readiness_details"] = final_status.get("readiness_details", result.get("readiness_details", {}))
-                result["bringup_status"] = final_status
-            if source_repository_path is not None:
-                try:
-                    result["source_revision_end"] = _source_revision(workspace, source_repository_path)
-                    if result["source_revision_end"] != result.get("source_revision"):
-                        result["diagnostics"].append("The source checkout changed during simulation.")
-                except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-                    result["diagnostics"].append(f"Could not verify source checkout after simulation: {exc}")
-            _result_path(run_dir).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            if result["recording"]["metadata_written"] and "run_env" in locals():
-                _generate_flight_report(run_dir, run_env, result)
-            if "flight_completion" in result:
-                _verify_flight_completion(result)
-            if _flight_passed(result):
-                result["next_step"] = (
-                    "This flight passed every test assertion. The scenario is complete: report this "
-                    "run's evidence and keep the code that passed. Do not edit the application, test, "
-                    "package files, or docs; list further changes as follow-ups. Another full flight "
-                    "needs rerun_after_pass_reason naming a plan requirement this run misses."
-                )
-            if result["diagnostics"] or result["test_exit_code"] not in (None, 0):
-                reason = (
-                    f"Test exited {result['test_exit_code']}"
-                    if result["test_exit_code"] not in (None, 0)
-                    else result["diagnostics"][0]
-                )
-                result["failure_summary"] = {
-                    "phase": result["last_phase"],
-                    "reason": reason,
-                    "test_log_tail": _log_tail(run_dir / "test.log"),
-                }
-            result["phase_seconds"]["finalization"] = round(
-                time.monotonic() - finalization_started, 3
-            )
-            _result_path(run_dir).write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            _finalize(run, test_kind, source_repository_path)
         finally:
             if lock is not None:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

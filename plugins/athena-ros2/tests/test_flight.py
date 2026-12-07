@@ -14,7 +14,7 @@ sys.path.insert(
     0, str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_bringup")
 )
 
-from sim_bringup import flight
+from sim_bringup import flight, test_support
 
 
 def test_pose_uses_launch_relative_neu_and_rejects_nonfinite_values() -> None:
@@ -1215,6 +1215,7 @@ def _command_session(acks_on_publish: list[SimpleNamespace]) -> tuple[flight.Fli
         "ack": SimpleNamespace(VEHICLE_CMD_RESULT_ACCEPTED=0, VEHICLE_CMD_RESULT_IN_PROGRESS=5),
     }
     session._clock = SimpleNamespace(now_us=lambda: 123)
+    session._support = SimpleNamespace(vehicle_command=test_support.vehicle_command)
     session._command_acks = []
     session._state = Mock(return_value="state")
     session._remaining = Mock(return_value=30.0)

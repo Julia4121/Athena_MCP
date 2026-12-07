@@ -176,22 +176,36 @@ def _clone_pin(target: Path, pin: Pin, workspace: Path) -> None:
         checkout.rename(target)
 
 
-def stage_dependencies(platform: Path, workspace: Path, mode: str) -> None:
+PX4_MSGS_SOURCE = Path("src/vendor/px4_msgs")
+# Source, build, and install trees for the staged px4_msgs package.
+PX4_MSGS_TREES = (PX4_MSGS_SOURCE, Path("build/px4_msgs"), Path("install/px4_msgs"))
+
+
+def px4_msgs_pin(platform: Path) -> Pin:
+    pin = manifest_pins(platform, ("groundstation.repos",)).get(PX4_MSGS_SOURCE)
+    if pin is None:
+        raise ValueError(f"groundstation.repos must pin {PX4_MSGS_SOURCE}")
+    return pin
+
+
+def stage_dependencies(platform: Path, workspace: Path, mode: str, discovered: list | None = None) -> None:
+    """Clone the pinned repositories that mode needs: "aaa" for every manifest, "px4" for px4_msgs.
+
+    discovered is an earlier ros_packages(workspace) result, to avoid another scan.
+    """
+
     if mode == "aaa":
         pins = manifest_pins(platform)
     elif mode == "px4":
-        pins = manifest_pins(platform, ("groundstation.repos",))
-        path = Path("src/vendor/px4_msgs")
-        if path not in pins:
-            raise ValueError("groundstation.repos must pin src/vendor/px4_msgs")
-        pins = {path: pins[path]}
+        pins = {PX4_MSGS_SOURCE: px4_msgs_pin(platform)}
     else:
         raise ValueError(f"Unknown Athena dependency mode: {mode}")
     origin = git(workspace, "remote", "get-url", "origin", required=False)
     for path, pin in pins.items():
         target = workspace / path
         if mode == "px4" and not target.exists():
-            locations = [manifest.parent for manifest, package in ros_packages(workspace) if package.findtext("name") == "px4_msgs"]
+            packages = ros_packages(workspace) if discovered is None else discovered
+            locations = [manifest.parent for manifest, package in packages if package.findtext("name") == "px4_msgs"]
             if len(locations) > 1:
                 raise ValueError("Multiple px4_msgs packages exist in the workspace")
             if locations:
@@ -206,11 +220,6 @@ def stage_dependencies(platform: Path, workspace: Path, mode: str) -> None:
         _clone_pin(target, pin, workspace)
 
 
-PX4_MSGS_SOURCE = Path("src/vendor/px4_msgs")
-# Source, build, and install trees for the staged px4_msgs package.
-PX4_MSGS_TREES = (PX4_MSGS_SOURCE, Path("build/px4_msgs"), Path("install/px4_msgs"))
-
-
 def px4_msgs_cache(platform: Path, image_id: str) -> Path:
     """Cache folder for one px4_msgs pin built in one development image.
 
@@ -219,9 +228,7 @@ def px4_msgs_cache(platform: Path, image_id: str) -> Path:
     other with the same pin and image.
     """
 
-    pin = manifest_pins(platform, ("groundstation.repos",)).get(PX4_MSGS_SOURCE)
-    if pin is None:
-        raise ValueError("groundstation.repos must pin src/vendor/px4_msgs")
+    pin = px4_msgs_pin(platform)
     image = image_id.removeprefix("sha256:")[:12]
     cache_home = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     return cache_home / "athena-ros2" / "px4_msgs" / f"{pin.sha[:12]}-{image}"
@@ -237,14 +244,15 @@ def _copy_tree(source: Path, target: Path) -> None:
         staged.rename(target)
 
 
-def restore_px4_msgs(workspace: Path, cache: Path) -> bool:
+def restore_px4_msgs(workspace: Path, cache: Path, discovered: list | None = None) -> bool:
     """Seed a workspace that has no px4_msgs yet from a cached build."""
 
     if not all((cache / tree).is_dir() for tree in PX4_MSGS_TREES):
         return False
     if any((workspace / tree).exists() for tree in PX4_MSGS_TREES):
         return False
-    if any(package.findtext("name") == "px4_msgs" for _, package in ros_packages(workspace)):
+    packages = ros_packages(workspace) if discovered is None else discovered
+    if any(package.findtext("name") == "px4_msgs" for _, package in packages):
         return False
     _ignore_generated(workspace, [workspace / PX4_MSGS_SOURCE])
     for tree in PX4_MSGS_TREES:
@@ -288,6 +296,8 @@ def colcon_sources(workspace: Path) -> list[str]:
 
 
 def ros_packages(workspace: Path):
+    """Yield (package.xml path, parsed root) for each ROS package colcon would build."""
+
     for direct in (workspace, workspace / "src"):
         manifest = direct / "package.xml"
         if manifest.is_file() and not (direct / "COLCON_IGNORE").exists():
@@ -304,9 +314,11 @@ def ros_packages(workspace: Path):
                 directories[:] = [name for name in directories if not name.startswith(".")]
 
 
-def needs_px4(workspace: Path, packages: list[str]) -> bool:
+def needs_px4(workspace: Path, packages: list[str], discovered: list | None = None) -> bool:
+    """Whether any named package depends on px4_msgs, directly or through workspace packages."""
+
     dependencies = {}
-    for _, package in ros_packages(workspace):
+    for _, package in ros_packages(workspace) if discovered is None else discovered:
         dependencies[package.findtext("name")] = {
             element.text.strip() for element in package
             if element.tag.endswith("depend") and element.text

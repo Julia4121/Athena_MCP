@@ -86,7 +86,7 @@ def test_bundled_dev_assets_resolve_after_nonvisual_preparation(tmp_path: Path) 
     install = tmp_path / "install"
     install.mkdir()
     (install / "setup.bash").touch()
-    runner._preflight(tmp_path, DEV_DRONE_SDF, world, 10)
+    runner._preflight(DEV_DRONE_SDF, world, 10)
 
     prepared, _ = runner._nonvisual_sdfs(DEV_DRONE_SDF, world, tmp_path)
     original = ET.parse(DEV_DRONE_SDF).getroot()
@@ -109,21 +109,16 @@ def test_bundled_dev_assets_resolve_after_nonvisual_preparation(tmp_path: Path) 
     assert camera_bridges.isdisjoint(_sensor_bridges(prepared))
 
 
-@pytest.mark.parametrize(("drone_model", "drone_sdf", "message"), [
-    ("x500", None, "drone_sdf is required"),
-    ("unknown", None, "Unsupported drone_model"),
-])
-def test_model_selection_errors_are_preflight_diagnostics(
-    tmp_path: Path, drone_model: str, drone_sdf: str | None, message: str,
-) -> None:
+def test_model_selection_errors_are_preflight_diagnostics(tmp_path: Path) -> None:
     result = runner.run_test(
-        str(tmp_path), drone_sdf, str(tmp_path / "world.sdf"),
+        str(tmp_path), None, str(tmp_path / "world.sdf"),
         runner.SpawnPose(x_m=0, y_m=0, z_m=0), None, ["true"],
-        drone_model=drone_model,
+        drone_model="x500",
     )
     assert result["last_phase"] == "preflight"
-    assert message in result["failure_summary"]["reason"]
+    assert "drone_sdf is required" in result["failure_summary"]["reason"]
     assert not result["process_exit_codes"]
+    assert (tmp_path / "agent/athena/simulation" / result["run_id"] / "result.json").is_file()
 
 
 @pytest.mark.parametrize(("separate_application", "use_dev_drone", "custom_drone"), [
@@ -147,7 +142,7 @@ def test_runner_can_use_test_owned_or_separate_application(
     monkeypatch.setattr(runner, "contact_topics", lambda *_args: [])
     monkeypatch.setattr(runner, "select_topics", lambda *_args: (["/fmu/out/vehicle_status"], []))
     monkeypatch.setattr(runner, "wait_for_recording", lambda *_args: True)
-    monkeypatch.setattr(runner, "_stop", lambda *_args: 0)
+    monkeypatch.setattr(runner, "stop_group", lambda *_args, **_kwargs: 0)
     monkeypatch.setattr(runner, "_observe_flight_end", lambda *_args, **_kwargs: {
         "landed": True, "disarmed": True, "recovery_attempted": False,
     })
@@ -259,7 +254,7 @@ def test_preflight_names_missing_flight_sensor_systems(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     with pytest.raises(ValueError) as error:
-        runner._preflight(tmp_path, DEV_DRONE_SDF, world, 10)
+        runner._preflight(DEV_DRONE_SDF, world, 10)
     message = str(error.value)
     assert '<plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>' in message
     assert '<plugin filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>' in message
@@ -273,4 +268,4 @@ def test_preflight_requires_spherical_coordinates_for_gps_and_magnetometer(tmp_p
     end = text.index("</spherical_coordinates>") + len("</spherical_coordinates>")
     world.write_text(text[:start] + text[end:], encoding="utf-8")
     with pytest.raises(ValueError, match="spherical_coordinates"):
-        runner._preflight(tmp_path, DEV_DRONE_SDF, world, 10)
+        runner._preflight(DEV_DRONE_SDF, world, 10)

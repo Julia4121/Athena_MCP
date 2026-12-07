@@ -32,6 +32,41 @@ def _run(command: list[str], env: dict[str, str], timeout: float = 5) -> subproc
     return subprocess.run(command, env=env, capture_output=True, text=True, timeout=timeout, check=False)
 
 
+class LogFollower:
+    """Return the complete lines a growing log gained since the previous call."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._offset = 0
+        self._partial = b""
+
+    def new_lines(self) -> list[str]:
+        try:
+            with self.path.open("rb") as stream:
+                stream.seek(self._offset)
+                data = stream.read()
+        except FileNotFoundError:
+            return []
+        self._offset += len(data)
+        *lines, self._partial = (self._partial + data).split(b"\n")
+        return [line.decode("utf-8", errors="replace") for line in lines]
+
+
+_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+
+
+def logged_parameter(line: str, name: str) -> int | float | None:
+    """Parse a PX4 console line that reports a value for name (param set or param show)."""
+
+    if re.search(rf"\b{re.escape(name)}\b", line) is None:
+        return None
+    match = re.search(rf"-> new:\s*({_NUMBER})", line) or re.search(rf":\s*({_NUMBER})(?:\s|$)", line)
+    if match is None:
+        return None
+    value = float(match.group(1))
+    return int(value) if value.is_integer() else value
+
+
 def _quaternion(yaw: float) -> tuple[float, float, float, float]:
     return 0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2)
 
@@ -78,18 +113,11 @@ class Supervisor:
             "px4_startup": False,
         }
         self.readiness_details: dict[str, object] = {}
+        self.observed_parameters: dict[str, int | float] = {}
+        self._px4_log = LogFollower(self.log_dir / "px4.log")
+        self._xrce_log = LogFollower(self.log_dir / "xrce_agent.log")
+        # The runner sets GZ_SIM_RESOURCE_PATH for the bundled, drone, and world models.
         self.env = os.environ.copy()
-        resource_roots = [
-            str(Path(args.resource_root)),
-            str(Path(args.resource_root) / "environments"),
-            str(Path(args.drone_sdf).parent.parent),
-            str(Path(args.drone_sdf).parent),
-            str(Path(args.world_sdf).parent),
-        ]
-        existing = self.env.get("GZ_SIM_RESOURCE_PATH")
-        if existing:
-            resource_roots.append(existing)
-        self.env["GZ_SIM_RESOURCE_PATH"] = os.pathsep.join(resource_roots)
 
     def _status(self, *, error: str | None = None) -> None:
         self.status_path.parent.mkdir(parents=True, exist_ok=True)
@@ -179,27 +207,18 @@ class Supervisor:
         found = re.search(r'\bdrone \(\d+\)', value) is not None
         return response.returncode == 0 and found, (response.stderr or response.stdout)[-500:]
 
-    def _observed_parameters(self) -> dict[str, int | float]:
-        """Read PX4's last logged value for each requested startup parameter."""
+    def _read_logs(self) -> None:
+        """Take readiness and PX4's latest logged parameter values from new log lines."""
 
-        path = self.log_dir / "px4.log"
-        if not path.exists():
-            return {}
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        observed: dict[str, int | float] = {}
-        number = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
-        for name in self.px4_parameters:
-            for line in reversed(lines):
-                if re.search(rf"\b{re.escape(name)}\b", line) is None:
-                    continue
-                match = re.search(rf"-> new:\s*({number})", line)
-                if match is None:
-                    match = re.search(rf":\s*({number})(?:\s|$)", line)
-                if match:
-                    value = float(match.group(1))
-                    observed[name] = int(value) if value.is_integer() else value
-                    break
-        return observed
+        if any("session established" in line for line in self._xrce_log.new_lines()):
+            self.readiness["xrce_session"] = True
+        for line in self._px4_log.new_lines():
+            if "Startup script returned successfully" in line:
+                self.readiness["px4_startup"] = True
+            for name in self.px4_parameters:
+                value = logged_parameter(line, name)
+                if value is not None:
+                    self.observed_parameters[name] = value
 
     def _ros_probe(self) -> tuple[bool, str]:
         response = _run(["ros2", "topic", "list", "--no-daemon"], self.env, timeout=5)
@@ -213,13 +232,7 @@ class Supervisor:
                 timeout=5,
             )
             self.readiness["ros_clock"] = sample.returncode == 0 and bool(sample.stdout.strip())
-        agent_log = self.log_dir / "xrce_agent.log"
-        if agent_log.exists() and not self.readiness["xrce_session"]:
-            self.readiness["xrce_session"] = "session established" in agent_log.read_text(encoding="utf-8", errors="replace")
-        px4_log = self.log_dir / "px4.log"
-        if px4_log.exists() and not self.readiness["px4_startup"]:
-            px4_output = px4_log.read_text(encoding="utf-8", errors="replace")
-            self.readiness["px4_startup"] = "Startup script returned successfully" in px4_output
+        self._read_logs()
         status = next((topic for topic in topics if topic.startswith("/fmu/out/vehicle_status")), None)
         publisher_count = 0
         if status and self.readiness["xrce_session"]:
@@ -230,7 +243,7 @@ class Supervisor:
         self.readiness_details = {
             "px4_vehicle_status_topic": status,
             "px4_vehicle_status_publishers": publisher_count,
-            "px4_parameters_observed": self._observed_parameters(),
+            "px4_parameters_observed": dict(self.observed_parameters),
         }
         self.readiness["px4_telemetry"] = publisher_count > 0
         self._status()
@@ -265,6 +278,7 @@ class Supervisor:
                 **{f"PX4_PARAM_{name}": str(value) for name, value in self.px4_parameters.items()},
             }
         )
+        # rcS applies PX4_PARAM_* before the airframe defaults, so these values win.
         px4_build = Path(px4_root) / "build/px4_sitl_default"
         px4_working = self.log_dir.parent / "px4_rootfs"
         px4_working.mkdir()
@@ -277,9 +291,8 @@ class Supervisor:
             px4=True,
         )
         if px4.stdin is not None:
-            commands = [f"param set {name} {value}" for name, value in self.px4_parameters.items()]
-            commands.extend(f"param show {name}" for name in self.px4_parameters)
-            px4.stdin.write(("\n".join(commands) + "\n").encode())
+            # Log the values PX4 holds after startup for px4_parameters_observed.
+            px4.stdin.write("".join(f"param show {name}\n" for name in self.px4_parameters).encode())
             px4.stdin.flush()
         bridges = _sensor_bridges(Path(self.args.drone_sdf))
         self._start("ros_gz_bridge", ["ros2", "run", "ros_gz_bridge", "parameter_bridge", *bridges], self.env)
@@ -291,21 +304,22 @@ class Supervisor:
             time.sleep(0.25)
 
     def cleanup(self) -> None:
-        for child in reversed(list(self.children.values())):
-            if child.poll() is None:
+        children = list(reversed(self.children.values()))
+        # Signal every group first, so the children stop in parallel.
+        for signal_number, wait_seconds in ((signal.SIGTERM, 3), (signal.SIGKILL, 2)):
+            running = [child for child in children if child.poll() is None]
+            for child in running:
                 try:
-                    os.killpg(child.pid, signal.SIGTERM)
+                    os.killpg(child.pid, signal_number)
                 except ProcessLookupError:
                     pass
-        for child in reversed(list(self.children.values())):
-            try:
-                child.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+            deadline = time.monotonic() + wait_seconds
+            for child in running:
                 try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    child.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
                     pass
-                child.wait(timeout=2)
+        for child in children:
             if child.stdin is not None:
                 child.stdin.close()
         for stream in self.logs.values():
@@ -314,7 +328,7 @@ class Supervisor:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    for field in ("world_sdf", "drone_sdf", "log_dir", "status_file", "resource_root"):
+    for field in ("world_sdf", "drone_sdf", "log_dir", "status_file"):
         parser.add_argument("--" + field.replace("_", "-"), required=True)
     for field in ("spawn_x", "spawn_y", "spawn_z", "spawn_yaw"):
         parser.add_argument("--" + field.replace("_", "-"), type=float, required=True)

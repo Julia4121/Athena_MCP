@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from simulation import config
+from simulation.sdf import write_sdf
 
 
 class WorldObject(BaseModel):
@@ -154,7 +155,7 @@ def _add_object(world: ET.Element, item: WorldObject, name: str, floor_z: float,
 
 
 def build_world_file(
-    workspace_path: str,
+    workspace_path: str | Path,
     base_world_sdf: str,
     output_world_sdf: str,
     objects: list[WorldObject],
@@ -165,7 +166,7 @@ def build_world_file(
     base = Path(base_world_sdf).expanduser().resolve()
     output = Path(output_world_sdf).expanduser().resolve(strict=False)
     if not workspace.is_dir() or not base.is_file():
-        raise ValueError("workspace_path must be a directory and base_world_sdf must be a file.")
+        raise ValueError("base_world_sdf must be an existing file in the workspace container.")
     if base == output:
         raise ValueError("output_world_sdf must differ from the supplied room SDF.")
     try:
@@ -204,15 +205,12 @@ def build_world_file(
         placed.append(candidate)
         z_m = _add_object(world, item, name, z_min, z_max)
         result_objects.append({"name": name, "type": item.type, "x_m": item.x_m, "y_m": item.y_m, "z_m": z_m, "yaw_rad": item.yaw_rad})
-    ET.indent(tree, space="  ")
     output.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{output.stem}.", suffix=".sdf", dir=output.parent)
     os.close(descriptor)
     temporary = Path(temporary_name)
     try:
-        tree.write(temporary, encoding="utf-8", xml_declaration=True)
-        with temporary.open("ab") as stream:
-            stream.write(b"\n")
+        write_sdf(tree, temporary)
         env = os.environ.copy()
         env["SDF_PATH"] = os.pathsep.join((str(config.ENVIRONMENT_MODELS), str(base.parent), env.get("SDF_PATH", "")))
         check = subprocess.run(["gz", "sdf", "-k", str(temporary)], capture_output=True, text=True, timeout=20, env=env)

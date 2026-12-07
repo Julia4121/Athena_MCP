@@ -18,7 +18,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 
 from .config import DASHBOARD_UI_URL
-from .px4_topics import px4_topic_for_message
+from .px4_topics import px4_topic_for_message, vehicle_command
 
 
 class ScenarioContext:
@@ -90,9 +90,6 @@ class ScenarioContext:
         self._completed.add(step_id)
         self.event("step_completed", step_id)
         return result
-
-    def observe_step(self, step_id: str, callback: Callable[[], Any]) -> Any:
-        return self.run_step(step_id, callback)
 
     def wait_for_condition(
         self,
@@ -166,18 +163,12 @@ class ScenarioContext:
         }
         if command not in allowed:
             raise ValueError(f"Scenario scripts cannot send PX4 command {command}")
-        message = VehicleCommand()
-        message.timestamp = self.node.get_clock().now().nanoseconds // 1000
-        message.command = int(command)
-        for index, value in enumerate(
-            (param1, param2, param3, param4, param5, param6, param7), start=1
-        ):
-            setattr(message, f"param{index}", float(value))
-        message.target_system = 1
-        message.target_component = 1
-        message.source_system = 1
-        message.source_component = 1
-        message.from_external = True
+        message = vehicle_command(
+            VehicleCommand,
+            command,
+            self.node.get_clock().now().nanoseconds // 1000,
+            (param1, param2, param3, param4, param5, param6, param7),
+        )
         self._command_publisher.publish(message)
         self.event("vehicle_command", message=str(command))
 

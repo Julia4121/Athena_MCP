@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from .config import (
@@ -80,7 +80,6 @@ class PreflightMonitor:
     estimator: Any | None = None
     estimator_at: float = 0.0
     origin_valid_since: float | None = None
-    _last_reasons: tuple[str, ...] = field(default_factory=tuple)
 
     def accept_pose(self, message: Any, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
@@ -280,5 +279,4 @@ class PreflightMonitor:
             reasons.append(
                 "Hold the drone still at origin while Vicon and PX4 stabilize."
             )
-        self._last_reasons = tuple(reasons)
         return Readiness(not reasons, tuple(reasons), x, y, yaw_deg)

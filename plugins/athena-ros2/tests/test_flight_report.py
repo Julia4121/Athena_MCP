@@ -179,3 +179,22 @@ def test_topic_gap_summary_reports_largest_receive_time_gaps() -> None:
             {"start_wall_time_ns": 500_000_000, "end_wall_time_ns": 600_000_000, "duration_seconds": 0.1},
         ],
     }
+
+
+def test_px4_topic_versions_prefer_the_unversioned_name_then_the_newest() -> None:
+    from sim_bringup.topics import preferred_topic, topic_versions
+
+    names = ["/fmu/out/vehicle_status_v2", "/fmu/out/vehicle_status_v10", "/fmu/out/vehicle_status_v1x", "/other"]
+    assert topic_versions(names, "/fmu/out/vehicle_status") == [
+        "/fmu/out/vehicle_status_v2", "/fmu/out/vehicle_status_v10",
+    ]
+    assert preferred_topic(names, "/fmu/out/vehicle_status") == "/fmu/out/vehicle_status_v10"
+    assert preferred_topic([*names, "/fmu/out/vehicle_status"], "/fmu/out/vehicle_status") == "/fmu/out/vehicle_status"
+    assert preferred_topic(names, "/fmu/out/battery_status") is None
+
+
+def test_report_takes_run_identity_from_arguments_before_result_json(tmp_path: Path) -> None:
+    (tmp_path / "result.json").write_text(json.dumps({"run_id": "from-file", "last_phase": "test"}))
+    assert build_report(tmp_path, [_sample(0, 0)], [], [], [], [])["run_id"] == "from-file"
+    report = build_report(tmp_path, [_sample(0, 0)], [], [], [], [], run_id="given", last_phase="test_finished")
+    assert (report["run_id"], report["last_phase"]) == ("given", "test_finished")

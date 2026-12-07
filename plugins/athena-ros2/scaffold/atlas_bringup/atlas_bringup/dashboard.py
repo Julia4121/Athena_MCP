@@ -55,6 +55,12 @@ class DashboardState:
         self._events: deque[dict[str, Any]] = deque(maxlen=EVENT_CAPACITY)
         self._last_trajectory_point: dict[str, Any] | None = None
 
+    def _changed(self) -> None:
+        """Publish a new revision to stream waiters; call with the lock held."""
+
+        self._revision += 1
+        self._condition.notify_all()
+
     def update_pose(
         self,
         x: float,
@@ -86,25 +92,19 @@ class DashboardState:
                 "timestamp": timestamp,
                 "position": position,
                 "armed": flight_state.get("armed"),
-                "nav_state": flight_state.get("nav_state"),
                 "nav_state_name": flight_state.get("nav_state_name", "Unavailable"),
                 "frame_id": frame_id,
             }
             if frame_id == self._room.get("frame_id"):
                 self._append_position(position, timestamp)
-            self._revision += 1
-            self._condition.notify_all()
+            self._changed()
         return True
 
-    def update_status(self, armed: bool, nav_state: int | None, nav_state_name: str) -> None:
-        """Remember recent PX4 control state for the next Vicon snapshot."""
+    def update_status(self, armed: bool, mode: str) -> None:
+        """Remember recent PX4 arming and control mode for the next Vicon snapshot."""
 
         with self._condition:
-            self._status = {
-                "armed": armed,
-                "nav_state": nav_state,
-                "nav_state_name": nav_state_name,
-            }
+            self._status = {"armed": armed, "nav_state_name": mode}
             self._last_status_at = time.monotonic()
 
     def update_scenario_progress(self, value: object) -> tuple[bool, str | None]:
@@ -229,8 +229,7 @@ class DashboardState:
                             "message": event_message,
                         }
                     )
-            self._revision += 1
-            self._condition.notify_all()
+            self._changed()
         return True, None
 
     def approve_confirmation(self, value: object) -> tuple[bool, str | None]:
@@ -268,8 +267,7 @@ class DashboardState:
             if scenario["confirmation_status"] == "approved":
                 return True, None
             scenario["confirmation_status"] = "approved"
-            self._revision += 1
-            self._condition.notify_all()
+            self._changed()
         return True, None
 
     def update_readiness(self, value: object) -> tuple[bool, str | None]:
@@ -286,8 +284,7 @@ class DashboardState:
             return False, "Readiness needs a boolean and reasons"
         with self._condition:
             self._readiness = {**value, "received_at": time.monotonic()}
-            self._revision += 1
-            self._condition.notify_all()
+            self._changed()
         return True, None
 
     def add_notice(self, message: str) -> None:
@@ -300,8 +297,7 @@ class DashboardState:
                     "message": message,
                 }
             )
-            self._revision += 1
-            self._condition.notify_all()
+            self._changed()
 
     def cancel_confirmation(self, value: object) -> tuple[bool, str | None]:
         if not isinstance(value, dict):
@@ -326,8 +322,7 @@ class DashboardState:
                     "message": "Scenario cancelled before arming.",
                 }
             )
-            self._revision += 1
-            self._condition.notify_all()
+            self._changed()
         return True, None
 
     def snapshot(self) -> dict[str, Any]:
