@@ -8,8 +8,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
+import aaa_server
 import aaa_workflow as aaa
 from workspace import git
 
@@ -98,7 +99,42 @@ class AAAWorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "touchdown and disarm"):
                     aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", result["source_revision"]["sha"], str(path))
 
-    def test_deployment_uses_hotspot_when_pi_git_is_unreachable_in_aaa(self) -> None:
+    def test_network_preflight_keeps_vicon_when_git_works(self) -> None:
+        with patch.object(aaa, "_probe_pi", return_value=(aaa.VICON_PROFILES[0], None)) as probe, patch.object(
+            aaa, "_pi_git_error", return_value=None,
+        ):
+            plan = aaa._onboard_network("platform-url", "feature-url")
+        self.assertEqual(plan.address, aaa.AAA_PI)
+        self.assertFalse(plan.needs_hotspot)
+        probe.assert_called_once_with(aaa.AAA_PI, aaa.VICON_PROFILES)
+
+    def test_network_preflight_distinguishes_ssh_and_git_failures(self) -> None:
+        with patch.object(aaa, "_probe_pi", side_effect=[
+            (aaa.VICON_PROFILES[0], None), (None, "SSH to hotspot timed out"),
+        ]), patch.object(aaa, "_ssh", side_effect=RuntimeError("Network is unreachable")), patch.object(
+            aaa, "_check_laptop_hotspot", side_effect=RuntimeError("USB adapter is missing"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, r"(?s)platform Git access.*Network is unreachable.*USB adapter is missing"):
+                aaa._onboard_network("platform-url", "feature-url")
+
+    def test_deploy_onboard_does_not_queue_when_connectivity_preflight_fails(self) -> None:
+        with patch.object(aaa_server.Settings, "from_env", return_value=self.settings), patch.object(
+            aaa_server, "onboard_preflight", side_effect=RuntimeError("Pi SSH failed"),
+        ), patch.object(aaa_server, "start_job") as start:
+            with self.assertRaisesRegex(aaa_server.ToolError, "Pi SSH failed"):
+                aaa_server.deploy_onboard("src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", True)
+        start.assert_not_called()
+
+    def test_handoff_times_out_with_rollback_pending(self) -> None:
+        checkpoint = "/org/freedesktop/NetworkManager/Checkpoint/1"
+        with patch.object(aaa, "_pi_network_command", return_value=checkpoint) as network, patch.object(
+            aaa, "_probe_pi", return_value=(None, "SSH timed out"),
+        ), patch.object(aaa.time, "monotonic", side_effect=[0, 1, 36]), patch.object(aaa.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "NetworkManager will restore"):
+                aaa._switch_pi_wifi(aaa.AAA_PI, aaa.HOTSPOT_PROFILE, aaa.HOTSPOT_PI, (aaa.HOTSPOT_PROFILE,))
+        network.assert_called_once_with(aaa.AAA_PI, "switch", aaa.HOTSPOT_PROFILE, timeout=30)
+
+    def _deploy_with_hotspot(self, hotspot_error: str | None) -> tuple[dict | None, Mock]:
         job_dir = self.workspace / "deploy-job"
         job_dir.mkdir()
         source_sha = "a" * 40
@@ -111,17 +147,10 @@ class AAAWorkflowTests(unittest.TestCase):
             "simulation_result_path": "/home/ws/agent/athena/simulation/run-1/result.json",
             "props_removed_confirmed": True,
         }
-        commands: list[list[str]] = []
-
-        def run(arguments: list[str], **_kwargs) -> str:
-            commands.append(arguments)
-            if "ls-remote" in arguments:
-                return "one published ref"
-            return ""
-
-        def ssh(_address: str, _command: str, **_kwargs) -> str:
-            return f"{platform_sha}\n{source_sha}\n/opt/ros/new_sensor"
-
+        steps = Mock()
+        steps.run_logged.return_value = 0
+        steps.switch.side_effect = ["hotspot-checkpoint", "vicon-checkpoint"]
+        steps.git_error.return_value = hotspot_error
         with patch.object(aaa, "_verified_simulation", return_value="/tmp/sim-result.json"), patch.object(
             aaa, "_manifest_url", return_value="git@github.com:Julia4121/new_sensor.git"
         ), patch.object(aaa, "feature_checkout", return_value=self.workspace / "src/new_sensor"), patch.object(
@@ -130,16 +159,45 @@ class AAAWorkflowTests(unittest.TestCase):
             "git@github.com:Julia4121/drone_platform.git", platform_sha + "\trefs/heads/main",
             "git@github.com:Julia4121/new_sensor.git", source_sha + "\trefs/heads/main",
         ]
-        ), patch.object(aaa, "_pi_git_access", side_effect=[False, True]) as access, patch.object(
-            aaa, "_pi_disarmed"
-        ) as disarmed, patch.object(aaa, "_run", side_effect=run), patch.object(
-            aaa, "_run_logged", return_value=0
-        ), patch.object(aaa, "_ssh", side_effect=ssh):
-            result = aaa.deploy(self.settings, job_dir, request)
+        ), patch.object(aaa, "_onboard_network", return_value=aaa.OnboardNetwork(
+            aaa.AAA_PI, aaa.VICON_PROFILES[0], True, "Vicon Git failed",
+        )), patch.object(aaa, "_pi_git_error", steps.git_error), patch.object(
+            aaa, "_switch_pi_wifi", steps.switch,
+        ), patch.object(aaa, "_pi_network_command", steps.network), patch.object(
+            aaa, "_pi_disarmed", steps.disarmed,
+        ), patch.object(aaa, "_run", steps.run), patch.object(
+            aaa, "_run_logged", steps.run_logged,
+        ), patch.object(aaa, "_ssh", return_value=f"{platform_sha}\n{source_sha}\n/opt/ros/new_sensor"):
+            if hotspot_error:
+                with self.assertRaisesRegex(RuntimeError, r"(?s)Vicon Git failed.*Hotspot Git failed.*restore"):
+                    aaa.deploy(self.settings, job_dir, request)
+                return None, steps
+            return aaa.deploy(self.settings, job_dir, request), steps
+
+    def test_deployment_switches_to_hotspot_then_restores_vicon_before_stopping_it(self) -> None:
+        result, steps = self._deploy_with_hotspot(None)
         self.assertTrue(result["used_hotspot"])
-        self.assertEqual(access.call_args_list[1].args[0], aaa.HOTSPOT_PI)
-        disarmed.assert_called_once_with(self.settings, aaa.HOTSPOT_PI)
-        self.assertEqual([command[-1] for command in commands], ["pi", "normal"])
+        vicon = aaa.VICON_PROFILES[0]
+        hotspot_script = str(self.settings.platform / "scripts/networking/operator_network.sh")
+        self.assertEqual(steps.mock_calls[:6], [
+            call.disarmed(self.settings, aaa.AAA_PI),
+            call.run([hotspot_script, "hotspot"], timeout=30),
+            call.switch(aaa.AAA_PI, aaa.HOTSPOT_PROFILE, aaa.HOTSPOT_PI, (aaa.HOTSPOT_PROFILE,)),
+            call.git_error(aaa.HOTSPOT_PI, "git@github.com:Julia4121/drone_platform.git", "git@github.com:Julia4121/new_sensor.git"),
+            call.disarmed(self.settings, aaa.HOTSPOT_PI),
+            call.network(aaa.HOTSPOT_PI, "finish", "hotspot-checkpoint"),
+        ])
+        self.assertIn("scripts/onboard/deploy.py ros", steps.run_logged.call_args.args[0][-1])
+        self.assertEqual(steps.mock_calls[-3:], [
+            call.switch(aaa.HOTSPOT_PI, vicon, aaa.AAA_PI, (vicon,)),
+            call.network(aaa.AAA_PI, "finish", "vicon-checkpoint"),
+            call.run([hotspot_script, "normal"], timeout=60),
+        ])
+
+    def test_failed_hotspot_git_check_leaves_rollback_pending_without_installing(self) -> None:
+        _, steps = self._deploy_with_hotspot("Hotspot Git failed")
+        steps.network.assert_not_called()
+        steps.run_logged.assert_not_called()
 
     def _flight_inputs(self, status: str = "passed", disarm_after: bool = True) -> tuple[Path, dict]:
         bringup = self.settings.jobs / ("p" * 32) / "atlas_bringup"

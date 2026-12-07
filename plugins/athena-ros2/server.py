@@ -221,8 +221,8 @@ def run_simulation_test(
     "failsafe" tests a planned PX4 response. "diagnostic" is ground-only.
 
     Set headed=True when the user wants to watch the run in a Gazebo window.
-    After a flight passes, another flight is refused unless
-    rerun_after_pass_reason names a plan requirement the passing run misses.
+    After a flight passes, another simulation flight requires
+    rerun_after_pass_reason naming a pending simulation requirement.
     """
 
     return run_test(

@@ -1,17 +1,33 @@
 """Host-side MCP entry point for supervised AAA operations.
 
-Each tool starts a background job and returns its job_id at once; poll
-aaa_status for progress and the result. The jobs run in order: deploy_onboard,
-check_onboard, prepare_aaa, then run_aaa_test.
+Use preflight_onboard to diagnose Pi connectivity. After preflight, poll
+aaa_status for each background job: deploy_onboard, check_onboard, prepare_aaa,
+then run_aaa_test.
 """
 
+import subprocess
 from typing import Literal
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
-from aaa_workflow import Settings, read_job, start_job
+from aaa_workflow import Settings, onboard_preflight, read_job, start_job
 
 mcp = MCPServer("athena-aaa")
+
+
+@mcp.tool()
+def preflight_onboard(repository_path: str, source_sha: str, project_dir: str | None = None) -> dict[str, object]:
+    """Check laptop-to-Pi SSH, Pi-to-Git access, and any required hotspot setup.
+
+    The check leaves the Pi on its current network. A successful response
+    with hotspot_switch_required=true means deploy_onboard must switch Wi-Fi
+    after the operator's disarm and propeller-removal confirmation.
+    """
+    try:
+        return onboard_preflight(Settings.from_env(project_dir), repository_path, source_sha)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool()
@@ -32,9 +48,14 @@ def deploy_onboard(
     of the feature repository and drone_platform. simulation_result_path is the
     result.json of a passing run_simulation_test flight with
     drone_model="dev_drone" on that same clean commit. Set
-    props_removed_confirmed only after the operator confirms it.
+    props_removed_confirmed only after the operator confirms PX4 is disarmed
+    and all propellers are removed. Connectivity preflight runs before the
+    job is queued. The worker switches to the hotspot if Git requires it.
     """
 
+    if not props_removed_confirmed:
+        raise ToolError("Confirm PX4 is disarmed and all propellers are removed before deployment.")
+    preflight_onboard(repository_path, source_sha, project_dir)
     return start_job("deploy", {
         "repository_path": repository_path,
         "package_name": package_name,

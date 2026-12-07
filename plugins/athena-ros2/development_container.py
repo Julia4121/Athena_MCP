@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -21,6 +22,33 @@ from workspace import (
 IDLE_SECONDS = 300
 IMAGE = "drone-development-jazzy:latest"
 CONTAINER_PLUGIN = "/opt/athena_ros2_plugin"
+X11_SOCKETS = Path("/tmp/.X11-unix")
+CONTAINER_XAUTHORITY = "/run/athena-xauthority"
+
+
+def _desktop_display() -> tuple[str, str] | None:
+    """Find the local X11 or XWayland display, even from a background Codex process."""
+
+    display = os.environ.get("DISPLAY", "")
+    authority = os.environ.get("XAUTHORITY", "")
+    if not display:
+        manager_env = os.environ.copy()
+        manager_env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        try:
+            result = subprocess.run(
+                ["systemctl", "--user", "show-environment"],
+                env=manager_env, capture_output=True, text=True, check=True, timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        desktop = dict(line.split("=", 1) for line in result.stdout.splitlines()
+                       if line.startswith(("DISPLAY=", "XAUTHORITY=")))
+        display = desktop.get("DISPLAY", "")
+        authority = desktop.get("XAUTHORITY", "")
+    match = re.fullmatch(r"(?:unix)?:([0-9]+)(?:\.[0-9]+)?", display)
+    if not match or not (X11_SOCKETS / f"X{match[1]}").is_socket():
+        return None
+    return display, authority or str(Path.home() / ".Xauthority")
 
 
 class DevelopmentContainer:
@@ -37,6 +65,40 @@ class DevelopmentContainer:
         self._active = 0
         self._closed = False
         self._px4_cache: Path | bool | None = None
+        self._x11_auth: tempfile.TemporaryDirectory | None = None
+
+    def _display_options(self) -> list[str]:
+        desktop = _desktop_display()
+        if desktop is None:
+            return []
+        display, authority = desktop
+        options = ["--env", f"DISPLAY={display}", "--volume", f"{X11_SOCKETS}:{X11_SOCKETS}:ro"]
+        try:
+            entries = subprocess.run(
+                ["xauth", "-f", authority, "nlist", display],
+                capture_output=True, check=True, timeout=3,
+            ).stdout.splitlines()
+            if not entries:
+                return options
+            self._x11_auth = tempfile.TemporaryDirectory(prefix="athena-x11-")
+            cookie = Path(self._x11_auth.name) / "Xauthority"
+            cookie.touch(mode=0o600)
+            # FamilyWild lets the selected display cookie match inside Docker's hostname.
+            subprocess.run(
+                ["xauth", "-f", str(cookie), "nmerge", "-"],
+                input=b"".join(b"ffff" + entry[4:] + b"\n" for entry in entries),
+                capture_output=True, check=True, timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            self._clear_display_auth()
+            return options
+        return [*options, "--env", f"XAUTHORITY={CONTAINER_XAUTHORITY}",
+                "--volume", f"{cookie}:{CONTAINER_XAUTHORITY}:ro"]
+
+    def _clear_display_auth(self) -> None:
+        if self._x11_auth is not None:
+            self._x11_auth.cleanup()
+            self._x11_auth = None
 
     def _start(self) -> None:
         if self._process is not None and self._process.poll() is None:
@@ -66,10 +128,6 @@ class DevelopmentContainer:
                     command.extend(["--volume", f"{directory}:{directory}:ro"])
         if Path("/dev/dri").is_dir():
             command.extend(["--device", "/dev/dri"])
-        if display := os.environ.get("DISPLAY"):
-            if Path("/tmp/.X11-unix").is_dir():
-                subprocess.run(["xhost", "+local:docker"], stdout=subprocess.DEVNULL, check=True, timeout=5)
-                command.extend(["--env", f"DISPLAY={display}", "--volume", "/tmp/.X11-unix:/tmp/.X11-unix:rw"])
         if (socket := os.environ.get("SSH_AUTH_SOCK")) and Path(socket).is_socket():
             command.extend(["--env", "SSH_AUTH_SOCK=/ssh-agent", "--volume", f"{socket}:/ssh-agent"])
         known_hosts = Path.home() / ".ssh/known_hosts"
@@ -82,11 +140,12 @@ class DevelopmentContainer:
 
         # The attached stdin pipe keeps cat alive. Closing it or losing this
         # server makes the container exit and lets Docker remove it.
-        self._process = subprocess.Popen(
-            [*command, IMAGE, "sh", "-c", "exec cat >/dev/null"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-        )
         try:
+            command.extend(self._display_options())
+            self._process = subprocess.Popen(
+                [*command, IMAGE, "sh", "-c", "exec cat >/dev/null"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            )
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 if self._process.poll() is not None:
@@ -106,6 +165,7 @@ class DevelopmentContainer:
     def _stop(self) -> None:
         process = self._process
         if process is None:
+            self._clear_display_auth()
             return
         self._process = None
         process.stdin.close()
@@ -119,6 +179,8 @@ class DevelopmentContainer:
                 if process.poll() is None:
                     process.kill()
                 process.wait()
+        finally:
+            self._clear_display_auth()
 
     def _expire(self, deadline: float) -> None:
         with self._lock:

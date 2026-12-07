@@ -56,11 +56,12 @@ _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 
 
 def logged_parameter(line: str, name: str) -> int | float | None:
-    """Parse a PX4 console line that reports a value for name (param set or param show)."""
+    """Parse a PX4 parameter readback from the console."""
 
-    if re.search(rf"\b{re.escape(name)}\b", line) is None:
-        return None
-    match = re.search(rf"-> new:\s*({_NUMBER})", line) or re.search(rf":\s*({_NUMBER})(?:\s|$)", line)
+    match = re.fullmatch(
+        rf"[x ]\s*[+*]?\s*{re.escape(name)}\s+\[\d+,\d+\]\s*:\s*({_NUMBER})\s*",
+        line,
+    )
     if match is None:
         return None
     value = float(match.group(1))
@@ -208,7 +209,7 @@ class Supervisor:
         return response.returncode == 0 and found, (response.stderr or response.stdout)[-500:]
 
     def _read_logs(self) -> None:
-        """Take readiness and PX4's latest logged parameter values from new log lines."""
+        """Read process readiness and explicit parameter readbacks from new log lines."""
 
         if any("session established" in line for line in self._xrce_log.new_lines()):
             self.readiness["xrce_session"] = True
@@ -219,6 +220,21 @@ class Supervisor:
                 value = logged_parameter(line, name)
                 if value is not None:
                     self.observed_parameters[name] = value
+
+    def _parameters_probe(self) -> tuple[bool, str]:
+        self._read_logs()
+        self.readiness_details["px4_parameters_observed"] = dict(self.observed_parameters)
+        differences = []
+        for name, requested in self.px4_parameters.items():
+            observed = self.observed_parameters.get(name)
+            # The PX4 console rounds float parameters to four decimal places.
+            tolerance = 0 if isinstance(requested, int) else 0.0000501
+            if observed is None:
+                differences.append(f"{name} requested {requested}, no readback")
+            elif not math.isclose(requested, observed, rel_tol=0, abs_tol=tolerance):
+                differences.append(f"{name} requested {requested}, observed {observed}")
+        self.readiness_details["px4_parameter_differences"] = differences
+        return not differences, ", ".join(differences)
 
     def _ros_probe(self) -> tuple[bool, str]:
         response = _run(["ros2", "topic", "list", "--no-daemon"], self.env, timeout=5)
@@ -278,7 +294,6 @@ class Supervisor:
                 **{f"PX4_PARAM_{name}": str(value) for name, value in self.px4_parameters.items()},
             }
         )
-        # rcS applies PX4_PARAM_* before the airframe defaults, so these values win.
         px4_build = Path(px4_root) / "build/px4_sitl_default"
         px4_working = self.log_dir.parent / "px4_rootfs"
         px4_working.mkdir()
@@ -290,13 +305,19 @@ class Supervisor:
             px4_env,
             px4=True,
         )
-        if px4.stdin is not None:
-            # Log the values PX4 holds after startup for px4_parameters_observed.
-            px4.stdin.write("".join(f"param show {name}\n" for name in self.px4_parameters).encode())
-            px4.stdin.flush()
         bridges = _sensor_bridges(Path(self.args.drone_sdf))
         self._start("ros_gz_bridge", ["ros2", "run", "ros_gz_bridge", "parameter_bridge", *bridges], self.env)
         self._wait("px4_telemetry", self._ros_probe, seconds=110)
+        # PX4 skips a write when the requested value equals the current default.
+        # Apply the values again after the airframe has set its own defaults.
+        self.phase = "px4_parameters"
+        if px4.stdin is None:
+            raise RuntimeError("PX4 console is unavailable for parameter verification.")
+        commands = "".join(f"param set {name} {value}\nparam show {name}\n"
+                           for name, value in self.px4_parameters.items())
+        px4.stdin.write(commands.encode())
+        px4.stdin.flush()
+        self._wait("px4_parameters", self._parameters_probe, seconds=10)
         self.phase = "ready"
         self._status()
         while not self.stop_requested:

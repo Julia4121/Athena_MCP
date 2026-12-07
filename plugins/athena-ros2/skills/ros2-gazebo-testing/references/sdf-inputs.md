@@ -24,13 +24,15 @@ configurator_root="${ATHENA_CONFIGURATOR_ROOT:-$HOME/Projects/agentic.worktrees/
 python3 "$sdf_tool" inspect-drone "$drone_sdf"
 ```
 
-For an empty configurator room, such as a plan's "empty TripleA room", pass this manifest as `environment.json` with `"environment"` set to `"tripleA"` (34 × 15.5 × 10.8 m) or `"basement"` (30 × 2.5 × 3.5 m), and write the output under `agent/athena/fixtures/<scenario-id>/`. Do not write a room SDF by hand: the generator adds the Gazebo systems that the drone's PX4 sensors need, and without them PX4 never reports a local position.
+For an empty configurator room, such as a plan's "empty TripleA room", pass this manifest as `environment.json` with `"environment"` set to `"tripleA"` (34 × 15.5 × 10.8 m) or `"basement"` (30 × 2.5 × 3.5 m), and write the output under `agent/athena/fixtures/<scenario-id>/`. The generator adds the Gazebo systems that the selected drone's sensors need.
 
 ```json
 {"environment": "tripleA", "pillars": {"shape": "circular", "radius_m": 0.2, "length_m": 0.4, "width_m": 0.4, "count": 0, "placement": "manual", "positions": []}, "objects": []}
 ```
 
-Use the configurators' manifest format. Drone sensor entries include the sensor ID and its position and rotation in the configurator's coordinate system. Retain the baseline PX4 sensors and include the sensors the task needs. Environment manifests include the room preset, pillar shape and dimensions even for a zero pillar count, and any objects. Use the selected model's SDF as `--model-sdf` so the environment generator can include the systems needed by its sensors.
+Use the configurators' manifest format. Drone sensor entries include the sensor ID and its position and rotation in the configurator's coordinate system. The runner requires IMU, magnetometer, and air-pressure sensors. Add the sensors needed for the agreed localization method and scenario. GPS uses NavSat, VIO uses a suitable camera and IMU, and external vision supplies pose from outside the drone SDF. The bundled Dev SDF includes both an RGB camera and NavSat.
+
+Environment manifests include the room preset, pillar shape and dimensions even for a zero pillar count, and any objects. Use the selected model's SDF as `--model-sdf` so the environment generator can include the systems needed by its declared sensors. A world with a simulated magnetometer still needs `<spherical_coordinates>` when the drone has no NavSat.
 
 For read-only planning, omit `--output` to print the SDF preview. Pass `-` to `inspect-drone` to read a preview from stdin. The inventory reports declared types, links, topics, frames, poses, and rates. Resolve any reported SDF includes and inspect the included models before concluding that a sensor is absent. Confirm required ROS topics against the bridge configuration and identify any values that Gazebo or the bridge supplies at runtime.
 

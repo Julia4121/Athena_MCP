@@ -261,11 +261,26 @@ def test_preflight_names_missing_flight_sensor_systems(tmp_path: Path) -> None:
     assert "magnetometer" not in message
 
 
-def test_preflight_requires_spherical_coordinates_for_gps_and_magnetometer(tmp_path: Path) -> None:
+@pytest.mark.parametrize("navsat", [True, False])
+def test_preflight_requires_spherical_coordinates_for_simulated_sensors(tmp_path: Path, navsat: bool) -> None:
     _, world = _assets(tmp_path)
+    drone = DEV_DRONE_SDF
     text = WORLD_SDF
+    if not navsat:
+        model = ET.parse(DEV_DRONE_SDF)
+        link = model.find("./model/link[@name='base_link']")
+        link.remove(link.find("sensor[@type='navsat']"))
+        drone = tmp_path / "no_gps.sdf"
+        model.write(drone, encoding="utf-8")
+        text = text.replace('<plugin filename="gz-sim-navsat-system"/>', '')
+
+    world.write_text(text, encoding="utf-8")
+    runner._preflight(drone, world, 10)
+
     start = text.index("<spherical_coordinates>")
     end = text.index("</spherical_coordinates>") + len("</spherical_coordinates>")
     world.write_text(text[:start] + text[end:], encoding="utf-8")
-    with pytest.raises(ValueError, match="spherical_coordinates"):
-        runner._preflight(DEV_DRONE_SDF, world, 10)
+    with pytest.raises(ValueError, match="spherical_coordinates") as error:
+        runner._preflight(drone, world, 10)
+    assert "magnetometer" in str(error.value)
+    assert ("navsat" in str(error.value)) == navsat

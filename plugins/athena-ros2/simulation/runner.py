@@ -339,31 +339,30 @@ def _preflight(drone: Path, world: Path, timeout_seconds: int) -> None:
         for sensor_type, (filename, name) in FLIGHT_SENSOR_SYSTEMS.items()
         if sensor_type in sensor_types and filename not in world_systems
     ]
-    if sensor_types & {"navsat", "magnetometer"} and world_element.find("spherical_coordinates") is None:
+    geodetic_sensors = sensor_types & {"navsat", "magnetometer"}
+    if geodetic_sensors and world_element.find("spherical_coordinates") is None:
+        sensor_names = ", ".join(sorted(geodetic_sensors))
         raise ValueError(
-            "The world SDF has no <spherical_coordinates>, so Gazebo's GPS has no fix and its magnetometer "
-            "reads almost no field, and PX4 fails its preflight checks. Generate the world as described in "
-            "sdf-inputs.md instead of writing it by hand; do not change the drone SDF to work around this."
+            f"The world SDF needs <spherical_coordinates> for simulated sensors ({sensor_names}). "
+            "Generate the world as described in sdf-inputs.md."
         )
     if absent:
         lines = "\n".join(f'  <plugin filename="{filename}" name="{name}"/>' for filename, name in absent)
         raise ValueError(
-            "The world SDF lacks the Gazebo systems that run the drone's PX4 flight sensors, so PX4 would "
-            "never get a local position. Generate the world as described in sdf-inputs.md, or add these "
-            "inside <world>:\n" + lines
+            "The world SDF lacks Gazebo systems for sensors declared in the drone SDF. "
+            "Generate the world as described in sdf-inputs.md, or add these inside <world>:\n" + lines
         )
 
 
 CODE_FINGERPRINT_FILE = "code_fingerprint.json"
 FINGERPRINT_CACHE_FILE = "fingerprint_cache.json"
 _FINGERPRINT_SKIP_PARTS = {"vendor", "__pycache__", "build", "install", "log"}
-SCENARIO_COMPLETE = (
-    "The scenario is complete: report the passing run's evidence, keep the code that passed, "
-    "and list further changes as follow-ups."
+SIMULATION_HANDOFF = (
+    "Use this simulation pass as evidence and continue any remaining validation in the agreed "
+    "plan, including supervised AAA when in scope."
 )
 RERUN_RULE = (
-    "Another full flight needs rerun_after_pass_reason naming a plan requirement that the "
-    "passing run misses."
+    "Another full flight needs rerun_after_pass_reason naming a pending simulation requirement."
 )
 
 
@@ -470,7 +469,7 @@ def _guard_rerun_after_pass(
             detail = "Files changed since that pass: " + ", ".join(changed[:12])
         raise ValueError(
             f"Flight run {previous_dir.name} already passed every test assertion. {detail}. "
-            f"{SCENARIO_COMPLETE} {RERUN_RULE}"
+            f"{SIMULATION_HANDOFF} {RERUN_RULE}"
         )
     return {"previous_pass": previous_dir.name, "reason": reason.strip(), "changed_files": changed}
 
@@ -757,7 +756,7 @@ def _check_inputs(
         raise ValueError("test_argv must be a non-empty list of command arguments.")
     _require_executable(test_argv[0], workspace)
     if headed and not os.environ.get("DISPLAY"):
-        raise ValueError("headed=True needs a desktop display; the Athena container has no DISPLAY.")
+        raise ValueError("No local X11 or XWayland display is available to Athena for headed Gazebo.")
     if record_topics and any(not topic.startswith("/") for topic in record_topics):
         raise ValueError("record_topics must contain absolute ROS topic names.")
     drone = _resolve_drone_sdf(drone_model, drone_sdf)
@@ -915,7 +914,7 @@ def _start_bringup(
     if headed:
         # The bringup runs a headless server; attach a GUI client in the same
         # Gazebo partition. Finalization stops it with the other processes.
-        run.start("gazebo_gui", ["gz", "sim", "-g"])
+        run.start("gazebo_gui", ["env", "QT_QPA_PLATFORM=xcb", "QT_X11_NO_MITSHM=1", "gz", "sim", "-g"])
 
 
 def _start_recording(run: _Run, drone: Path, record_topics: list[str] | None) -> None:
@@ -965,6 +964,9 @@ def _run_test_command(run: _Run, test_argv: list[str], timeout_seconds: int) -> 
     test = run.start("test", test_argv)
     deadline = time.monotonic() + timeout_seconds
     while True:
+        gui = run.processes.get("gazebo_gui")
+        if gui is not None and (code := gui.poll()) is not None:
+            raise RuntimeError(f"The Gazebo window closed during the simulation ({code}); see gazebo_gui.log.")
         test_code = test.poll()
         if test_code is not None:
             result["test_exit_code"] = test_code
@@ -1024,7 +1026,8 @@ def _finalize(run: _Run, test_kind: config.TestKind, source_repository_path: str
     if source_repository_path is not None:
         try:
             result["source_revision_end"] = _source_revision(run.workspace, source_repository_path)
-            if result["source_revision_end"] != result.get("source_revision"):
+            initial_revision = result.get("source_revision")
+            if initial_revision is not None and result["source_revision_end"] != initial_revision:
                 result["diagnostics"].append("The source checkout changed during simulation.")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             result["diagnostics"].append(f"Could not verify source checkout after simulation: {exc}")
@@ -1034,8 +1037,8 @@ def _finalize(run: _Run, test_kind: config.TestKind, source_repository_path: str
         _verify_flight_completion(result)
     if _flight_passed(result):
         result["next_step"] = (
-            f"This flight passed every test assertion. {SCENARIO_COMPLETE} Do not edit the "
-            f"application, test, package files, or docs. {RERUN_RULE}"
+            f"This simulated flight passed every test assertion. {SIMULATION_HANDOFF} "
+            f"Keep the verified source revision for the handoff. {RERUN_RULE}"
         )
     if result["diagnostics"] or result["test_exit_code"] not in (None, 0):
         result["failure_summary"] = {

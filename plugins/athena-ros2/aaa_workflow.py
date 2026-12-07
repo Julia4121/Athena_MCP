@@ -40,6 +40,9 @@ from workspace import (
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
 AAA_PI = "192.168.200.28"
 HOTSPOT_PI = "10.42.0.92"
+HOTSPOT_PROFILE = "DronePiNet"
+LAPTOP_HOTSPOT_PROFILE = "drone-pi-usb-hotspot"
+VICON_PROFILES = ("vicon-flyingroom-5g2", "vicon-flyingroom-5g")
 DASHBOARD_URL = "http://127.0.0.1:8081"
 BRIDGE_URL = "http://127.0.0.1:8765"
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=5")
@@ -198,13 +201,118 @@ def _verified_simulation(settings: Settings, checkout: Path, sha: str, raw_resul
     return str(result_path)
 
 
-def _pi_git_access(address: str, platform_url: str, source_url: str) -> bool:
-    for url in (platform_url, source_url):
+@dataclass(frozen=True)
+class OnboardNetwork:
+    address: str
+    vicon_profile: str = "vicon"
+    needs_hotspot: bool = False
+    vicon_error: str | None = None
+
+
+def _pi_git_error(address: str, platform_url: str, source_url: str) -> str | None:
+    for name, url in (("platform", platform_url), ("feature", source_url)):
         try:
-            _ssh(address, "git ls-remote " + shlex.quote(url) + " HEAD >/dev/null", timeout=25)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired):
-            return False
-    return True
+            _ssh(address, "GIT_TERMINAL_PROMPT=0 git ls-remote " + shlex.quote(url) + " HEAD >/dev/null", timeout=10)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            return f"{name} Git access from the Pi at {address} failed: {str(exc).replace(url, name)}"
+    return None
+
+
+def _pi_wifi_profile(address: str) -> str:
+    return _ssh(address, "nmcli -g GENERAL.CONNECTION device show wlan0", timeout=7)
+
+
+def _probe_pi(address: str, profiles: Sequence[str]) -> tuple[str | None, str | None]:
+    try:
+        profile = _pi_wifi_profile(address)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return None, f"SSH to the Pi at {address} failed: {exc}"
+    if profile not in profiles:
+        return None, f"The Pi at {address} reports Wi-Fi profile {profile!r}; expected {' or '.join(profiles)}."
+    return profile, None
+
+
+def _check_laptop_hotspot() -> None:
+    profile = os.environ.get("PI_HOTSPOT_PROFILE", LAPTOP_HOTSPOT_PROFILE)
+    settings = _run([
+        "nmcli", "-g", "connection.interface-name,802-11-wireless.mode,802-11-wireless.ssid,ipv4.method",
+        "connection", "show", "id", profile,
+    ], timeout=5).splitlines()
+    if len(settings) != 4 or settings[1:] != ["ap", HOTSPOT_PROFILE, "shared"]:
+        raise RuntimeError(f"Configure {profile} as a shared {HOTSPOT_PROFILE} access point on the USB adapter.")
+    interface = os.environ.get("WIFI_IFACE") or settings[0]
+    if not interface or interface == "--":
+        raise RuntimeError(f"Bind {profile} to the USB Wi-Fi adapter or set WIFI_IFACE.")
+    if _run(["nmcli", "-g", "GENERAL.TYPE", "device", "show", interface], timeout=5) != "wifi":
+        raise RuntimeError(f"Connect the Wi-Fi adapter {interface} configured for {profile}.")
+    for destination in (AAA_PI, "1.1.1.1"):
+        route = _run(["ip", "-4", "route", "get", destination], timeout=5).split()
+        if "dev" not in route or route[route.index("dev") + 1] == interface:
+            raise RuntimeError(f"Use a separate Wi-Fi adapter for {HOTSPOT_PROFILE} so {interface} can leave its client network.")
+
+
+def _pi_network_command(address: str, *arguments: str, timeout: int = 12) -> str:
+    return _ssh(address, shlex.join(["sudo", "-n", "/usr/local/sbin/aaa-deploy-network", *arguments]), timeout=timeout)
+
+
+def _onboard_network(platform_url: str, source_url: str) -> OnboardNetwork:
+    vicon, vicon_error = _probe_pi(AAA_PI, VICON_PROFILES)
+    if vicon:
+        vicon_error = _pi_git_error(AAA_PI, platform_url, source_url)
+        if vicon_error is None:
+            return OnboardNetwork(AAA_PI, vicon)
+
+    hotspot, hotspot_error = _probe_pi(HOTSPOT_PI, (HOTSPOT_PROFILE,))
+    if hotspot:
+        hotspot_error = _pi_git_error(HOTSPOT_PI, platform_url, source_url)
+        if hotspot_error:
+            raise RuntimeError(f"{vicon_error}\n{hotspot_error}")
+    if not vicon and not hotspot:
+        raise RuntimeError(f"{vicon_error}\n{hotspot_error}\nRestore either Pi network before deploying.")
+
+    address = HOTSPOT_PI if hotspot else AAA_PI
+    try:
+        _check_laptop_hotspot()
+        _pi_network_command(address, "check")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(
+            f"{vicon_error}\nHotspot handoff preflight failed: {exc}\n"
+            "Verify the laptop USB hotspot profile and the Pi's platform Wi-Fi helper (aaa-deploy-network)."
+        ) from exc
+    return OnboardNetwork(address, vicon or "vicon", not hotspot, vicon_error)
+
+
+def onboard_preflight(settings: Settings, repository_path: str, source_sha: str) -> dict[str, object]:
+    source_url = _manifest_url(settings, repository_path, source_sha)
+    platform_url = git(settings.platform, "remote", "get-url", "origin")
+    plan = _onboard_network(platform_url, source_url)
+    return {
+        "pi_address": plan.address,
+        "git_reachable": not plan.needs_hotspot,
+        "hotspot_switch_required": plan.needs_hotspot,
+        "vicon_error": plan.vicon_error,
+    }
+
+
+def _switch_pi_wifi(address: str, profile: str, target: str, expected: Sequence[str]) -> str:
+    try:
+        checkpoint = _pi_network_command(address, "switch", profile, timeout=30)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        hint = "\nCheck the USB adapter's band and channel if the hotspot is missing from the scan." if profile == HOTSPOT_PROFILE else ""
+        raise RuntimeError(f"Could not start the Pi Wi-Fi switch to {profile}: {exc}{hint}") from exc
+    if not re.fullmatch(r"/org/freedesktop/NetworkManager/Checkpoint/[0-9]+", checkpoint):
+        raise RuntimeError("The Pi returned an invalid Wi-Fi checkpoint. The previous connection will recover on timeout.")
+    deadline = time.monotonic() + 35
+    error = None
+    while time.monotonic() < deadline:
+        connected, error = _probe_pi(target, expected)
+        if connected:
+            return checkpoint
+        time.sleep(1)
+    raise RuntimeError(
+        f"Pi Wi-Fi switch to {profile} at {target} timed out: {error}. "
+        "NetworkManager will restore its previous Wi-Fi connection."
+    )
 
 
 def _pi_disarmed(settings: Settings, address: str) -> None:
@@ -247,17 +355,18 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
     if _published_main(checkout) != source_sha:
         raise ValueError("Publish the feature main commit before Pi deployment")
 
-    # A failure keeps whichever Pi route works, for operator recovery.
     network = str(settings.platform / "scripts/networking/operator_network.sh")
-    address = AAA_PI
-    used_hotspot = False
-    if not _pi_git_access(address, platform_url, source_url):
-        _run([network, "pi"], timeout=90)
-        address = HOTSPOT_PI
-        used_hotspot = True
-        if not _pi_git_access(address, platform_url, source_url):
-            raise RuntimeError("The Pi cannot fetch both Git repositories over the hotspot")
+    plan = _onboard_network(platform_url, source_url)
+    address = plan.address
     _pi_disarmed(settings, address)
+    if plan.needs_hotspot:
+        _run([network, "hotspot"], timeout=30)
+        checkpoint = _switch_pi_wifi(address, HOTSPOT_PROFILE, HOTSPOT_PI, (HOTSPOT_PROFILE,))
+        address = HOTSPOT_PI
+        if error := _pi_git_error(address, platform_url, source_url):
+            raise RuntimeError(f"{plan.vicon_error}\n{error}\nNetworkManager will restore the Pi's Vicon connection.")
+        _pi_disarmed(settings, address)
+        _pi_network_command(address, "finish", checkpoint)
     log = job_dir / "deployment.log"
     code = _run_logged(
         _ssh_command(address, "cd ~/drone-platform/repo && python3 scripts/onboard/deploy.py ros"),
@@ -273,8 +382,15 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
     lines = _ssh(address, check).splitlines()
     if len(lines) < 3 or lines[0] != platform_sha or lines[1] != source_sha:
         raise RuntimeError(f"Pi commit verification failed: {lines}")
+    used_hotspot = address == HOTSPOT_PI
     if used_hotspot:
-        _run([network, "normal"], timeout=60)
+        expected = VICON_PROFILES if plan.vicon_profile == "vicon" else (plan.vicon_profile,)
+        try:
+            checkpoint = _switch_pi_wifi(address, plan.vicon_profile, AAA_PI, expected)
+            _pi_network_command(AAA_PI, "finish", checkpoint)
+            _run([network, "normal"], timeout=60)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Pi ROS deployment and both commits verified. Network restoration failed: {exc}; see {log}") from exc
     return {
         "platform_sha": platform_sha,
         "source_sha": source_sha,

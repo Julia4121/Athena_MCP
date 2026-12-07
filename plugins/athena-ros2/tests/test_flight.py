@@ -17,6 +17,30 @@ sys.path.insert(
 from sim_bringup import flight, test_support
 
 
+def test_wait_ready_accepts_valid_launch_pose_before_current_mode_passes_preflight() -> None:
+    session = flight.FlightSession.__new__(flight.FlightSession)
+    session._closed = False
+    session._mode = None
+    session._subscriptions = []
+    session._status_received_ns = session._position_received_ns = session._land_received_ns = 1
+    session._types = dict.fromkeys(("status", "position", "land"), object)
+    session._support = Mock()
+    session.node = Mock()
+    session._ensure_command_channel = Mock()
+    session._fresh = Mock(return_value=True)
+    session._spin = Mock(side_effect=AssertionError("Telemetry is already ready"))
+    session._status = SimpleNamespace(nav_state=4, arming_state=1, pre_flight_checks_pass=False)
+    session._position = SimpleNamespace(
+        x=1.0, y=2.0, z=3.0, vx=0.0, vy=0.0, vz=0.0, heading=0.5,
+        xy_valid=True, z_valid=True, v_xy_valid=True, v_z_valid=True,
+    )
+    session._land = SimpleNamespace(landed=True)
+
+    assert session.wait_ready()["position_ned"] == [1.0, 2.0, 3.0]
+    assert session._launch_heading_rad == 0.5
+    session._spin.assert_not_called()
+
+
 def test_pose_uses_launch_relative_neu_and_rejects_nonfinite_values() -> None:
     session = flight.FlightSession.__new__(flight.FlightSession)
     session._origin = (5.0, -2.0, 0.3)
@@ -598,7 +622,7 @@ def test_manual_takeoff_default_deadline_scales_with_height() -> None:
     session._deadline.assert_called_once_with(25.0)
 
 
-def test_landing_accepts_fresh_auto_land_when_ack_is_missing() -> None:
+def test_landing_keeps_neutral_manual_input_through_disarm_when_ack_is_missing() -> None:
     class Status:
         ARMING_STATE_ARMED = 2
         ARMING_STATE_DISARMED = 1
@@ -628,7 +652,9 @@ def test_landing_accepts_fresh_auto_land_when_ack_is_missing() -> None:
     session._snapshot = Mock(return_value={"nav_state": 18})
 
     def missing_ack(*_args):
-        assert session._manual_stream is None
+        session._neutral_manual.assert_called_once()
+        session._prime.assert_called_once()
+        assert session._manual_stream is not None
         session._status.nav_state = Status.NAVIGATION_STATE_AUTO_LAND
         raise TimeoutError("No landing command acknowledgement")
 
@@ -636,6 +662,7 @@ def test_landing_accepts_fresh_auto_land_when_ack_is_missing() -> None:
         assert predicate(session._status)
 
     def finish_landing(_deadline):
+        assert session._manual_stream is not None
         session._land.landed = True
         session._status.arming_state = Status.ARMING_STATE_DISARMED
 
@@ -647,7 +674,7 @@ def test_landing_accepts_fresh_auto_land_when_ack_is_missing() -> None:
 
     assert result["landed"] and result["disarmed"]
     assert session._command.call_count == 1
-    assert session._stop_manual.call_count == 2
+    session._stop_manual.assert_called_once()
 
 
 def test_landing_requests_auto_land_mode_after_missing_ack_and_state() -> None:

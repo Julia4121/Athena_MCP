@@ -296,11 +296,13 @@ class FlightSession:
         status = self._status
         return (
             f"mode={self._mode}, nav_state={getattr(status, 'nav_state', None)}, "
-            f"armed={getattr(status, 'arming_state', None)}, failsafe={getattr(status, 'failsafe', None)}, "
+            f"arming_state={getattr(status, 'arming_state', None)}, failsafe={getattr(status, 'failsafe', None)}, "
+            f"gcs_connection_lost={getattr(status, 'gcs_connection_lost', None)}, "
             f"preflight={getattr(status, 'pre_flight_checks_pass', None)}, "
             f"status_age_s={(time.monotonic_ns() - self._status_received_ns) / 1e9 if self._status_received_ns else None}, "
             f"position={None if position is None else (position.x, position.y, position.z)}, "
             f"position_age_s={(time.monotonic_ns() - self._position_received_ns) / 1e9 if self._position_received_ns else None}, "
+            f"position_valid={self._valid_position()}, "
             f"heading_ready={getattr(position, 'heading_good_for_control', None)}, "
             f"landed={getattr(self._land, 'landed', None)}, "
             f"target_ned={target}, progress_m={progress}"
@@ -369,7 +371,7 @@ class FlightSession:
         )
 
     def wait_ready(self, timeout_seconds: float = 30) -> dict[str, Any]:
-        """Discover PX4 telemetry and capture the initial launch pose."""
+        """Wait for PX4 telemetry and capture the initial launch pose."""
 
         if self._closed:
             raise RuntimeError("FlightSession is closed.")
@@ -388,14 +390,14 @@ class FlightSession:
             self._subscriptions.append(
                 self.node.create_subscription(self._types[name], topic, callback, qos)
             )
-        # Discover the command channel now, so land() can request Auto Land
-        # right after it stops the manual stream, before PX4's manual-loss timer trips.
+        # Discover the command channel before flight actions need to use it.
         self._ensure_command_channel(deadline)
+        # PX4 reports pre-arm health for its current mode. The requested
+        # arming mode can have different requirements from the startup mode.
         while time.monotonic() < deadline:
             if (
                 self._status is not None
                 and self._fresh(self._status_received_ns)
-                and self._status.pre_flight_checks_pass
                 and self._valid_position()
                 and self._land is not None
                 and self._fresh(self._land_received_ns)
@@ -407,7 +409,7 @@ class FlightSession:
                 return self._snapshot()
             self._spin(deadline)
         raise TimeoutError(
-            f"PX4 flight telemetry or pre-arm checks did not become ready; {self._state()}"
+            f"PX4 flight telemetry did not become ready; {self._state()}"
         )
 
     def _snapshot(self) -> dict[str, Any]:
@@ -781,8 +783,7 @@ class FlightSession:
         ):
             return self._snapshot()
         self.set_mode("offboard", timeout_seconds=self._remaining(deadline))
-        if not self._status.pre_flight_checks_pass:
-            raise RuntimeError(f"PX4 pre-arm checks are not passing; {self._state()}")
+        self._wait_preflight_checks(deadline)
         self._arm_until_confirmed(deadline)
         self._anchor_origin_at_arming()
         return self._snapshot()
@@ -1537,12 +1538,11 @@ class FlightSession:
         if self._mode in {"altitude", "stabilized"} and not self._px4_failsafe():
             self.set_mode("position", timeout_seconds=self._remaining(deadline))
         self._approach_landing(deadline)
+        # Keep the pilot link active through landing. Center the sticks before
+        # requesting Auto Land so movement cannot trigger pilot takeover.
         self._neutral_manual()
         if self._manual_stream is not None:
             self._prime(self._manual_stream, 12, deadline)
-            # PX4 treats even centered manual samples as pilot takeover after
-            # Auto Land starts, so stop the stream before requesting Land.
-            self._stop_manual()
         observation_deadline = deadline
         missing_land_ack = False
         try:

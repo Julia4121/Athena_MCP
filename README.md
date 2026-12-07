@@ -48,7 +48,7 @@ codex plugin add athena-ros2@athena-mcp
 Restart Codex after installation. The plugin has two MCP entries:
 
 - `athena-ros2` runs on the laptop host and starts a development container on the session's first tool call. `build_packages` builds named ROS packages, and `dev_exec` runs debugging commands there. `build_world` prepares worlds there, and `run_simulation_test` runs Gazebo, PX4 SITL, and ROS and stores evidence under `/home/ws/agent/athena/simulation/`.
-- `athena-aaa` runs on the laptop host. `deploy_onboard`, `check_onboard`, `prepare_aaa`, and `run_aaa_test` start inspectable jobs; `aaa_status` reads their progress and artifacts. The physical flight path uses the maintained `drone_platform` launcher and Atlas runner/dashboard.
+- `athena-aaa` runs on the laptop host. `preflight_onboard` checks Pi SSH and Git access. `deploy_onboard`, `check_onboard`, `prepare_aaa`, and `run_aaa_test` start inspectable jobs; `aaa_status` reads their progress and artifacts. The physical flight path uses the maintained `drone_platform` launcher and Atlas runner/dashboard.
 
 Pass the host folder Codex was launched in as `project_dir` on Athena tool calls. An explicit `ATHENA_WORKSPACE` overrides it. Athena uses that folder directly. Its `src` directory holds imported repositories, and feature packages can live at the workspace root or under `src`. Sessions using the same folder share their source, build outputs, and logs, with build writes serialized.
 
