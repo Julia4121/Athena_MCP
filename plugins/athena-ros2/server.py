@@ -23,7 +23,7 @@ from development_container import DevelopmentContainer
 from processes import stop_group, tail
 from simulation import config
 from simulation.runner import BUNDLED_SCAFFOLD, ApplicationLaunch, SpawnPose, ros_runtime_environment, run_test
-from simulation.world import WorldObject, build_world_file
+from simulation.world import ModelInclude, WorldObject, build_world_file
 from workspace import CONTAINER_WORKSPACE, colcon_sources, resolve_workspace
 
 mcp = MCPServer("athena-ros2")
@@ -80,7 +80,7 @@ def dev_exec_environment() -> dict[str, str]:
     sim_bringup built in the workspace still takes precedence.
     """
 
-    environment = ros_runtime_environment()
+    environment = ros_runtime_environment(CONTAINER_WORKSPACE)
     environment["PYTHONPATH"] = os.pathsep.join(
         part for part in (environment.get("PYTHONPATH", ""), str(BUNDLED_SCAFFOLD)) if part
     )
@@ -173,17 +173,21 @@ WORKER_TOOLS["build_atlas"] = validate_call(build_atlas)
 def build_world(
     base_world_sdf: str,
     output_world_sdf: str,
-    objects: list[WorldObject],
+    objects: list[WorldObject] | None = None,
     project_dir: str | None = None,
+    model_includes: list[ModelInclude] | None = None,
 ) -> dict[str, object]:
-    """Add pillars, tables, chairs, and boxes to a copy of an empty supported room SDF.
+    """Add objects to an SDF world copy and validate it with Gazebo.
 
-    Paths are container paths under /home/ws; output_world_sdf must differ from
-    base_world_sdf. Object coordinates are Gazebo world metres (ENU) on the room
-    floor. Gazebo validates the result before it is written.
+    objects places pillars, tables, chairs, and boxes on the floor of a
+    supported empty room. model_includes places arbitrary Gazebo models by URI
+    and instance name in any single named world, including populated scenes.
+    Poses use world ENU metres and roll, pitch, yaw in radians. Put local models
+    under /home/ws/models/<name>/ and use model://<name>. For a bundled AprilTag
+    use model://apriltag_36h11_0. Output must be a different path under /home/ws.
     """
 
-    return build_world_file(CONTAINER_WORKSPACE, base_world_sdf, output_world_sdf, objects)
+    return build_world_file(CONTAINER_WORKSPACE, base_world_sdf, output_world_sdf, objects, model_includes)
 
 
 @development_tool

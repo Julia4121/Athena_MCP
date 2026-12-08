@@ -7,7 +7,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from simulation.world import WorldObject, build_world_file
+from simulation.world import ModelInclude, WorldObject, build_world_file
 
 
 def _empty_room(path: Path, width: float = 34, depth: float = 15.5, height: float = 10.8) -> None:
@@ -83,6 +83,48 @@ class BuildWorldTests(unittest.TestCase):
                 str(self.workspace), str(self.base), str(self.output),
                 [WorldObject(type="table", x_m=0, y_m=1.0)],
             )
+        self.assertEqual(self.output.read_bytes(), valid_output)
+
+    def test_adds_workspace_model_to_a_populated_world(self) -> None:
+        self.base.write_text(
+            '<sdf version="1.9"><world name="arena">'
+            '<model name="existing"><static>true</static><link name="link"/></model>'
+            '</world></sdf>'
+        )
+        original = self.base.read_bytes()
+        model = self.workspace / "models" / "fixture"
+        model.mkdir(parents=True)
+        (model / "model.config").write_text('<model><name>Fixture</name><sdf version="1.9">model.sdf</sdf></model>')
+        (model / "model.sdf").write_text(
+            '<sdf version="1.9"><model name="fixture"><static>true</static><link name="link"/></model></sdf>'
+        )
+        include = ModelInclude(
+            uri="model://fixture", name="wall_fixture", x_m=1, y_m=2, z_m=3,
+            roll_rad=0.1, pitch_rad=0.2, yaw_rad=0.3,
+        )
+        result = build_world_file(self.workspace, str(self.base), str(self.output), model_includes=[include])
+        self.assertEqual(self.base.read_bytes(), original)
+        self.assertEqual(result["world_name"], "arena")
+        self.assertEqual(result["objects"], [{"type": "model_include", **include.model_dump()}])
+        world = ET.parse(self.output).getroot().find("world")
+        self.assertIsNotNone(world.find("model[@name='existing']"))
+        self.assertEqual(world.findtext("include/name"), "wall_fixture")
+        self.assertEqual(world.findtext("include/uri"), "model://fixture")
+        self.assertEqual(world.findtext("include/pose"), "1 2 3 0.1 0.2 0.3")
+
+    def test_includes_bundled_tag_with_room_objects_and_preserves_valid_output(self) -> None:
+        tag = ModelInclude(uri="model://apriltag_36h11_0", name="marker", x_m=0, y_m=0, z_m=1)
+        result = build_world_file(
+            self.workspace, str(self.base), str(self.output),
+            objects=[WorldObject(type="table", x_m=-6, y_m=0)], model_includes=[tag],
+        )
+        self.assertEqual([obj["name"] for obj in result["objects"]], ["table_1", "marker"])
+        valid_output = self.output.read_bytes()
+        with self.assertRaisesRegex(ValueError, "must be unique"):
+            build_world_file(self.workspace, str(self.base), str(self.output), model_includes=[tag, tag])
+        broken = tag.model_copy(update={"uri": "model://missing_athena_test_model"})
+        with self.assertRaisesRegex(ValueError, "Gazebo rejected"):
+            build_world_file(self.workspace, str(self.base), str(self.output), model_includes=[broken])
         self.assertEqual(self.output.read_bytes(), valid_output)
 
 

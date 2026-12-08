@@ -38,9 +38,24 @@ For read-only planning, omit `--output` to print the SDF preview. Pass `-` to `i
 
 ## Complete the simulation world
 
-Generate missing files during execution under `agent/athena/fixtures/<scenario-id>/` in the host ROS workspace mounted at `/home/ws`. Stage any selected SDF from outside the mount in that directory and make its referenced assets resolvable in the container. Use the corresponding container paths for simulation. If a supplied world lacks required Gazebo systems, collision geometry, or scene objects, add the smallest change that satisfies the scenario in a copy in that same fixture directory. Use `build_world` for supported furniture and pillars when starting with an empty configurator room. For other additions, edit the world copy directly. Preserve existing geometry and plugins, and add the Gazebo Sensors system once when the selected drone needs rendering sensors. Check the additions, spawn pose, and flight clearance, then validate the completed copy with `gz sdf -k` in the development container.
+Generate missing files during execution under `agent/athena/fixtures/<scenario-id>/` in the host ROS workspace mounted at `/home/ws`. Stage any selected SDF from outside the mount in that directory and make its referenced assets resolvable in the container. Use the corresponding container paths for simulation. If a supplied world lacks required Gazebo systems, collision geometry, or scene objects, add the smallest change that satisfies the scenario in a copy in that same fixture directory. Preserve existing geometry and plugins, and add the Gazebo Sensors system once when the selected drone needs rendering sensors. Check the additions, spawn pose, and flight clearance, then validate the completed copy with `gz sdf -k` in the development container.
 
-`gz sdf` resolves `model://` URIs only through `SDF_PATH`; it ignores `GZ_SIM_RESOURCE_PATH`. `dev_exec` already puts the bundled models (`/opt/athena_ros2_plugin/models` and its `environments/` folder) on both paths. Prepend the folders the runner adds for the staged files: the world's folder, the drone SDF's folder, and that folder's parent. For example:
+Use `build_world.objects` for preset furniture and pillars in an empty configurator room. Use `build_world.model_includes` to add custom models, including to populated worlds. For a workspace model, place its `model.config`, `model.sdf`, and assets under `/home/ws/models/<name>/` and use `model://<name>`. Save the world copy beside its base when it references relative assets. Custom model placements use explicit ENU positions in metres and roll, pitch, and yaw in radians. The preset room footprint checks apply to `objects`.
+
+This `model_includes` entry places the bundled AprilTag 36h11 ID 0 at one metre height. The black-edged marker is 0.24 m across on a 0.30 m white square. The visible face points along local +Z, so the pitch here faces it along world +X.
+
+```json
+{
+  "uri": "model://apriltag_36h11_0",
+  "name": "wall_tag",
+  "x_m": 0,
+  "y_m": 0,
+  "z_m": 1,
+  "pitch_rad": 1.57079632679
+}
+```
+
+`gz sdf` uses `SDF_PATH` to resolve `model://` URIs. `dev_exec` already puts the bundled models and `/home/ws/models` on `SDF_PATH` and `GZ_SIM_RESOURCE_PATH`. For manual validation, add the directories that contain the staged world and drone assets. For example:
 
 ```bash
 fixture=/home/ws/agent/athena/fixtures/<scenario-id>

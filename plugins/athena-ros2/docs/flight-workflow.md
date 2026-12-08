@@ -16,6 +16,31 @@ Install the plugin, checkouts, and development image as described in the [README
 
 The host `athena-ros2` MCP entry starts a session-specific development container on its first tool call. Each container has its own network namespace and runs ROS domain 145 with local discovery. The plugin mount is read-only and `/home/ws` is the selected writable host workspace. Concurrent sessions can run simulations in separate workspaces. The development container shuts down at session close or after five minutes without an active tool call.
 
+```mermaid
+flowchart TB
+    Athena["Athena on the host"] --> A
+    Athena --> B
+
+    subgraph A["Docker container A"]
+        direction TB
+        GazeboA["Gazebo · partition A"] <--> PX4A["PX4 SITL"]
+        PX4A <-->|localhost:8888| AgentA["Micro XRCE-DDS agent"]
+        AgentA <--> ROSA["ROS 2 · domain 145"]
+    end
+
+    subgraph B["Docker container B"]
+        direction TB
+        GazeboB["Gazebo · partition B"] <--> PX4B["PX4 SITL"]
+        PX4B <-->|localhost:8888| AgentB["Micro XRCE-DDS agent"]
+        AgentB <--> ROSB["ROS 2 · domain 145"]
+    end
+
+    A --- WorkspaceA["Host workspace A → /home/ws"]
+    B --- WorkspaceB["Host workspace B → /home/ws"]
+```
+
+Each container has its own `localhost`, so both PX4 instances can use UDP port `8888` to reach their own agents. ROS 2 discovery stays local to each container, and Athena assigns each simulation run a unique Gazebo partition.
+
 Headed Gazebo uses the local X11 or XWayland desktop. Athena reads the display from Codex's environment or the logged-in desktop session and mounts the display socket and its authorization cookie read-only into the development container.
 
 The host `athena-aaa` entry uses the supervised `drone-aaa` container and the ROS domain configured by the platform launcher. The host serializes physical jobs across workspaces. Use the current preparation job ID when starting a flight. The development idle timer applies only to development containers.

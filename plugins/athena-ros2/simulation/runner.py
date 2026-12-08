@@ -27,7 +27,7 @@ from simulation.evidence import (
     select_topics,
     wait_for_recording,
 )
-from simulation.sdf import write_sdf
+from simulation.sdf import gazebo_model_paths, write_sdf
 from workspace import colcon_sources, git, ros_packages
 
 SIMULATION_LOCK_PATH = Path("/tmp/athena-ros2-simulation.lock")
@@ -101,13 +101,7 @@ def _join_paths(*values: str | Path | None) -> str:
     return os.pathsep.join(parts)
 
 
-def _with_bundled_models(value: str | None) -> str:
-    """Append the bundled model roots to a resource path, keeping existing entries first."""
-
-    return _join_paths(value, config.MODEL_ROOT, config.ENVIRONMENT_MODELS)
-
-
-def ros_runtime_environment() -> dict[str, str]:
+def ros_runtime_environment(workspace: Path | None = None) -> dict[str, str]:
     """Keep the MCP's Python venv out of ROS subprocesses and expose bundled models.
 
     `gz sim` resolves model:// URIs through GZ_SIM_RESOURCE_PATH, while
@@ -115,8 +109,7 @@ def ros_runtime_environment() -> dict[str, str]:
     """
 
     environment = os.environ.copy()
-    for variable in ("SDF_PATH", "GZ_SIM_RESOURCE_PATH"):
-        environment[variable] = _with_bundled_models(environment.get(variable))
+    gazebo_model_paths(environment, workspace)
     virtual_env = environment.pop("VIRTUAL_ENV", None)
     environment.pop("UV_PROJECT_ENVIRONMENT", None)
     if virtual_env:
@@ -864,10 +857,7 @@ def _scaffold_install(run: _Run, base_env: dict[str, str]) -> Path:
 
 def _run_environment(run: _Run, base_env: dict[str, str], scaffold: Path, drone: Path, world: Path) -> dict[str, str]:
     environment = _source_env([*_ros_setup_files(run.workspace), scaffold / "setup.bash"], base_env)
-    # The bundled models come first, then the selected drone's and world's own model folders.
-    resource_roots = (config.MODEL_ROOT, config.ENVIRONMENT_MODELS, drone.parent.parent, drone.parent, world.parent)
-    for variable in ("GZ_SIM_RESOURCE_PATH", "SDF_PATH"):
-        environment[variable] = _join_paths(*resource_roots, environment.get(variable))
+    gazebo_model_paths(environment, run.workspace, drone.parent.parent, drone.parent, world.parent)
     environment["GZ_PARTITION"] = "athena_" + run.result["run_id"].replace("-", "_")
     environment["ATHENA_SIMULATION_RUN_DIR"] = str(run.run_dir)
     environment["PYTHONPATH"] = _join_paths(

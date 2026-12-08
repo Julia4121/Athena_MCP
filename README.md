@@ -40,12 +40,42 @@ export ATHENA_ATLAS_ROOT="$HOME/path/to/atlas-checkout"
 export ATHENA_WORKSPACE="$HOME/path/to/ros-workspace"
 ```
 
+### Install from Git
+
 ```bash
 codex plugin marketplace add ssh://git@github.com/Julia4121/Athena_MCP.git
 codex plugin add athena-ros2@athena-mcp
 ```
 
-Restart Codex after installation. The plugin has two MCP entries:
+### Test a local checkout
+
+From the root of this checkout, register it as the local marketplace source if needed:
+
+```bash
+codex plugin marketplace add "$PWD"
+```
+
+After changing the plugin or switching branches, rerun `codex plugin add` to refresh and enable the installed copy, even if the plugin version stays the same:
+
+```bash
+codex plugin add athena-ros2@athena-mcp --json
+codex plugin list --marketplace athena-mcp --json
+codex mcp list --json
+```
+
+Check that the plugin is enabled and its marketplace source points to this checkout. The MCP list should show `athena-ros2` and `athena-aaa` as enabled.
+
+To verify the installed files, set `installed_dir` to the `installedPath` printed by `codex plugin add`. The dry-run checksum comparison prints any differences. Empty output means the files match.
+
+```bash
+installed_dir='/path/from/installedPath'
+rsync -rlcni --delete --exclude='__pycache__/' --exclude='.venv/' --exclude='.pytest_cache/' \
+  plugins/athena-ros2/ "$installed_dir/"
+```
+
+### MCP servers
+
+Restart Codex after installing or refreshing the plugin. The plugin has two MCP entries:
 
 - `athena-ros2` runs on the laptop host and starts a development container on the session's first tool call. `build_packages` builds named ROS packages, and `dev_exec` runs debugging commands there. `build_world` prepares worlds there, and `run_simulation_test` runs Gazebo, PX4 SITL, and ROS and stores evidence under `/home/ws/agent/athena/simulation/`.
 - `athena-aaa` runs on the laptop host. `preflight_onboard` checks Pi SSH and Git access. `deploy_onboard`, `check_onboard`, `prepare_aaa`, and `run_aaa_test` start inspectable jobs; `aaa_status` reads their progress and artifacts. The physical flight path uses the maintained `drone_platform` launcher and Atlas runner/dashboard.
@@ -62,7 +92,7 @@ Athena ships the `sim_bringup` and `atlas_bringup` ROS packages and stages them 
 
 ## Simulation
 
-Use the [Gazebo input workflow](plugins/athena-ros2/skills/ros2-gazebo-testing/references/sdf-inputs.md) to generate drone and environment SDFs, inspect the drone's sensor configuration, or complete a world for a scenario. Use `build_world` to add obstacles to a supported empty-room layout.
+Use the [Gazebo input workflow](plugins/athena-ros2/skills/ros2-gazebo-testing/references/sdf-inputs.md) to generate drone and environment SDFs, inspect the drone's sensor configuration, or complete a world for a scenario. `build_world` adds preset obstacles to a supported empty room and places custom Gazebo models in an existing world with `model_includes`.
 
 Use `run_simulation_test` to start PX4 SITL and Gazebo and run a test command. To run a ROS application, pass its installed launch filename as `application_launch` (for example, `heartbeat.launch.py`). Pass an X500-compatible `drone_sdf`, or select `drone_model="dev_drone"` with an optional configured Dev SDF.
 

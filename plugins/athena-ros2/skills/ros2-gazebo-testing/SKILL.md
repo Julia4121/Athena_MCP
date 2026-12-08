@@ -17,7 +17,7 @@ For AAA, run the complete physical scenario with `drone_model="dev_drone"` and t
 
 ## Inputs
 
-Use the [SDF workflow](references/sdf-inputs.md) to generate missing inputs with the configurator, stage supplied files, and complete and validate world copies before launch. Put generated fixtures under `<workspace>/agent/athena/fixtures/<scenario-id>/`. Use `build_world` for supported furniture and pillars in an empty room. Pass `world_sdf` and the spawn pose for either vehicle.
+Use the [SDF workflow](references/sdf-inputs.md) to generate missing inputs with the configurator, stage supplied files, and complete and validate world copies before launch. Put generated fixtures under `<workspace>/agent/athena/fixtures/<scenario-id>/`. Use `build_world` for preset furniture and pillars in an empty room or to place custom Gazebo models in an existing world. Pass `world_sdf` and the spawn pose for either vehicle.
 
 - **X500** — Pass the selected compatible `drone_sdf`.
 - **Dev** — Select `drone_model="dev_drone"` for Dev PX4 defaults and pass the selected `drone_sdf` if configured. Omitting it uses the bundled SDF. For a grounded start, place `spawn_pose.z_m` 0.058 m above the floor. Landing contacts are `foot_0` through `foot_3`. For camera tasks, record `/rgb_camera/image` and `/rgb_camera/camera_info` as needed.
