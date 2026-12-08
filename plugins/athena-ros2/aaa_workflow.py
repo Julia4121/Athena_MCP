@@ -52,7 +52,7 @@ CONTAINER_ROS_SETUP = "source /opt/ros/jazzy/setup.bash && source /home/ws/insta
 # Job kinds and the result each must hold before a later job may use it.
 JOB_KINDS = {
     "deploy": "pinned Pi deployment",
-    "check": "propellers-off Pi check",
+    "check": "grounded Pi bench check",
     "prepare": "AAA preparation",
     "flight": "AAA flight",
 }
@@ -333,13 +333,22 @@ def _published_main(checkout: Path) -> str:
     return git(checkout, "ls-remote", "origin", "refs/heads/main").split()[0]
 
 
+def ground_setup_evidence(request: dict) -> dict[str, bool]:
+    evidence = {
+        "props_removed_confirmed": request.get("props_removed_confirmed") is True,
+        "protected_ground_setup_confirmed": request.get("protected_ground_setup_confirmed") is True,
+    }
+    if not any(evidence.values()):
+        raise ValueError("Obtain fresh operator confirmation of propeller removal or an AAA-approved protected ground setup.")
+    return evidence
+
+
 def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
+    ground_setup = ground_setup_evidence(request)
     path = request["repository_path"]
     package = request["package_name"]
     source_sha = request["source_sha"]
     platform_sha = request["platform_sha"]
-    if not request.get("props_removed_confirmed"):
-        raise ValueError("An operator must confirm propellers are removed before deployment")
     if not IDENTIFIER.fullmatch(package) or not SHA.fullmatch(source_sha) or not SHA.fullmatch(platform_sha):
         raise ValueError("Invalid package name or commit SHA")
     source_url = _manifest_url(settings, path, source_sha)
@@ -401,6 +410,7 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
         "checkout": str(checkout),
         "package_name": package,
         "used_hotspot": used_hotspot,
+        "ground_setup": ground_setup,
     }
 
 
@@ -747,10 +757,9 @@ def _stop_pi_launch(pid: int) -> None:
 
 
 def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
-    """Exercise the deployed launch on a propellers-off, disarmed Pi."""
+    """Exercise the deployed launch on a grounded, disarmed vehicle."""
 
-    if request.get("props_removed_confirmed") is not True:
-        raise ValueError("An operator must freshly confirm propellers are removed for the Pi check")
+    ground_setup = ground_setup_evidence(request)
     deployed = _job_result(settings, request, "deploy")
     package = deployed["package_name"]
     launch_file = request["pi_launch_file"]
@@ -784,9 +793,10 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
         error = f"{type(exc).__name__}: {exc}"
     try:
         _pi_disarmed(settings, AAA_PI)
-        disarmed = True
         _stop_pi_launch(pid)
         stopped = True
+        _pi_disarmed(settings, AAA_PI)
+        disarmed = True
     except Exception as exc:
         error = (error + "; " if error else "") + f"Pi cleanup or disarm failed: {exc}"
     if stopped:
@@ -796,6 +806,7 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
             error = (error + "; " if error else "") + f"Pi log copy failed: {exc}"
     outcome = {
         "deploy_job_id": request["deploy_job_id"],
+        "ground_setup": ground_setup,
         "package_name": package,
         "pi_launch_file": launch_file,
         "pi_launch_arguments": arguments,
@@ -811,7 +822,10 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     }
     _write_json(job_dir / "outcome.json", outcome)
     if error or not disarmed or not stopped:
-        raise RuntimeError(f"Propellers-off Pi check failed; inspect {job_dir / 'outcome.json'}")
+        detail = f"Pi check failed; inspect {job_dir / 'outcome.json'}"
+        if ground_setup["protected_ground_setup_confirmed"] and (not disarmed or not stopped):
+            detail += ". Stay behind the protective boundary until the operator verifies launch shutdown and PX4 disarm."
+        raise RuntimeError(detail)
     return outcome
 
 
@@ -870,7 +884,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     ):
         supplied_value = request.get(field)
         if supplied_value is not None and supplied_value != checked_value:
-            raise ValueError(f"{field} differs from the verified propellers-off Pi check")
+            raise ValueError(f"{field} differs from the verified Pi bench check")
     simulation_result = _verified_simulation(settings, checkout, deployed["source_sha"], deployed["simulation_result"])
     if portable_digest(scenario) is not None:
         proof = _maneuver_pass(scenario, simulation_result, fence)
