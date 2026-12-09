@@ -70,6 +70,7 @@ class AAAWorkflowTests(unittest.TestCase):
         )))
         self.simulation_path = self.workspace / "agent/athena/simulation/run-1/result.json"
         self.simulation_path.parent.mkdir(parents=True)
+        self.simulation_path.write_text(json.dumps(self._passing_simulation()))
         self.hardware_state = self.root / "hardware"
         self.enterContext(patch.object(aaa, "_aaa_runtime_directory", return_value=self.hardware_state))
         self.enterContext(patch.object(aaa, "_fence_configuration", side_effect=self._fence))
@@ -80,7 +81,13 @@ class AAAWorkflowTests(unittest.TestCase):
 
     def _passing_simulation(self) -> dict:
         result = {
-            "inputs": {"drone_model": "dev_drone", "test_kind": "flight"},
+            "inputs": {
+                "drone_model": "dev_drone", "test_kind": "flight", "aaa_scenario_id": "test-hover",
+                "application_launch": {
+                    "package": "new_sensor", "file": "test.launch.py", "arguments": {"scenario": "aaa"},
+                },
+            },
+            "atlas_startup": {"scenario_id": "test-hover", "passed": True},
             "flight_completion": {
                 "airborne_observed": True,
                 "recorded_landing_and_disarm": True,
@@ -107,18 +114,21 @@ class AAAWorkflowTests(unittest.TestCase):
         sha = result["source_revision"]["sha"]
         path.write_text(json.dumps(result))
         self.assertEqual(
-            aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, "/home/ws/agent/athena/simulation/run-1/result.json"),
+            aaa._verified_simulation(
+                self.settings, self.workspace / "src/new_sensor", sha,
+                "/home/ws/agent/athena/simulation/run-1/result.json", package="new_sensor",
+            ).path,
             str(path),
         )
         result["source_revision_end"]["dirty"] = True
         path.write_text(json.dumps(result))
         with self.assertRaisesRegex(ValueError, "clean, published"):
-            aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path))
+            aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path), package="new_sensor")
         result["source_revision_end"]["dirty"] = False
         result["source_revision"]["dirty"] = True
         path.write_text(json.dumps(result))
         with self.assertRaisesRegex(ValueError, "clean, published"):
-            aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path))
+            aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path), package="new_sensor")
 
     def test_simulation_evidence_must_identify_the_dev_drone(self) -> None:
         path = self.simulation_path
@@ -129,7 +139,7 @@ class AAAWorkflowTests(unittest.TestCase):
                 result["inputs"] = inputs
                 path.write_text(json.dumps(result))
                 with self.assertRaisesRegex(ValueError, "Dev drone"):
-                    aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path))
+                    aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path), package="new_sensor")
 
     def test_simulation_evidence_must_confirm_the_planned_flight_landed_and_disarmed(self) -> None:
         path = self.simulation_path
@@ -142,7 +152,37 @@ class AAAWorkflowTests(unittest.TestCase):
                 result = self._passing_simulation() | change
                 path.write_text(json.dumps(result))
                 with self.assertRaisesRegex(ValueError, "touchdown and disarm"):
-                    aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", result["source_revision"]["sha"], str(path))
+                    aaa._verified_simulation(
+                        self.settings, self.workspace / "src/new_sensor", result["source_revision"]["sha"],
+                        str(path), package="new_sensor",
+                    )
+
+    def test_simulation_evidence_requires_the_scenario_startup_and_launch(self) -> None:
+        for field, message in (
+            ("aaa_scenario_id", "simulation aaa_scenario_id"), ("atlas_startup", "passing Atlas startup"),
+            ("application_launch", "installed launch"),
+        ):
+            with self.subTest(field=field):
+                result = self._passing_simulation()
+                (result if field == "atlas_startup" else result["inputs"]).pop(field)
+                self.simulation_path.write_text(json.dumps(result))
+                with self.assertRaisesRegex(ValueError, message):
+                    aaa._deployment_simulation(self.settings, self._mock_jobs("d" * 32, self.settings)["result"])
+
+    def test_pi_launch_only_allows_agreed_environment_differences(self) -> None:
+        evidence = aaa.SimulationEvidence("/tmp/result.json", "hash", "test-hover", "test.launch.py", {
+            "scenario": "hover", "use_sim_time": "true",
+        })
+        request = {
+            "scenario_id": "test-hover", "pi_launch_file": "test.launch.py",
+            "pi_launch_arguments": ["use_sim_time:=false", "scenario:=hover"],
+        }
+        with self.assertRaisesRegex(ValueError, "differ from simulation: use_sim_time"):
+            aaa._planned_pi_launch(evidence, request)
+        request["environment_launch_arguments"] = ["use_sim_time"]
+        self.assertEqual(aaa._planned_pi_launch(evidence, request), request["pi_launch_arguments"])
+        with self.assertRaisesRegex(ValueError, "scenario differs"):
+            aaa._planned_pi_launch(evidence, request | {"scenario_id": "other"})
 
     def test_network_preflight_keeps_vicon_when_git_works(self) -> None:
         with patch.object(aaa, "_probe_pi", return_value=(aaa.VICON_PROFILES[0], None)) as probe, patch.object(
@@ -197,7 +237,6 @@ class AAAWorkflowTests(unittest.TestCase):
         (self.settings.platform / "local.txt").write_text("keep this too")
         evidence = self._passing_simulation()
         evidence["source_revision"]["sha"] = evidence["source_revision_end"]["sha"] = source_sha
-        evidence["inputs"]["application_launch"] = {"package": "new_sensor"}
         self.simulation_path.write_text(json.dumps(evidence))
         request = {
             "repository_path": "src/new_sensor", "package_name": "new_sensor", "source_sha": source_sha,
@@ -230,14 +269,26 @@ class AAAWorkflowTests(unittest.TestCase):
             aaa_server.deploy_onboard(**request, preflight_id=result["preflight_id"], ground_setup_confirmed=True)
             start.assert_called_once()
             network.assert_called_once()
+            worker_request = start.call_args.args[1]
+            preflight = aaa.require_deployment_preflight(self.settings, result["preflight_id"], worker_request)
+            with patch.object(aaa, "_manifest_url") as pins, patch.object(aaa, "_verified_simulation") as verify:
+                validated = aaa._validate_deployment(self.settings, worker_request, preflight)
+            pins.assert_not_called()
+            verify.assert_not_called()
+            self.assertEqual(validated.simulation.scenario_id, "test-hover")
             evidence["test_exit_code"] = 1
             self.simulation_path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(ValueError, "simulation result changed"):
+                aaa._validate_deployment(self.settings, worker_request, preflight)
             with self.assertRaisesRegex(aaa_server.ToolError, "Simulation did not pass"):
                 aaa_server.preflight_onboard(**request)
             network.assert_called_once()
 
     def test_full_preflight_reports_dirty_pi_before_storing_a_plan(self) -> None:
-        validated = aaa.ValidatedDeployment(self.settings.platform, self.workspace, "platform", "feature", "result.json")
+        validated = aaa.ValidatedDeployment(
+            self.settings.platform, self.workspace, "platform", "feature",
+            aaa.SimulationEvidence("result.json", "hash", "test-hover", "test.launch.py", {}), [],
+        )
         with (
             patch.object(aaa, "_validate_deployment", return_value=validated),
             patch.object(aaa, "_network_preflight", return_value={"pi_address": aaa.AAA_PI}),
@@ -365,15 +416,13 @@ class AAAWorkflowTests(unittest.TestCase):
         steps.wait_for_vicon.side_effect = restoration_error
         if disarm_error:
             steps.disarmed.side_effect = [None, disarm_error]
-        with patch.object(aaa, "_verified_simulation", return_value="/tmp/sim-result.json"), patch.object(
-            aaa, "_manifest_url", return_value="git@github.com:Julia4121/new_sensor.git"
-        ), patch.object(aaa, "feature_checkout", return_value=self.workspace / "src/new_sensor"), patch.object(
-            aaa, "_require_clean_commit"
-        ), patch.object(aaa, "_deployment_worktree", return_value=self.settings.platform
-        ), patch.object(aaa, "git", side_effect=[
-            "git@github.com:Julia4121/drone_platform.git", platform_sha + "\trefs/heads/main",
-            "git@github.com:Julia4121/new_sensor.git", source_sha + "\trefs/heads/main",
-        ]
+        validated = aaa.ValidatedDeployment(
+            self.settings.platform, self.workspace / "src/new_sensor",
+            "git@github.com:Julia4121/drone_platform.git", "git@github.com:Julia4121/new_sensor.git",
+            aaa.SimulationEvidence("/tmp/sim-result.json", "hash", "test-hover", "test.launch.py", {}), [],
+        )
+        with patch.object(aaa, "require_deployment_preflight"), patch.object(
+            aaa, "_validate_deployment", return_value=validated,
         ), patch.object(aaa, "_onboard_network", return_value=aaa.OnboardNetwork(
             aaa.AAA_PI, aaa.VICON_PROFILES[0], True, "Vicon Git failed",
         )), patch.object(aaa, "_pi_git_error", steps.git_error), patch.object(
@@ -527,21 +576,32 @@ class AAAWorkflowTests(unittest.TestCase):
             "deploy_job_id": "d" * 32,
             "pi_launch_file": "test.launch.xml",
             "pi_launch_arguments": [],
-            "expected_topics": ["/new_sensor/status"],
+            "expected_publishers": {"/new_sensor/status": "/new_sensor"},
             "duration_seconds": 5,
             "ground_setup_confirmed": True,
         }
-        replies = iter(["a" * 40, "123", "", "/new_sensor/status\n/rosout"])
+        simulation = self._passing_simulation()
+        simulation["inputs"]["application_launch"].update(file="test.launch.xml", arguments={})
+        self.simulation_path.write_text(json.dumps(simulation))
+        baseline = {"/new_sensor/status": {"old": "/new_sensor"}}
+        readiness = {"ready": True, "publishers": {"/new_sensor/status": ["/new_sensor"]}, "missing": []}
         steps = Mock()
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
-            aaa, "_ssh", side_effect=lambda *_args, **_kwargs: next(replies)
+            aaa, "_ssh", side_effect=["a" * 40, "123"],
         ), patch.object(aaa, "_pi_disarmed", steps.disarmed), patch.object(
             aaa, "_stop_pi_launch", steps.stop,
         ), patch.object(
-            aaa.time, "sleep"
-        ), patch.object(aaa, "_run", return_value=""):
+            aaa, "_pi_publisher_probe", side_effect=[baseline, readiness],
+        ) as probe, patch.object(
+            aaa, "_copy_pi_log",
+        ):
             result = aaa.check_onboard(self.settings, job_dir, request)
-        self.assertEqual(result["observed_topics"], ["/new_sensor/status", "/rosout"])
+        self.assertEqual(probe.call_args_list, [
+            call({"/new_sensor/status": "/new_sensor"}),
+            call({"/new_sensor/status": "/new_sensor"}, pid=123, baseline=baseline, timeout=5, observe_seconds=1),
+        ])
+        self.assertEqual(result["observed_topics"], ["/new_sensor/status"])
+        self.assertEqual(result["observed_publishers"], {"/new_sensor/status": ["/new_sensor"]})
         self.assertEqual(result["pi_launch_file"], "test.launch.xml")
         self.assertTrue(result["disarmed_confirmed"])
         self.assertEqual(result["ground_setup"], {"ground_setup_confirmed": True})
@@ -552,22 +612,31 @@ class AAAWorkflowTests(unittest.TestCase):
             call.disarmed(self.settings, aaa.AAA_PI),
         ])
 
+    def test_pi_check_rejects_a_different_launch_before_contacting_the_pi(self) -> None:
+        request = {
+            "deploy_job_id": "d" * 32, "pi_launch_file": "other.launch.py",
+            "ground_setup_confirmed": True,
+        }
+        with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(aaa, "_ssh") as ssh:
+            with self.assertRaisesRegex(ValueError, "differs from the verified deployment launch"):
+                aaa.check_onboard(self.settings, self.workspace, request)
+        ssh.assert_not_called()
+
     def test_pi_check_keeps_launch_if_disarm_is_uncertain(self) -> None:
         job_dir = self.workspace / "check-job"
         job_dir.mkdir()
         request = {
             "deploy_job_id": "d" * 32, "pi_launch_file": "test.launch.py",
-            "pi_launch_arguments": [], "expected_topics": [],
+            "expected_topics": [],
             "duration_seconds": 5, "ground_setup_confirmed": True,
         }
-        replies = iter(["a" * 40, "", "/rosout"])
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
-            aaa, "_ssh", side_effect=lambda *_args, **_kwargs: next(replies)
+            aaa, "_ssh", return_value="a" * 40,
         ), patch.object(
             aaa, "_pi_disarmed", side_effect=[None, RuntimeError("status unavailable")]
         ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")), patch.object(
             aaa, "_stop_pi_launch"
-        ) as stop, patch.object(aaa.time, "sleep"):
+        ) as stop, patch.object(aaa, "_pi_publisher_probe", return_value={"ready": True, "publishers": {}}):
             with self.assertRaisesRegex(RuntimeError, "maintain the approved ground setup"):
                 aaa.check_onboard(self.settings, job_dir, request)
         stop.assert_not_called()
@@ -580,12 +649,14 @@ class AAAWorkflowTests(unittest.TestCase):
             "deploy_job_id": "d" * 32, "pi_launch_file": "test.launch.py", "protected_ground_setup_confirmed": True,
         }
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
-            aaa, "_ssh", side_effect=["a" * 40, "", "/rosout"],
+            aaa, "_ssh", return_value="a" * 40,
         ), patch.object(
             aaa, "_pi_disarmed", side_effect=[None, None, RuntimeError("status unavailable")],
         ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")), patch.object(
             aaa, "_stop_pi_launch",
-        ) as stop, patch.object(aaa.time, "sleep"), patch.object(aaa, "_copy_pi_log"):
+        ) as stop, patch.object(aaa, "_pi_publisher_probe", return_value={"ready": True, "publishers": {}}), patch.object(
+            aaa, "_copy_pi_log",
+        ):
             with self.assertRaisesRegex(RuntimeError, "maintain the approved ground setup"):
                 aaa.check_onboard(self.settings, self.workspace, request)
         stop.assert_called_once_with(123)
@@ -703,9 +774,13 @@ class AAAWorkflowTests(unittest.TestCase):
         git(feature, "add", ".")
         git(feature, "-c", "user.name=Athena Test", "-c", "user.email=athena@example.invalid", "commit", "-qm", "Scenario")
         sha = git(feature, "rev-parse", "HEAD")
+        evidence = self._passing_simulation()
+        evidence["source_revision"]["sha"] = evidence["source_revision_end"]["sha"] = sha
+        self.simulation_path.write_text(json.dumps(evidence))
         request = {"deploy_job_id": "d" * 32, "scenario_id": "test-hover", "fence_profile": "alternative"}
         deploy = {"kind": "deploy", "state": "succeeded", "result": {
             "checkout": str(feature), "source_sha": sha, "package_name": "new_sensor",
+            "simulation_result": str(self.simulation_path),
         }}
         job = self.settings.jobs / ("p" * 32)
         job.mkdir(parents=True)
@@ -755,6 +830,13 @@ class AAAWorkflowTests(unittest.TestCase):
         self.assertEqual(result["bringup_digest"], aaa._bringup_digest(package))
         self.assertEqual((package / "atlas_bringup/scenarios/test-hover.py").read_text(), (scenario / "scenario.py").read_text())
         self.assertFalse((self.workspace / "src/athena_01").exists())
+
+    def test_prepare_rejects_a_different_scenario_before_staging(self) -> None:
+        request = {"deploy_job_id": "d" * 32, "scenario_id": "different-scenario"}
+        with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(aaa, "stage_atlas") as stage:
+            with self.assertRaisesRegex(ValueError, "scenario differs from the verified simulation"):
+                aaa.prepare(self.settings, self.workspace, "p" * 32, request)
+        stage.assert_not_called()
 
     def test_retry_reuses_verified_atlas_install_and_rebuilds_changed_underlay(self) -> None:
         self.settings.jobs.mkdir(parents=True)

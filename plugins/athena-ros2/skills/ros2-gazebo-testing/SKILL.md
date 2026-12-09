@@ -26,13 +26,13 @@ Keep the agreed localization on every run. For VIO, enable rendering sensors and
 
 ## Steps
 
-1. Check checkpoints, modes, budgets, and thresholds against the workspace and SDFs. Use `estimate_path_budget()` for distance and time. Preserve plan forward/right signs in targets, events, and reports (right is positive). PX4 local coordinates are NED and Gazebo world coordinates are ENU.
-2. In working notes, quote each plan requirement and map it to implementing code. Map each criterion to a test assertion, then close gaps before flight.
+1. Use the checkpoints, modes, budgets, and thresholds in the accepted checklist. Review affected entries if the inputs changed. Use `estimate_path_budget()` for distance and time when the route changes. Preserve plan forward/right signs in targets, events, and reports (right is positive). PX4 local coordinates are NED and Gazebo world coordinates are ENU.
+2. Use the implementation and test references in the checklist. Fill in missing assertions before flight.
    - Exercise the application through its normal entry point with simulated inputs. Assert it runs and produces the agreed outputs or behavior even when the harness pilots. Exercise its first publish with installed PX4 message types and check fields and timestamps. Subscribe to PX4 with `sim_bringup.test_support.px4_subscription_qos()` for best-effort telemetry.
    - Derive reference geometry independently from the plan (two circular lobes require two circles). Check moving samples against planned centers and radii. Derive expected heading or other path-dependent values at the nearest planned point.
    - Count exact completions from the recorded path with `sim_bringup.checks.count_visits(path, point, enter_m=..., leave_m=...)` and require every planned part, such as each lobe's far point. Compare that count with the application's report. Time and path length alone cannot establish counts.
    - Use `sim_bringup.checks.HoldMonitor` live and `check_hold()` on saved bags. Count the planned duration from arrival, with only the built-in two-second grace for overshoot. If a hold breaks after that grace, slow the arrival. Measure each budget from its named event using PX4 timestamps or `/clock`.
-3. Use `build_packages`, then call `run_simulation_test` with the chosen vehicle, world, spawn pose, and command.
+3. Call `run_simulation_test` with the chosen vehicle, world, spawn pose, and command. It builds the application and its dependencies when `application_launch` is provided. If the test command starts an installed application itself, use `build_packages` when it still needs that build.
    - For an Athena-launched application, pass the installed `application_launch` filename without `launch/`. Omit it if the test starts the code. Use `test_argv=["python3", "<path>"]` for a non-executable script.
    - Use `disable_rendering_sensors=True` in nonvisual tests to remove camera and lidar rendering while preserving collisions and PX4 flight sensors. Add `px4_parameters` and `record_topics` as needed.
    - Keep default PX4 landing parameters with `FlightSession.land()` for ordinary flights. For a native PX4 response that lands the vehicle, use the [fault landing settings](references/fault-testing.md#recovery-and-landing), verify applied parameters in the PX4 log, and inspect gear-to-floor contact onset speeds.
@@ -45,7 +45,7 @@ Keep the agreed localization on every run. For VIO, enable rendering sensors and
 
 ## After a passing run
 
-Link the result and report measured feature behavior for each agreed criterion. A pass sets `next_step`. Another flight in that workspace requires `rerun_after_pass_reason` naming a pending requirement, such as another agreed trial or a new AAA revision.
+Record measured feature behavior and link the result for each agreed criterion in the checklist. An ordinary flight pass sets `next_step`. Repeating a passing ordinary flight with the same source and simulation inputs requires `rerun_after_pass_reason` naming a pending requirement, such as another agreed trial. Changed runs can proceed directly.
 
 If AAA is in scope, proceed to [AAA testing](../ros2-aaa-testing/SKILL.md). Reuse a pass only if it matches the Dev drone, scenario, launch, and exact clean commit and confirms planned touchdown and disarm without runner recovery. Rerun Gazebo if the scenario or commit changes.
 

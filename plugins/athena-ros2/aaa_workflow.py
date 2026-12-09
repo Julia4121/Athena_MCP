@@ -18,7 +18,7 @@ import time
 import uuid
 from collections.abc import Sequence
 from contextlib import closing, suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -58,7 +58,11 @@ JOB_KINDS = {
     "prepare": "AAA preparation",
     "flight": "AAA flight",
 }
-DEPLOYMENT_INPUTS = ("repository_path", "package_name", "source_sha", "platform_sha", "simulation_result_path")
+REQUIRED_DEPLOYMENT_INPUTS = ("repository_path", "package_name", "source_sha", "platform_sha", "simulation_result_path")
+DEPLOYMENT_INPUTS = (
+    *REQUIRED_DEPLOYMENT_INPUTS,
+    "scenario_id", "pi_launch_file", "pi_launch_arguments", "environment_launch_arguments",
+)
 
 
 @dataclass(frozen=True)
@@ -141,7 +145,7 @@ def _require_clean_commit(checkout: Path, sha: str) -> None:
         raise ValueError(f"{checkout} has unpublished local changes")
 
 
-def _require_identifier(value: str, name: str) -> str:
+def _require_identifier(value: object, name: str) -> str:
     if not isinstance(value, str) or not IDENTIFIER.fullmatch(value):
         raise ValueError(f"Invalid {name}")
     return value
@@ -173,22 +177,36 @@ def _job_result(settings: Settings, request: dict, kind: str) -> dict:
     return job["result"]
 
 
-def _verified_simulation(
-    settings: Settings, checkout: Path, sha: str, raw_result_path: str, *, package: str | None = None,
-) -> str:
+def _simulation_result_path(settings: Settings, raw_result_path: str) -> Path:
     result_path = Path(raw_result_path)
     if result_path.is_absolute() and result_path.is_relative_to(CONTAINER_WORKSPACE):
         result_path = settings.workspace / result_path.relative_to(CONTAINER_WORKSPACE)
     result_path = result_path.resolve()
     if not result_path.is_relative_to(settings.workspace / "agent/athena/simulation"):
         raise ValueError("simulation_result_path must be an Athena simulation result in this workspace")
-    result = json.loads(result_path.read_text(encoding="utf-8"))
+    return result_path
+
+
+@dataclass(frozen=True)
+class SimulationEvidence:
+    path: str
+    sha256: str
+    scenario_id: str
+    launch_file: str
+    launch_arguments: dict[str, str]
+
+
+def _verified_simulation(
+    settings: Settings, checkout: Path, sha: str, raw_result_path: str, *, package: str,
+) -> SimulationEvidence:
+    result_path = _simulation_result_path(settings, raw_result_path)
+    data = result_path.read_bytes()
+    result = json.loads(data)
+    if not isinstance(result, dict):
+        raise ValueError("Simulation result must contain a JSON object")
     inputs = result.get("inputs")
     if not isinstance(inputs, dict) or inputs.get("drone_model") != "dev_drone":
         raise ValueError('AAA requires a passing Gazebo simulation with the Dev drone (drone_model="dev_drone")')
-    launch = inputs.get("application_launch")
-    if package is not None and isinstance(launch, dict) and launch.get("package") != package:
-        raise ValueError("Simulation launched a different ROS package than the requested deployment")
     revision = result.get("source_revision") or {}
     if (
         result.get("test_exit_code") != 0
@@ -211,7 +229,56 @@ def _verified_simulation(
         ))
     ):
         raise ValueError("AAA requires a simulated flight with confirmed touchdown and disarm in the scenario")
-    return str(result_path)
+    scenario_id = _require_identifier(inputs.get("aaa_scenario_id"), "simulation aaa_scenario_id")
+    startup = result.get("atlas_startup")
+    if not isinstance(startup, dict) or startup.get("scenario_id") != scenario_id or startup.get("passed") is not True:
+        raise ValueError("Simulation must record a passing Atlas startup for its AAA scenario")
+    launch = inputs.get("application_launch")
+    launch_file = launch.get("file") if isinstance(launch, dict) else None
+    if not isinstance(launch_file, str) or not is_launch_filename(launch_file):
+        raise ValueError("Simulation must record the installed launch of the deployed ROS package")
+    if launch.get("package") != package:
+        raise ValueError("Simulation launched a different ROS package than the requested deployment")
+    arguments = launch.get("arguments", {})
+    if not isinstance(arguments, dict) or any(not name or not isinstance(value, str) for name, value in arguments.items()):
+        raise ValueError("Simulation launch arguments must map names to strings")
+    return SimulationEvidence(str(result_path), hashlib.sha256(data).hexdigest(), scenario_id, launch_file, arguments)
+
+
+def _launch_arguments(arguments: list[str]) -> dict[str, str]:
+    parsed = {}
+    for argument in arguments:
+        if not isinstance(argument, str):
+            raise ValueError("Pi launch arguments must use unique name:=value entries")
+        name, separator, value = argument.partition(":=")
+        if not separator or not name or name in parsed:
+            raise ValueError("Pi launch arguments must use unique name:=value entries")
+        parsed[name] = value
+    return parsed
+
+
+def _planned_pi_launch(evidence: SimulationEvidence, request: dict) -> list[str]:
+    if request.get("scenario_id") not in (None, evidence.scenario_id):
+        raise ValueError("The planned AAA scenario differs from the passing simulation")
+    if request.get("pi_launch_file") not in (None, evidence.launch_file):
+        raise ValueError("The Pi launch file differs from the passing simulation")
+    arguments = request.get("pi_launch_arguments")
+    if arguments is None:
+        arguments = [f"{name}:={value}" for name, value in evidence.launch_arguments.items()]
+    planned = _launch_arguments(arguments)
+    environment = set(request.get("environment_launch_arguments") or [])
+    names = evidence.launch_arguments.keys() | planned.keys()
+    if environment - names:
+        raise ValueError("Environment-specific launch arguments must occur in the Gazebo or Pi launch")
+    changed = sorted(name for name in names - environment if evidence.launch_arguments.get(name) != planned.get(name))
+    if changed:
+        raise ValueError(f"Pi launch arguments differ from simulation: {', '.join(changed)}")
+    return arguments
+
+
+def _require_simulation_digest(path: Path, evidence: SimulationEvidence) -> None:
+    if path != Path(evidence.path) or hashlib.sha256(path.read_bytes()).hexdigest() != evidence.sha256:
+        raise ValueError("The passing simulation result changed. Validate the current result in deployment preflight again.")
 
 
 @dataclass(frozen=True)
@@ -420,26 +487,39 @@ class ValidatedDeployment:
     checkout: Path
     platform_url: str
     source_url: str
-    simulation_result: str
+    simulation: SimulationEvidence
+    launch_arguments: list[str]
 
 
-def _validate_deployment(settings: Settings, request: dict) -> ValidatedDeployment:
-    path, package, source_sha, platform_sha, result_path = (request[field] for field in DEPLOYMENT_INPUTS)
+def _validate_deployment(settings: Settings, request: dict, preflight: dict | None = None) -> ValidatedDeployment:
+    path, package, source_sha, platform_sha, result_path = (request[field] for field in REQUIRED_DEPLOYMENT_INPUTS)
     if not IDENTIFIER.fullmatch(package) or not SHA.fullmatch(source_sha) or not SHA.fullmatch(platform_sha):
         raise ValueError("Invalid package name or commit SHA")
     platform_url = git(settings.platform, "remote", "get-url", "origin")
     if _published_main(settings.platform) != platform_sha:
         raise ValueError("Publish the platform main commit before Pi deployment")
     platform = _deployment_worktree(settings, platform_sha)
-    source_url = _manifest_url(replace(settings, platform=platform), path, source_sha)
+    source_url = (
+        _manifest_url(replace(settings, platform=platform), path, source_sha)
+        if preflight is None else preflight["source_url"]
+    )
     checkout = feature_checkout(settings.workspace, path, source_url)
-    simulation = _verified_simulation(settings, checkout, source_sha, result_path, package=package)
+    if preflight is None:
+        simulation = _verified_simulation(settings, checkout, source_sha, result_path, package=package)
+        launch_arguments = _planned_pi_launch(simulation, request)
+    else:
+        # The clean pinned platform tree and exact result bytes were validated before confirmation.
+        if preflight["platform_url"] != platform_url or preflight["checkout"] != str(checkout):
+            raise ValueError("Deployment checkout or origin changed. Run deployment preflight again.")
+        simulation = SimulationEvidence(**preflight["simulation"])
+        _require_simulation_digest(_simulation_result_path(settings, result_path), simulation)
+        launch_arguments = preflight["launch_arguments"]
     _require_clean_commit(checkout, source_sha)
     if repository_identity(git(checkout, "remote", "get-url", "origin")) != repository_identity(source_url):
         raise ValueError("The feature checkout origin differs from the platform pin")
     if _published_main(checkout) != source_sha:
         raise ValueError("Publish the feature main commit before Pi deployment")
-    return ValidatedDeployment(platform, checkout, platform_url, source_url, simulation)
+    return ValidatedDeployment(platform, checkout, platform_url, source_url, simulation, launch_arguments)
 
 
 def preflight_deployment(settings: Settings, request: dict) -> dict[str, object]:
@@ -456,22 +536,36 @@ def preflight_deployment(settings: Settings, request: dict) -> dict[str, object]
     folder.mkdir(parents=True, exist_ok=True)
     _write_json(folder / f"{preflight_id}.json", {
         "platform": str(settings.platform),
-        "inputs": {field: request[field] for field in DEPLOYMENT_INPUTS},
+        "inputs": {field: request.get(field) for field in DEPLOYMENT_INPUTS},
+        "validated": {
+            "checkout": str(validated.checkout),
+            "platform_url": validated.platform_url,
+            "source_url": validated.source_url,
+            "simulation": asdict(validated.simulation),
+            "launch_arguments": validated.launch_arguments,
+        },
     })
-    return {**result, "preflight_id": preflight_id, "platform_worktree": str(validated.platform)}
+    return {
+        **result, "preflight_id": preflight_id, "platform_worktree": str(validated.platform),
+        "scenario_id": validated.simulation.scenario_id, "pi_launch_file": validated.simulation.launch_file,
+        "pi_launch_arguments": validated.launch_arguments,
+    }
 
 
-def require_deployment_preflight(settings: Settings, preflight_id: str, request: dict) -> None:
-    if not re.fullmatch(r"[0-9a-f]{32}", preflight_id):
+def require_deployment_preflight(settings: Settings, preflight_id: str | None, request: dict) -> dict:
+    if not preflight_id or not re.fullmatch(r"[0-9a-f]{32}", preflight_id):
         raise ValueError("preflight_id must be a 32-character hex ID")
     path = settings.jobs.parent / "preflights" / f"{preflight_id}.json"
     if not path.is_file():
         raise ValueError("Unknown deployment preflight in this workspace")
-    if json.loads(path.read_text(encoding="utf-8")) != {
-        "platform": str(settings.platform),
-        "inputs": {field: request[field] for field in DEPLOYMENT_INPUTS},
-    }:
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        record.get("platform") != str(settings.platform)
+        or record.get("inputs") != {field: request.get(field) for field in DEPLOYMENT_INPUTS}
+        or not isinstance(record.get("validated"), dict)
+    ):
         raise ValueError("Deployment inputs changed. Run preflight_onboard for the current inputs.")
+    return record["validated"]
 
 
 def ground_setup_evidence(request: dict) -> dict[str, bool]:
@@ -493,7 +587,8 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
     source_sha = request["source_sha"]
     platform_sha = request["platform_sha"]
     _set_job_phase(job_dir, "validating_deployment")
-    validated = _validate_deployment(settings, request)
+    preflight = require_deployment_preflight(settings, request.get("preflight_id"), request)
+    validated = _validate_deployment(settings, request, preflight)
     if settings.platform != validated.platform:
         settings = replace(settings, platform=validated.platform)
 
@@ -544,7 +639,9 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
         "source_sha": source_sha,
         "package_prefix": lines[-1],
         "deployment_log": str(log),
-        "simulation_result": validated.simulation_result,
+        "simulation_result": validated.simulation.path,
+        "simulation_evidence": asdict(validated.simulation),
+        "pi_launch_arguments": validated.launch_arguments,
         "repository_path": path,
         "checkout": str(validated.checkout),
         "platform_worktree": str(validated.platform),
@@ -715,6 +812,25 @@ def _deployed_checkout(settings: Settings, deployed: dict) -> Path:
     if not checkout.is_relative_to(settings.workspace):
         raise ValueError("The deployment belongs to a different workspace")
     return checkout
+
+
+def _deployment_simulation(settings: Settings, deployed: dict) -> SimulationEvidence:
+    recorded = deployed.get("simulation_evidence")
+    if recorded is None:
+        return _verified_simulation(
+            settings, _deployed_checkout(settings, deployed), deployed["source_sha"],
+            deployed["simulation_result"], package=deployed["package_name"],
+        )
+    evidence = SimulationEvidence(**recorded)
+    _require_simulation_digest(_simulation_result_path(settings, deployed["simulation_result"]), evidence)
+    return evidence
+
+
+def _deployment_launch_arguments(deployed: dict, simulation: SimulationEvidence) -> list[str]:
+    arguments = deployed.get("pi_launch_arguments")
+    if arguments is None:
+        return _planned_pi_launch(simulation, {})
+    return arguments
 
 
 def _fence_configuration(settings: Settings, profile: str, regions: Sequence[tuple[float, float, float]] = ()) -> dict:
@@ -913,6 +1029,9 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
     deployed = _job_result(settings, request, "deploy")
     checkout = _deployed_checkout(settings, deployed)
     scenario_id = _require_identifier(request["scenario_id"], "scenario_id")
+    simulation = _deployment_simulation(settings, deployed)
+    if scenario_id != simulation.scenario_id:
+        raise ValueError("AAA preparation scenario differs from the verified simulation")
     _require_clean_commit(checkout, deployed["source_sha"])
     package, manifest = stage_atlas(job_dir, checkout, deployed["source_sha"], scenario_id, deployed["package_name"])
     scenario = read_scenario(manifest, scenario_id, deployed["package_name"])
@@ -927,8 +1046,7 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
                                 region.radius_m + FEATURE_TRACKING_MARGIN_M + ORIGIN_HORIZONTAL_TOLERANCE_M))
         if regions:
             fence = _fence_configuration(settings, profile, regions)
-        simulation = _verified_simulation(settings, checkout, deployed["source_sha"], deployed["simulation_result"])
-        proof = _maneuver_pass(scenario, simulation, fence)
+        proof = _maneuver_pass(scenario, simulation.path, fence)
         _write_json(manifest.with_name(MANEUVER_PASS_NAME), proof)
     _write_json(manifest.with_name(FENCE_CONFIG_NAME), fence)
     bringup_digest = _bringup_digest(package)
@@ -988,42 +1106,75 @@ def _stop_pi_launch(pid: int) -> None:
     raise RuntimeError(f"Pi test launch process group {pid} did not stop after SIGINT")
 
 
+def _pi_publisher_probe(
+    expected: dict[str, str | None], *, pid: int | None = None, baseline: dict | None = None,
+    timeout: int = 2, observe_seconds: int = 0,
+) -> dict:
+    script = Path(__file__).with_name("bench_probe.py").read_text(encoding="utf-8")
+    query = json.dumps({
+        "expected": expected, "pid": pid, "baseline": baseline or {},
+        "timeout": timeout, "observe_seconds": observe_seconds,
+    })
+    command = f"{PI_ROS_SETUP} && exec " + shlex.join(["python3", "-c", script, query])
+    return json.loads(_ssh(AAA_PI, "bash -lc " + shlex.quote(command), timeout=timeout + 15))
+
+
 def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     """Exercise the deployed launch on a grounded, disarmed vehicle."""
 
     ground_setup = ground_setup_evidence(request)
     deployed = _job_result(settings, request, "deploy")
     package = deployed["package_name"]
-    launch_file = request["pi_launch_file"]
-    arguments = request.get("pi_launch_arguments") or []
+    simulation = _deployment_simulation(settings, deployed)
+    launch_file = request.get("pi_launch_file")
+    if launch_file is None:
+        launch_file = simulation.launch_file
+    planned_arguments = _deployment_launch_arguments(deployed, simulation)
+    arguments = request.get("pi_launch_arguments")
+    if arguments is None:
+        arguments = planned_arguments
+    if launch_file != simulation.launch_file or _launch_arguments(arguments) != _launch_arguments(planned_arguments):
+        raise ValueError("Pi bench launch differs from the verified deployment launch")
     expected_topics = request.get("expected_topics") or []
     if not isinstance(expected_topics, list) or any(
         not isinstance(topic, str) or not topic.startswith("/") or " " in topic
         for topic in expected_topics
     ):
         raise ValueError("expected_topics must contain absolute ROS topic names")
+    expected_publishers = request.get("expected_publishers") or {}
+    if not isinstance(expected_publishers, dict) or any(
+        not isinstance(value, str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z_0-9]*)+", value)
+        for pair in expected_publishers.items() for value in pair
+    ):
+        raise ValueError("expected_publishers must map absolute ROS topics to fully qualified node names")
+    expected = dict.fromkeys(expected_topics) | expected_publishers
     duration = request.get("duration_seconds", 10)
-    if not isinstance(duration, int) or not 5 <= duration <= 60:
+    if type(duration) is not int or not 5 <= duration <= 60:
         raise ValueError("duration_seconds must be an integer from 5 to 60")
+    observe_seconds = request.get("observe_seconds", 1)
+    if type(observe_seconds) is not int or not 0 <= observe_seconds < duration:
+        raise ValueError("observe_seconds must be a nonnegative integer below duration_seconds")
     pi_sha = _require_pi_source(deployed["repository_path"], deployed["source_sha"])
+    _set_job_phase(job_dir, "checking_existing_publishers")
+    baseline = _pi_publisher_probe(expected) if expected else {}
     _pi_disarmed(settings, AAA_PI)
     _set_job_phase(job_dir, "starting_pi_launch")
     pid, remote_log = _start_pi_launch(job_dir.name, package, launch_file, arguments)
     error: str | None = None
-    topics: list[str] = []
+    publishers: dict = {}
     disarmed = False
     stopped = False
     local_log = job_dir / "pi_check.log"
     try:
         _set_job_phase(job_dir, "checking_ros_topics")
-        time.sleep(duration)
-        _ssh(AAA_PI, f"kill -0 -- -{pid}")
-        # A fresh ROS CLI participant needs time to discover the Pi publishers.
-        ros = f"{PI_ROS_SETUP} && ros2 topic list --no-daemon --spin-time 3"
-        topics = _ssh(AAA_PI, "bash -lc " + shlex.quote(ros), timeout=30).splitlines()
-        missing = sorted(set(expected_topics) - set(topics))
-        if missing:
-            raise RuntimeError(f"Expected Pi topics were absent: {missing}")
+        readiness = _pi_publisher_probe(
+            expected, pid=pid, baseline=baseline, timeout=duration, observe_seconds=observe_seconds,
+        )
+        publishers = readiness["publishers"]
+        if not readiness["ready"]:
+            if readiness["missing"]:
+                raise RuntimeError(f"Expected new Pi publishers were absent: {readiness['missing']}")
+            raise RuntimeError(f"Pi launch readiness did not persist for {observe_seconds} seconds")
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     _set_job_phase(job_dir, "verifying_shutdown")
@@ -1050,8 +1201,10 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
         "pi_launch_pid": pid,
         "pi_launch_log": remote_log,
         "pi_launch_log_copy": str(local_log) if local_log.is_file() else None,
-        "observed_topics": topics,
+        "observed_topics": sorted(topic for topic, names in publishers.items() if names),
         "expected_topics": expected_topics,
+        "observed_publishers": publishers,
+        "expected_publishers": expected_publishers,
         "disarmed_confirmed": disarmed,
         "pi_launch_stopped": stopped,
         "error": error,
@@ -1126,13 +1279,13 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         supplied_value = request.get(field)
         if supplied_value is not None and supplied_value != checked_value:
             raise ValueError(f"{field} differs from the verified Pi bench check")
-    simulation_result = _verified_simulation(settings, checkout, deployed["source_sha"], deployed["simulation_result"])
+    simulation = _deployment_simulation(settings, deployed)
+    if scenario_id != simulation.scenario_id or launch_file != simulation.launch_file:
+        raise ValueError("AAA flight scenario or launch file differs from the verified simulation")
+    if _launch_arguments(launch_arguments) != _launch_arguments(_deployment_launch_arguments(deployed, simulation)):
+        raise ValueError("AAA flight launch arguments differ from the verified deployment")
     if portable_digest(scenario) is not None:
-        proof = _maneuver_pass(scenario, simulation_result, fence)
-        if scenario.get("feature_node"):
-            launched = json.loads(Path(simulation_result).read_text(encoding="utf-8"))["inputs"]["application_launch"]
-            if launched["file"] != launch_file:
-                raise ValueError("The Pi launch file differs from the feature launch used in simulation")
+        proof = _maneuver_pass(scenario, simulation.path, fence)
         if json.loads(manifest.with_name(MANEUVER_PASS_NAME).read_text(encoding="utf-8")) != proof:
             raise ValueError("The portable maneuver simulation evidence changed after preparation")
     else:
@@ -1225,7 +1378,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         "dashboard_url": DASHBOARD_URL,
         "deployed_source_sha": deployed["source_sha"],
         "observed_pi_sha": pi_sha,
-        "simulation_result": simulation_result,
+        "simulation_result": simulation.path,
     }
     _write_json(job_dir / "outcome.json", outcome)
     clean_ground_state = touchdown_confirmed and disarmed and launch_stopped and runner_error is None

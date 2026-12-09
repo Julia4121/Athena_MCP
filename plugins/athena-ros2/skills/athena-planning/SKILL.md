@@ -9,7 +9,7 @@ Use Codex Plan mode for blocking question cards. If invoked outside it, ask the 
 
 ## Agree on the scenario and validation
 
-Agree once on the behavior, frames, units, and measurable pass criteria. Preserve the requested coordinate conventions and map each criterion to evidence such as an assertion, ROS bag, PX4 telemetry, or Atlas result. For real-flight features, propose matching Gazebo/PX4 and supervised AAA stages and confirm the physical scope. Require verified passes for every agreed stage, and identify operator actions that may pause execution.
+Agree once on the behavior, frames, units, and measurable pass criteria. Keep one acceptance checklist in the task notes or existing scenario plan. Give each criterion a stable ID and record its threshold, stage, and expected evidence. ROS development adds code and assertion references, and testing adds observed values and result links to those entries. For real-flight features, propose matching Gazebo/PX4 and supervised AAA stages and confirm the physical scope. Require verified passes for every agreed stage, and identify operator actions that may pause execution.
 
 Derive the ordered takeoff, move endpoints, holds, mode handoffs, and landing checkpoints and realistic per-step budgets from distance, speed, and mode. Include them in the summary and handoff. Ask about timing only when it defines the requested behavior, such as a hold duration or deadline.
 
@@ -21,7 +21,7 @@ Use blocking cards for each SDF choice the user has neither supplied nor delegat
 
 - **Drone** — For AAA simulation, offer the Dev drone and **Configure my drone** for a compatible Dev SDF. For simulation-only work, also offer X500 when compatible. Describe each preset's sensors and which the scenario needs.
 - **World** — Offer up to two suitable fixtures or room presets plus **Configure my environment**. Name the room and objects, with counts and placement where relevant. Label empty rooms explicitly.
-- **Watch the run?** — Always ask, in the same card set when applicable. Offer **Watch in Gazebo** for a desktop window on every run and retry, or **Run headless**. Record the choice.
+- **Watch the run?** — Use the supplied watch preference. If it is open, ask in the same card set when applicable. Offer **Watch in Gazebo** for a desktop window on every run and retry, or **Run headless**. Record the choice.
 
 Verify preset descriptions against their SDFs. For a preset that needs generation, prepare its manifest and preview the SDF read-only. The selected preset fixes the described configuration for execution. If the user chooses a configurator, send the direct link from the [configurator handoff](../ros2-gazebo-testing/references/sdf-inputs.md#let-the-user-configure-an-input) and wait for the generated SDF before finalizing.
 

@@ -14,6 +14,7 @@ import subprocess
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -356,7 +357,7 @@ SIMULATION_HANDOFF = (
     "plan, including supervised AAA when in scope."
 )
 RERUN_RULE = (
-    "Another full flight needs rerun_after_pass_reason naming a pending simulation requirement."
+    "Repeating the same passing ordinary flight needs rerun_after_pass_reason naming a pending simulation requirement."
 )
 
 
@@ -385,9 +386,11 @@ def _code_fingerprint(workspace: Path, test_argv: list[str] | None) -> dict[str,
 
     paths = set(_source_files(workspace))
     for argument in test_argv or []:
-        candidate = Path(argument)
-        if candidate.is_absolute() and candidate.is_file() and candidate.is_relative_to(workspace):
-            paths.add(candidate)
+        # Commands can also have arguments that are too long or otherwise invalid as file names.
+        with suppress(OSError, RuntimeError, ValueError):
+            candidate = (workspace / argument).resolve()
+            if candidate.is_relative_to(workspace) and candidate.is_file():
+                paths.add(candidate)
     cache_path = workspace / "agent" / "athena" / "simulation" / FINGERPRINT_CACHE_FILE
     try:
         cache = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -426,46 +429,44 @@ def _flight_passed(result: dict) -> bool:
     )
 
 
-def _latest_passing_flight(run_root: Path) -> tuple[Path, dict] | None:
+def _matching_passing_flight(
+    run_root: Path, inputs: dict, revision: dict | None, fingerprint: dict[str, str],
+) -> Path | None:
     for path in sorted(run_root.glob("*/result.json"), reverse=True):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(data, dict)
+                or data.get("inputs") != inputs or data.get("source_revision") != revision
+                or not _flight_passed(data)
+            ):
+                continue
+            previous = json.loads((path.parent / CODE_FINGERPRINT_FILE).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(data, dict) and _flight_passed(data):
-            return path.parent, data
+        if previous == fingerprint:
+            return path.parent
     return None
 
 
-def _guard_rerun_after_pass(
-    run_root: Path, fingerprint: dict[str, str], reason: str | None
-) -> dict[str, object] | None:
-    """Refuse another full flight after a pass unless the caller names why."""
+class _RepeatFlightError(ValueError):
+    """The same simulation has already passed and needs an explicit repeat reason."""
 
-    previous = _latest_passing_flight(run_root)
-    if previous is None:
+
+def _guard_rerun_after_pass(
+    run_root: Path, inputs: dict, revision: dict | None, fingerprint: dict[str, str], reason: str | None,
+) -> dict[str, object] | None:
+    """Require a reason only for a repeat of the same passing test."""
+
+    previous_dir = _matching_passing_flight(run_root, inputs, revision, fingerprint)
+    if previous_dir is None:
         return None
-    previous_dir, _ = previous
-    try:
-        previous_fingerprint = json.loads(
-            (previous_dir / CODE_FINGERPRINT_FILE).read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        previous_fingerprint = {}
-    changed = sorted(
-        name for name in set(fingerprint) | set(previous_fingerprint)
-        if fingerprint.get(name) != previous_fingerprint.get(name)
-    )
     if reason is None or not reason.strip():
-        if not changed:
-            detail = "The code is unchanged since that run"
-        else:
-            detail = "Files changed since that pass: " + ", ".join(changed[:12])
-        raise ValueError(
-            f"Flight run {previous_dir.name} already passed every test assertion. {detail}. "
+        raise _RepeatFlightError(
+            f"Flight run {previous_dir.name} already passed with the same source and inputs. "
             f"{SIMULATION_HANDOFF} {RERUN_RULE}"
         )
-    return {"previous_pass": previous_dir.name, "reason": reason.strip(), "changed_files": changed}
+    return {"previous_pass": previous_dir.name, "reason": reason.strip(), "changed_files": []}
 
 
 def _validate_px4_parameters(values: dict[str, int | float] | None) -> dict[str, int | float]:
@@ -1119,15 +1120,9 @@ def run_test(
         raise ValueError("The ROS workspace must be an existing directory in this container.")
     run_root = workspace / "agent" / "athena" / "simulation"
     run_root.mkdir(parents=True, exist_ok=True)
-    fingerprint = _code_fingerprint(workspace, test_argv)
-    rerun = (
-        _guard_rerun_after_pass(run_root, fingerprint, rerun_after_pass_reason)
-        if test_kind == "flight" else None
-    )
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     run_dir = run_root / run_id
     run_dir.mkdir()
-    _write_json(run_dir / CODE_FINGERPRINT_FILE, fingerprint)
     result: dict[str, object] = {
         "run_id": run_id,
         "artifact_dir": str(run_dir),
@@ -1142,8 +1137,6 @@ def run_test(
         "recording": {"ready": False, "topics": [], "not_discovered_at_start": []},
         "artifacts": {"result": str(run_dir / "result.json")},
     }
-    if rerun is not None:
-        result["rerun_after_pass"] = rerun
     run = _Run(workspace, run_dir, result)
     lock = None
     try:
@@ -1159,7 +1152,6 @@ def run_test(
         if source_repository_path is not None and application_launch is not None:
             _require_application_in_source(source_repository_path, application_launch.package)
         lock = _acquire_simulation_lock()
-        effective_drone, effective_world = _prepare_sdfs(run, drone, world, disable_rendering_sensors)
         result["inputs"] = {
             "drone_model": drone_model,
             "test_kind": test_kind,
@@ -1178,6 +1170,13 @@ def run_test(
         }
         if aaa_scenario_id is not None:
             result["inputs"]["aaa_scenario_id"] = aaa_scenario_id
+        fingerprint = _code_fingerprint(workspace, test_argv)
+        _write_json(run_dir / CODE_FINGERPRINT_FILE, fingerprint)
+        if test_kind == "flight":
+            rerun = _guard_rerun_after_pass(run_root, result["inputs"], revision, fingerprint, rerun_after_pass_reason)
+            if rerun is not None:
+                result["rerun_after_pass"] = rerun
+        effective_drone, effective_world = _prepare_sdfs(run, drone, world, disable_rendering_sensors)
         base_env = _build_application(run, application_launch)
         atlas = (
             _build_simulation_atlas(run, base_env, revision, aaa_scenario_id, application_launch)
@@ -1192,6 +1191,9 @@ def run_test(
         if atlas is not None:
             _check_atlas_startup(run, *atlas, aaa_scenario_id)
         _run_test_command(run, test_argv, timeout_seconds)
+    except _RepeatFlightError as exc:
+        result["diagnostics"].append(str(exc))
+        raise ValueError(str(exc)) from None
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
         result["diagnostics"].append(f"{type(exc).__name__}: {exc}")
         if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):

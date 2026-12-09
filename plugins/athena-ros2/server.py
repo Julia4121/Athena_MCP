@@ -224,7 +224,7 @@ def run_simulation_test(
     For an AAA test, set aaa_scenario_id to check the installed Atlas runner
     and the committed scenario before test_argv begins. Provide the clean
     source_repository_path and application_launch with drone_model="dev_drone".
-    After a flight passes, another simulation flight requires
+    Repeating a passing ordinary flight with the same source and inputs requires
     rerun_after_pass_reason naming a pending simulation requirement.
     """
 

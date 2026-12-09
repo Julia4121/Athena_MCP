@@ -233,6 +233,15 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert source_env.call_count == (3 if separate_application else 2)
     assert validate_application.called == separate_application
     assert ("application_launch" in result["phase_seconds"]) == separate_application
+    if separate_application:
+        command_count, process_count = len(commands), len(started)
+        with pytest.raises(ValueError, match="already passed with the same source and inputs"):
+            runner.run_test(
+                str(workspace), str(drone) if custom_drone else None, str(world),
+                runner.SpawnPose(x_m=0, y_m=0, z_m=0), launch,
+                ["python3", "mission.py"], disable_rendering_sensors=True, **model_inputs,
+            )
+        assert (len(commands), len(started)) == (command_count, process_count)
 
 
 def test_test_command_must_be_executable(tmp_path: Path) -> None:

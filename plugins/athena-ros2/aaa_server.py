@@ -72,26 +72,35 @@ def confirm_ground_setup(
 def preflight_onboard(
     repository_path: str, source_sha: str, project_dir: str | None = None,
     package_name: str | None = None, platform_sha: str | None = None, simulation_result_path: str | None = None,
+    scenario_id: str | None = None, pi_launch_file: str | None = None, pi_launch_arguments: list[str] | None = None,
+    environment_launch_arguments: list[str] | None = None,
 ) -> dict[str, object]:
     """Validate a proposed deployment before asking for ground confirmation.
 
     Pass package_name, platform_sha, and simulation_result_path together to
     check the published commits, manifest pins, simulation evidence, and Pi
-    platform checkout. On success keep preflight_id, ask for fresh ground
-    confirmation, and pass the ID and the same inputs to deploy_onboard.
+    platform checkout. The result must identify the AAA scenario, passing
+    Atlas startup and application launch. Supply the planned scenario_id and
+    Pi launch, or use the defaults from the Gazebo result. List the names of
+    agreed environment-specific arguments in environment_launch_arguments
+    when their Pi values differ. On success keep preflight_id, ask for fresh
+    ground confirmation, and pass the ID and the same inputs to deploy_onboard.
     With only repository_path and source_sha, check connectivity.
     Both modes leave the Pi on its current network.
     """
     try:
         settings = Settings.from_env(project_dir)
         fields = (package_name, platform_sha, simulation_result_path)
-        if all(value is None for value in fields):
+        plan = (scenario_id, pi_launch_file, pi_launch_arguments, environment_launch_arguments)
+        if all(value is None for value in (*fields, *plan)):
             return onboard_preflight(settings, repository_path, source_sha)
         if any(value is None for value in fields):
             raise ValueError("Pass package_name, platform_sha, and simulation_result_path together")
         return preflight_deployment(settings, {
             "repository_path": repository_path, "package_name": package_name, "source_sha": source_sha,
             "platform_sha": platform_sha, "simulation_result_path": simulation_result_path,
+            "scenario_id": scenario_id, "pi_launch_file": pi_launch_file, "pi_launch_arguments": pi_launch_arguments,
+            "environment_launch_arguments": environment_launch_arguments,
         })
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         raise ToolError(str(exc)) from exc
@@ -109,6 +118,10 @@ def deploy_onboard(
     protected_ground_setup_confirmed: bool = False,
     ground_setup_confirmed: bool = False,
     preflight_id: str | None = None,
+    scenario_id: str | None = None,
+    pi_launch_file: str | None = None,
+    pi_launch_arguments: list[str] | None = None,
+    environment_launch_arguments: list[str] | None = None,
 ) -> dict[str, str]:
     """Deploy a published ROS source commit to the disarmed Pi.
 
@@ -124,8 +137,9 @@ def deploy_onboard(
     aircraft side controlled. Set ground_setup_confirmed only after explicit
     confirmation. Either setup qualifies without identifying which is in place.
     The setup-specific flags are also accepted. Pass preflight_id from the
-    complete preflight_onboard check to reuse submission preflight. The
-    deployment worker rechecks the inputs, live network, and PX4 disarm.
+    complete preflight_onboard check with the same scenario and launch
+    inputs. The worker reuses the manifest and simulation validation after
+    checking their commit and digest, then refreshes live network and disarm.
     """
 
     ground_setup = _confirmed_ground_setup(
@@ -137,11 +151,13 @@ def deploy_onboard(
         "source_sha": source_sha,
         "platform_sha": platform_sha,
         "simulation_result_path": simulation_result_path,
+        "scenario_id": scenario_id,
+        "pi_launch_file": pi_launch_file,
+        "pi_launch_arguments": pi_launch_arguments,
+        "environment_launch_arguments": environment_launch_arguments,
     }
     if preflight_id is None:
-        checked = preflight_onboard(
-            repository_path, source_sha, project_dir, package_name, platform_sha, simulation_result_path,
-        )
+        checked = preflight_onboard(project_dir=project_dir, **request)
         preflight_id = checked.get("preflight_id")
     else:
         try:
@@ -154,7 +170,7 @@ def deploy_onboard(
 @mcp.tool()
 def check_onboard(
     deploy_job_id: str,
-    pi_launch_file: str,
+    pi_launch_file: str | None = None,
     props_removed_confirmed: bool = False,
     pi_launch_arguments: list[str] | None = None,
     expected_topics: list[str] | None = None,
@@ -162,6 +178,8 @@ def check_onboard(
     project_dir: str | None = None,
     protected_ground_setup_confirmed: bool = False,
     ground_setup_confirmed: bool = False,
+    expected_publishers: dict[str, str] | None = None,
+    observe_seconds: int = 1,
 ) -> dict[str, str]:
     """Briefly run the deployed launch on a grounded, disarmed vehicle.
 
@@ -172,10 +190,12 @@ def check_onboard(
     confirmation. Either setup qualifies without identifying which is in place.
     Keep clear of the aircraft and maintain the approved ground setup until
     shutdown and PX4 disarm are verified. The setup-specific flags are also accepted.
-    pi_launch_file is the installed ROS launch filename, such as
-    figure_eight.launch.xml. Runs it for duration_seconds (5 to 60), checks expected_topics,
-    stops the launch after confirmed disarm, and verifies disarm after shutdown.
-    run_aaa_test reuses this launch file and its arguments.
+    Defaults to the verified deployment launch and arguments. Supplied launch
+    inputs must match. Waits up to duration_seconds (5 to 60) for new publishers
+    on expected_topics. Map topics to fully qualified node names in
+    expected_publishers for node-specific evidence. Readiness must persist for
+    observe_seconds before shutdown. Checks disarm before stopping the launch
+    and after shutdown. run_aaa_test reuses this launch file and its arguments.
     """
 
     return start_job("check", {
@@ -186,7 +206,9 @@ def check_onboard(
         ),
         "pi_launch_arguments": pi_launch_arguments,
         "expected_topics": expected_topics,
+        "expected_publishers": expected_publishers,
         "duration_seconds": duration_seconds,
+        "observe_seconds": observe_seconds,
     }, project_dir)
 
 
