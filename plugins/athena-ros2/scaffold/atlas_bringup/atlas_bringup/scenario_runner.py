@@ -32,6 +32,7 @@ from px4_msgs.msg import (
     OffboardControlMode,
     TrajectorySetpoint,
     VehicleCommand,
+    VehicleCommandAck,
     VehicleControlMode,
     VehicleLandDetected,
     VehicleLocalPosition,
@@ -47,6 +48,7 @@ from std_msgs.msg import String
 from .config import (
     BATTERY_MIN_PERCENT,
     BRIDGE_URL,
+    DASHBOARD_POSE_TOPIC_DEFAULT,
     DASHBOARD_PROGRESS_TOPIC,
     DASHBOARD_UI_URL,
     DEFAULT_FENCE_PROFILE,
@@ -55,6 +57,7 @@ from .config import (
     PX4_FAILSAFE_STALE_SECONDS,
     PX4_STALE_SECONDS,
     RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
+    isolated_simulation_directory,
     px4_health_url,
 )
 from .dashboard import SNAPSHOT_PATH, DashboardProgressReporter, utc_timestamp
@@ -95,8 +98,9 @@ class BatteryChangeRequired(RuntimeError):
 class FlightSupervisor(Node):
     """Collect live PX4/Vicon samples while the runner waits on the operator."""
 
-    def __init__(self) -> None:
+    def __init__(self, pose_topic: str = DASHBOARD_POSE_TOPIC_DEFAULT) -> None:
         super().__init__("atlas_scenario_supervisor")
+        self.pose_topic = pose_topic
         self.monitor = PreflightMonitor()
         self.fence_profile = DEFAULT_FENCE_PROFILE
         self.portable_maneuvers = False
@@ -105,6 +109,7 @@ class FlightSupervisor(Node):
         self.position_request_attempted = False
         self.position_health_checked_at: float | None = None
         self.position_request_at: float | None = None
+        self.arm_ack: tuple[VehicleCommandAck, float] | None = None
         self.progress = self.create_publisher(String, DASHBOARD_PROGRESS_TOPIC, 10)
         self.commands = self.create_publisher(
             VehicleCommand,
@@ -112,8 +117,9 @@ class FlightSupervisor(Node):
             10,
         )
         topics = (
-            ("/vicon/tas/tas", PoseStamped, self.monitor.accept_pose),
+            (pose_topic, PoseStamped, self.monitor.accept_pose),
             ("/fmu/out/vehicle_status", VehicleStatus, self.monitor.accept_status),
+            ("/fmu/out/vehicle_command_ack", VehicleCommandAck, self.accept_arm_ack),
             ("/fmu/out/vehicle_control_mode", VehicleControlMode, self.monitor.accept_control),
             ("/fmu/out/failsafe_flags", FailsafeFlags, self.monitor.accept_failsafe),
             ("/fmu/out/battery_status", BatteryStatus, self.monitor.accept_battery),
@@ -130,8 +136,7 @@ class FlightSupervisor(Node):
             ),
             (
                 "/fmu/out/estimator_status_flags",
-                BatteryStatus,
-    EstimatorStatusFlags,
+                EstimatorStatusFlags,
                 self.monitor.accept_estimator,
             ),
         )
@@ -160,6 +165,13 @@ class FlightSupervisor(Node):
             vehicle_command(VehicleCommand, command, timestamp_us, parameters)
         )
 
+    def accept_arm_ack(self, message: VehicleCommandAck) -> None:
+        if (
+            message.command == VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM
+            and (message.target_system, message.target_component) == (1, 1)
+        ):
+            self.arm_ack = message, time.monotonic()
+
     def disarmed_and_landed(self) -> bool:
         monitor = self.monitor
         now = time.monotonic()
@@ -181,12 +193,12 @@ class FlightSupervisor(Node):
 
 
 @contextmanager
-def _supervisor() -> Iterator[FlightSupervisor]:
+def _supervisor(pose_topic: str = DASHBOARD_POSE_TOPIC_DEFAULT) -> Iterator[FlightSupervisor]:
     """Spin a FlightSupervisor in the background for the duration of a run."""
 
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     try:
-        node = FlightSupervisor()
+        node = FlightSupervisor(pose_topic)
         executor = SingleThreadedExecutor()
         executor.add_node(node)
         spin = threading.Thread(target=executor.spin, daemon=True)
@@ -349,7 +361,7 @@ def _readiness(node: FlightSupervisor) -> Readiness:
     )
     issues = (_offboard_publisher_issue(node), _manual_input_issue(node), _feature_publisher_issue(node))
     return node.monitor.evaluate(
-        pose_publishers=node.count_publishers("/vicon/tas/tas"),
+        pose_publishers=node.count_publishers(node.pose_topic),
         ev_publishers=node.count_publishers(ev_topic),
         extra_reasons=tuple(issue for issue in issues if issue),
     )
@@ -606,6 +618,22 @@ def _checked_before_arming(
     return (readiness, health) if readiness.ready else None
 
 
+def _arm_timeout_evidence(node: FlightSupervisor, requested_at: float) -> dict[str, Any]:
+    ack = node.arm_ack
+    result = ack[0].result if ack is not None and ack[1] >= requested_at else None
+    preflight_passed = getattr(node.monitor.status, "pre_flight_checks_pass", None)
+    issue = node.monitor.prearm_issue()
+    if issue:
+        message = f"Atlas did not observe PX4 arming. {issue}"
+    elif result is None:
+        message = "PX4 arm acknowledgement was not observed. Check PX4 Messages and SH authorization."
+    elif result in (VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED, VehicleCommandAck.VEHICLE_CMD_RESULT_IN_PROGRESS):
+        message = "PX4 acknowledged the request, but Atlas did not observe arming in time. Check PX4 Messages."
+    else:
+        message = f"PX4 rejected the arm request (result {result}). Check PX4 Messages in QGroundControl."
+    return {"ack_result": result, "px4_preflight_passed": preflight_passed, "message": message}
+
+
 def _preflight_record(
     node: FlightSupervisor,
     readiness: Readiness,
@@ -640,13 +668,17 @@ def _preflight_record(
     }
 
 
-def _recording_topics(manifest: dict[str, Any]) -> list[str]:
+def _recording_topics(
+    manifest: dict[str, Any], pose_topic: str = DASHBOARD_POSE_TOPIC_DEFAULT,
+) -> list[str]:
     from rosidl_runtime_py.utilities import get_message
 
     topics: list[str] = []
     for item in manifest["recording_topics"]:
         topic = str(item["topic"])
-        if topic.startswith("/fmu/"):
+        if topic == DASHBOARD_POSE_TOPIC_DEFAULT:
+            topic = pose_topic
+        elif topic.startswith("/fmu/"):
             topic = px4_topic_for_message(topic, get_message(str(item["message_type"])))
         if topic not in topics:
             topics.append(topic)
@@ -655,18 +687,19 @@ def _recording_topics(manifest: dict[str, Any]) -> list[str]:
         ("/fmu/out/vehicle_local_position", VehicleLocalPosition),
         ("/fmu/out/vehicle_land_detected", VehicleLandDetected),
         ("/fmu/out/vehicle_status", VehicleStatus),
+        ("/fmu/out/vehicle_command_ack", VehicleCommandAck),
         ("/fmu/out/vehicle_control_mode", VehicleControlMode),
         ("/fmu/out/manual_control_setpoint", ManualControlSetpoint),
         ("/fmu/out/failsafe_flags", FailsafeFlags),
         ("/fmu/in/vehicle_command", VehicleCommand),
     )
     return list(dict.fromkeys([
-        *topics, "/vicon/tas/tas", *(px4_topic_for_message(topic, cls) for topic, cls in safety_topics),
+        *topics, pose_topic, *(px4_topic_for_message(topic, cls) for topic, cls in safety_topics),
     ]))
 
 
 def _start_recorder(
-    manifest: dict[str, Any], artifact_dir: Path
+    manifest: dict[str, Any], artifact_dir: Path, pose_topic: str = DASHBOARD_POSE_TOPIC_DEFAULT,
 ) -> subprocess.Popen[str]:
     log = (artifact_dir / "rosbag.log").open("a", encoding="utf-8")
     process = subprocess.Popen(
@@ -676,7 +709,7 @@ def _start_recorder(
             "record",
             "--output",
             str(artifact_dir / "rosbag"),
-            *_recording_topics(manifest),
+            *_recording_topics(manifest, pose_topic),
         ],
         stdout=log,
         stderr=subprocess.STDOUT,
@@ -867,7 +900,10 @@ def _speed_guard_enabled(
     )
 
 
-def _start_child(scenario_id: str, manifest_path: Path, artifact_dir: Path, run_id: str) -> subprocess.Popen:
+def _start_child(
+    scenario_id: str, manifest_path: Path, artifact_dir: Path, run_id: str, pose_topic: str,
+    *, check_startup: bool = False,
+) -> subprocess.Popen:
     log = (artifact_dir / "scenario-child.log").open("a", encoding="utf-8")
     try:
         return subprocess.Popen(
@@ -883,6 +919,9 @@ def _start_child(scenario_id: str, manifest_path: Path, artifact_dir: Path, run_
                 str(artifact_dir),
                 "--run-id",
                 run_id,
+                "--vicon-pose-topic",
+                pose_topic,
+                *(["--check-startup"] if check_startup else []),
             ],
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -891,6 +930,38 @@ def _start_child(scenario_id: str, manifest_path: Path, artifact_dir: Path, run_
         )
     finally:
         log.close()
+
+
+def _check_simulated_startup(args: argparse.Namespace) -> None:
+    directory = isolated_simulation_directory()
+    if directory is None or not args.artifact_dir.resolve().is_relative_to(directory):
+        raise ValueError("--check-startup requires Athena's isolated simulation artifact directory")
+    args.artifact_dir.mkdir(parents=True, exist_ok=True)
+    with _supervisor(args.vicon_pose_topic) as node:
+        deadline = time.monotonic() + 8
+        while not node.disarmed_and_landed():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Atlas did not receive grounded, disarmed PX4 telemetry in SITL")
+            time.sleep(0.1)
+        child = _start_child(
+            args.scenario_id, args.manifest, args.artifact_dir, args.run_id, node.pose_topic, check_startup=True,
+        )
+        try:
+            # Discover the application's endpoints before accepting their absence.
+            discovery_until = time.monotonic() + 3
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if issue := _offboard_publisher_issue(node):
+                    raise RuntimeError(issue)
+                code = child.poll()
+                if code not in (None, 0):
+                    raise RuntimeError("Atlas scenario child could not start; inspect scenario-child.log")
+                if code == 0 and time.monotonic() >= discovery_until and node.disarmed_and_landed():
+                    return
+                time.sleep(0.1)
+            raise TimeoutError("Atlas startup did not complete with disarmed SITL telemetry")
+        finally:
+            _stop_process(child)
 
 
 def _watch_child(
@@ -913,7 +984,7 @@ def _watch_child(
             (artifact_dir / "flight_health_ready.flag").touch()
             health_stop.wait(5)
 
-    if node.portable_maneuvers:
+    if node.portable_maneuvers or scenario.get("monitor_flight_health") is True:
         threading.Thread(target=check_health, daemon=True).start()
     try:
         error = _watch_flight(node, reporter, scenario, process, artifact_dir, health_error)
@@ -1023,7 +1094,7 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
         "landing_confirmed": False,
         "artifact_dir": str(artifact_dir),
     }
-    with _supervisor() as node:
+    with _supervisor(args.vicon_pose_topic) as node:
         node.fence_profile = fence["profile"]
         node.portable_maneuvers = portable_digest(scenario) is not None
         node.feature_node = scenario.get("feature_node")
@@ -1055,9 +1126,9 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
                         "Atlas dashboard bridge is not subscribed to scenario progress"
                     )
                 time.sleep(0.1)
-            child = _start_child(args.scenario_id, args.manifest, artifact_dir, args.run_id)
+            child = _start_child(args.scenario_id, args.manifest, artifact_dir, args.run_id, node.pose_topic)
             nonce = request_confirmation()
-            recorder = _start_recorder(manifest, artifact_dir)
+            recorder = _start_recorder(manifest, artifact_dir, node.pose_topic)
             while not result["flight_started"]:
                 _wait_for_approval(
                     node, reporter, args.scenario_id, args.bridge_url, nonce, child
@@ -1071,7 +1142,7 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
                 _write_json(artifact_dir / "preflight.json", result["preflight"])
                 _check_prearm(node, child)
                 battery_percent = node.monitor.battery_percent()
-                if battery_percent is None or battery_percent < BATTERY_MIN_PERCENT:
+                if battery_percent is None or battery_percent < BATTERY_MIN_PERCENT or node.monitor.prearm_issue():
                     nonce = request_confirmation()
                     continue
                 arm_requested_at = time.monotonic()
@@ -1093,13 +1164,9 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
                         )
                     result["flight_started"] = True
                     break
-                reporter.finish_scenario(
-                    succeeded=False,
-                    message=(
-                        f"PX4 did not arm in {RUNNER_ARM_AUTH_TIMEOUT_SECONDS:g} seconds. "
-                        "Check PX4 Messages and SH authorization before confirming again."
-                    ),
-                )
+                arm_failure = _arm_timeout_evidence(node, arm_requested_at)
+                result.setdefault("arm_failures", []).append(arm_failure)
+                reporter.finish_scenario(succeeded=False, message=arm_failure["message"])
                 if node.armed():
                     return _fail_in_flight(
                         node,
@@ -1127,6 +1194,8 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
             return result
         except _Cancelled:
             result["status"] = "cancelled"
+            if issue := node.monitor.prearm_issue():
+                result["error"] = issue
             return result
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - landing must run for unexpected runtime faults.
             error = f"{type(exc).__name__}: {exc}"
@@ -1150,7 +1219,9 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
             _write_json(artifact_dir / "result.json", result)
 
 
-def emergency_land(artifact_dir: Path, run_id: str, scenario_id: str) -> dict[str, Any]:
+def emergency_land(
+    artifact_dir: Path, run_id: str, scenario_id: str, pose_topic: str = DASHBOARD_POSE_TOPIC_DEFAULT,
+) -> dict[str, Any]:
     """Request landing after a runner crash and report whether PX4 confirms it."""
 
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -1162,7 +1233,7 @@ def emergency_land(artifact_dir: Path, run_id: str, scenario_id: str) -> dict[st
         "error": "Scenario runner exited without a reliable result",
         "artifact_dir": str(artifact_dir),
     }
-    with _supervisor() as node:
+    with _supervisor(pose_topic) as node:
         try:
             deadline = time.monotonic() + EMERGENCY_LAND_CONFIRM_TIMEOUT_SECONDS
             next_command = 0.0
@@ -1196,17 +1267,23 @@ def main() -> int:
         default=BRIDGE_URL,
         help="Atlas dashboard bridge (port 8765) used for approval and cancellation.",
     )
-    parser.add_argument("--confirm-flight", action="store_true")
-    parser.add_argument("--emergency-land", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--confirm-flight", action="store_true")
+    mode.add_argument("--check-startup", action="store_true")
+    mode.add_argument("--emergency-land", action="store_true")
+    parser.add_argument("--vicon-pose-topic", default=DASHBOARD_POSE_TOPIC_DEFAULT)
     args = parser.parse_args()
     if args.emergency_land:
         if not args.scenario_id or args.confirm_flight:
             parser.error("--emergency-land needs a scenario ID and no flight confirmation")
-        result = emergency_land(args.artifact_dir, args.run_id, args.scenario_id)
+        result = emergency_land(args.artifact_dir, args.run_id, args.scenario_id, args.vicon_pose_topic)
         print(json.dumps(result), flush=True)
         return 0 if result["landing_confirmed"] else 1
     if args.manifest is None or not args.scenario_id:
         parser.error("--manifest and --scenario-id are required for a scenario")
+    if args.check_startup:
+        _check_simulated_startup(args)
+        return 0
     if not args.confirm_flight:
         parser.error("--confirm-flight is required for real-drone execution")
     try:

@@ -18,7 +18,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 
-from .config import DASHBOARD_UI_URL
+from .config import DASHBOARD_POSE_TOPIC_DEFAULT, DASHBOARD_UI_URL
 from .flight import FlightSession
 from .portable_maneuvers import execute_maneuver
 from .px4_topics import px4_topic_for_message, vehicle_command
@@ -30,6 +30,7 @@ class ScenarioContext:
 
     def __init__(
         self, scenario: Mapping[str, Any], artifact_dir: Path, run_id: str, *, simulation: bool = False,
+        vicon_pose_topic: str = DASHBOARD_POSE_TOPIC_DEFAULT,
     ) -> None:
         self.scenario = dict(scenario)
         self.run_id = run_id
@@ -40,7 +41,11 @@ class ScenarioContext:
         self._owns_ros = not rclpy.ok()
         if self._owns_ros:
             rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-        self.node = Node("atlas_scenario_child")
+        # Scope the remap to this scenario so other clients retain their ROS topic names.
+        remap = None
+        if vicon_pose_topic != DASHBOARD_POSE_TOPIC_DEFAULT:
+            remap = ["--ros-args", "--remap", f"{DASHBOARD_POSE_TOPIC_DEFAULT}:={vicon_pose_topic}"]
+        self.node = Node("atlas_scenario_child", cli_args=remap)
         self.flight = FlightSession(
             self.node, px4_topic_for_message, artifact_dir / "abort.flag",
             artifact_dir / "flight_health_ready.flag", simulation=simulation,

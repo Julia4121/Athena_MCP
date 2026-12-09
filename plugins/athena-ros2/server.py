@@ -19,6 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import validate_call
 from pydantic_core import to_jsonable_python
 
+from atlas_stage import atlas_build_args
 from development_container import DevelopmentContainer
 from processes import stop_group, tail
 from simulation import config
@@ -153,15 +154,9 @@ def build_packages(packages: list[str], project_dir: str | None = None) -> dict[
 
 
 def build_atlas(scaffold: str, install: str, targets: list[str]) -> dict[str, object]:
-    job_dir = Path(scaffold).parent
     dependencies = ["colcon", "build", *colcon_sources(CONTAINER_WORKSPACE), "--packages-up-to", *targets]
-    atlas = [
-        "colcon", "--log-base", str(job_dir / "atlas_colcon_logs"), "build", "--base-paths", scaffold,
-        "--packages-select", "atlas_bringup", "--build-base", str(job_dir / "atlas_build"),
-        "--install-base", install,
-    ]
     return dev_exec(
-        shlex.join(dependencies) + " && source /home/ws/install/setup.bash && " + shlex.join(atlas),
+        shlex.join(dependencies) + " && source /home/ws/install/setup.bash && " + shlex.join(atlas_build_args(scaffold, install)),
         timeout_seconds=1200,
     )
 
@@ -207,6 +202,7 @@ def run_simulation_test(
     headed: bool = False,
     rerun_after_pass_reason: str | None = None,
     project_dir: str | None = None,
+    aaa_scenario_id: str | None = None,
 ) -> dict[str, object]:
     """Start Gazebo, PX4 SITL, and a rosbag, run test_argv, and return the observed evidence.
 
@@ -225,6 +221,9 @@ def run_simulation_test(
     "failsafe" tests a planned PX4 response. "diagnostic" is ground-only.
 
     Set headed=True when the user wants to watch the run in a Gazebo window.
+    For an AAA test, set aaa_scenario_id to check the installed Atlas runner
+    and the committed scenario before test_argv begins. Provide the clean
+    source_repository_path and application_launch with drone_model="dev_drone".
     After a flight passes, another simulation flight requires
     rerun_after_pass_reason naming a pending simulation requirement.
     """
@@ -245,6 +244,7 @@ def run_simulation_test(
         test_kind=test_kind,
         headed=headed,
         rerun_after_pass_reason=rerun_after_pass_reason,
+        aaa_scenario_id=aaa_scenario_id,
     )
 
 

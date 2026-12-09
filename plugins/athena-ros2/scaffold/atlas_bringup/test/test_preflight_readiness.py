@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from px4_msgs.msg import BatteryStatus
+from px4_msgs.msg import BatteryStatus, VehicleCommandAck, VehicleStatus
 
 from atlas_bringup import scenario_runner
 from atlas_bringup.preflight import PreflightMonitor
@@ -46,6 +46,29 @@ class PreflightReadinessTests(TestCase):
         with patch.object(scenario_runner, "urlopen", return_value=io.BytesIO(b'{"ok": true, "armed": false}')) as get:
             scenario_runner._px4_probe("health", "alternative")
         self.assertTrue(get.call_args.args[0].endswith("/api/atlas/px4-health?profile=alternative"))
+
+    def test_reported_px4_prearm_failure_blocks_confirmation_until_a_pass(self) -> None:
+        monitor = PreflightMonitor()
+        monitor.accept_status(VehicleStatus(
+            arming_state=VehicleStatus.ARMING_STATE_DISARMED, pre_flight_checks_pass=False,
+        ), now=1)
+        self.assertTrue(any("failed pre-arm" in reason for reason in monitor.evaluate(now=1).reasons))
+        self.assertTrue(any("failed pre-arm" in reason for reason in monitor.evaluate(now=10).reasons))
+        monitor.accept_status(VehicleStatus(
+            arming_state=VehicleStatus.ARMING_STATE_DISARMED, pre_flight_checks_pass=True,
+        ), now=11)
+        self.assertFalse(any("failed pre-arm" in reason for reason in monitor.evaluate(now=11).reasons))
+
+    def test_arm_timeout_diagnostic_distinguishes_rejection_from_missing_ack(self) -> None:
+        monitor = PreflightMonitor()
+        ack = VehicleCommandAck(result=VehicleCommandAck.VEHICLE_CMD_RESULT_TEMPORARILY_REJECTED)
+        node = SimpleNamespace(monitor=monitor, arm_ack=(ack, 2.0))
+        self.assertIn("rejected", scenario_runner._arm_timeout_evidence(node, 1.0)["message"])
+        self.assertIsNone(scenario_runner._arm_timeout_evidence(node, 3.0)["ack_result"])
+        monitor.accept_status(VehicleStatus(pre_flight_checks_pass=False), now=4)
+        failure = scenario_runner._arm_timeout_evidence(node, 1.0)
+        self.assertIs(failure["px4_preflight_passed"], False)
+        self.assertIn("PX4 reports failed pre-arm checks", failure["message"])
 
     def test_stale_ros_status_allows_mavlink_gated_readiness(self) -> None:
         monitor = PreflightMonitor()

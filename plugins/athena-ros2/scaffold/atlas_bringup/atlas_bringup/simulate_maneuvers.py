@@ -3,13 +3,12 @@
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 
 from px4_msgs.msg import TelemetryStatus, VehicleCommand
 from rclpy.clock import Clock, ClockType
 
-from .config import FENCE_PROFILES
+from .config import FENCE_PROFILES, isolated_simulation_directory
 from .px4_topics import px4_topic_for_message
 from .scenario_context import ScenarioContext
 from .scenario_plan import MANEUVER_PASS_NAME, portable_digest, publisher_issue
@@ -71,14 +70,10 @@ def main() -> None:
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--fence-profile", choices=FENCE_PROFILES, required=True)
     args = parser.parse_args()
-    directory = os.environ.get("ATHENA_SIMULATION_RUN_DIR")
-    if (
-        not directory or os.environ.get("ROS_DOMAIN_ID") != "145"
-        or os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE") != "LOCALHOST"
-        or not os.environ.get("GZ_PARTITION", "").startswith("athena_")
-    ):
+    directory = isolated_simulation_directory()
+    if directory is None:
         parser.error("Run this command through Athena's isolated simulation tool")
-    run_simulated_maneuvers(args.manifest, Path(directory), args.fence_profile)
+    run_simulated_maneuvers(args.manifest, directory, args.fence_profile)
 
 
 if __name__ == "__main__":

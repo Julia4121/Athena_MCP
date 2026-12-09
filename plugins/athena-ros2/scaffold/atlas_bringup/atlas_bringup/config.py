@@ -5,6 +5,9 @@ The bridge (``dashboard_bridge``) is this package's ROS-to-HTTP server on port
 the bridge and owns PX4 health and operator prompts.
 """
 
+import os
+from pathlib import Path
+
 # The environment variable names predate the bridge/UI split; keep them stable.
 BRIDGE_BIND_HOST_ENVIRONMENT_VARIABLE = "ATLAS_DASHBOARD_BIND_HOST"
 BRIDGE_BIND_HOST_DEFAULT = "127.0.0.1"
@@ -48,3 +51,15 @@ TOUCHDOWN_SAMPLE_MAX_AGE_SECONDS = 1.5
 
 def px4_health_url(fence_profile: str) -> str:
     return f"{DASHBOARD_UI_URL}/api/atlas/px4-health?profile={fence_profile}"
+
+
+def isolated_simulation_directory() -> Path | None:
+    directory = os.environ.get("ATHENA_SIMULATION_RUN_DIR")
+    if (
+        directory
+        and os.environ.get("ROS_DOMAIN_ID") == "145"
+        and os.environ.get("ROS_AUTOMATIC_DISCOVERY_RANGE") == "LOCALHOST"
+        and os.environ.get("GZ_PARTITION", "").startswith("athena_")
+    ):
+        return Path(directory).resolve()
+    return None

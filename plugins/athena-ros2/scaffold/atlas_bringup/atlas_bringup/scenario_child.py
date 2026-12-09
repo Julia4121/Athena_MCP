@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 
+from .config import DASHBOARD_POSE_TOPIC_DEFAULT, isolated_simulation_directory
 from .scenario_context import ScenarioContext, write_child_result
 from .scenario_plan import MANEUVER_PASS_NAME, portable_digest, verify_maneuver_pass
 
@@ -19,7 +20,12 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--vicon-pose-topic", default=DASHBOARD_POSE_TOPIC_DEFAULT)
+    parser.add_argument("--check-startup", action="store_true")
     args = parser.parse_args()
+    simulation_dir = isolated_simulation_directory()
+    if args.check_startup and (simulation_dir is None or not args.artifact_dir.resolve().is_relative_to(simulation_dir)):
+        parser.error("--check-startup requires Athena's isolated simulation")
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     scenario = next(
         (
@@ -31,10 +37,20 @@ def main() -> int:
     )
     if scenario is None:
         raise SystemExit(f"Unknown scenario {args.scenario_id!r}")
-    context = ScenarioContext(scenario, args.artifact_dir, args.run_id)
+    context = ScenarioContext(
+        scenario, args.artifact_dir, args.run_id, vicon_pose_topic=args.vicon_pose_topic
+    )
     started = False
     try:
         digest = portable_digest(scenario)
+        run = None
+        if digest is None:
+            module = importlib.import_module(f"atlas_bringup.scenarios.{args.scenario_id}")
+            run = getattr(module, "run", None)
+            if not callable(run):
+                raise ValueError("Custom scenario must define run(context, scenario)")
+        if args.check_startup:
+            return 0
         if digest is not None:
             proof = json.loads(args.manifest.with_name(MANEUVER_PASS_NAME).read_text(encoding="utf-8"))
             verify_maneuver_pass(scenario, proof)
@@ -44,10 +60,8 @@ def main() -> int:
             time.sleep(0.05)
         started = True
         context.start()
-        if digest is None:
-            module = importlib.import_module(f"atlas_bringup.scenarios.{args.scenario_id}")
-            module.run(context, scenario)
-        else:
+        # Monitored custom maneuvers need the same verified flight origin as portable maneuvers.
+        if digest is not None or scenario.get("monitor_flight_health") is True:
             preflight = json.loads((args.artifact_dir / "preflight.json").read_text(encoding="utf-8"))
             local = preflight["px4_local_ground_ned_m"]
             health = preflight["px4_health"]
@@ -56,7 +70,10 @@ def main() -> int:
                 vicon_ground_up_m=preflight["vicon_ground_m"]["z"],
                 stabilized_hover_thrust_mpc=health.get("stabilized_hover_thrust_mpc"),
             )
+        if run is None:
             context.run_maneuvers()
+        else:
+            run(context, scenario)
         context.verify_complete()
         write_child_result(context.result_path, passed=True)
         return 0

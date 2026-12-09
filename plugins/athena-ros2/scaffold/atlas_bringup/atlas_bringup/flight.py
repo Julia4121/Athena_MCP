@@ -257,14 +257,14 @@ def _body_velocity(north: float, east: float, heading: float) -> tuple[float, fl
 def _launch_altitude_above_home(
     global_alt_m: float, home_alt_m: float, vicon_ground_up_m: float
 ) -> float:
-    """Check PX4 altitude against Vicon's measured ground height."""
+    """Cross-check the launch height and keep the conservative fence margin."""
 
     launch_alt_m = global_alt_m - home_alt_m
     # Home is the Vicon floor reference; the drone's position is above it
     # even while its landing gear is on the floor.
     if abs(launch_alt_m - vicon_ground_up_m) > 0.15:
         raise RuntimeError("PX4 ground altitude disagrees with Vicon ground height")
-    return launch_alt_m
+    return max(launch_alt_m, vicon_ground_up_m)
 
 
 class FlightSession:
@@ -1519,9 +1519,12 @@ class FlightSession:
         self._mode = "takeoff"
         self._target = None
         self._wait_manual_neutral(deadline)
+        # Home is anchored to the Vicon floor. Use the same launch reference
+        # for the native altitude command and the measured hover height.
+        target_alt_m = home_alt + self._vicon_ground_up_m + up_m
         acknowledged = self._command(
             self.types["command"].VEHICLE_CMD_NAV_TAKEOFF,
-            (0, 0, 0, math.nan, math.nan, math.nan, global_position.alt + up_m),
+            (0, 0, 0, math.nan, math.nan, math.nan, target_alt_m),
             deadline,
         )
         if not acknowledged and not self._native_takeoff_started():

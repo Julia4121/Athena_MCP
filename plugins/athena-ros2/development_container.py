@@ -202,7 +202,9 @@ class DevelopmentContainer:
             if self._active == 0:
                 self._stop()
 
-    def call(self, tool: str, arguments: dict, *, dependencies: str | None = None) -> dict:
+    def call(
+        self, tool: str, arguments: dict, *, dependencies: str | None = None, workspace_locked: bool = False,
+    ) -> dict:
         with self._lock:
             if self._closed:
                 raise RuntimeError("The Athena session is closed.")
@@ -213,7 +215,7 @@ class DevelopmentContainer:
             writes_build = tool in {"build_packages", "build_atlas", "run_simulation_test"} or (
                 tool == "dev_exec" and re.search(r"\bcolcon\b", arguments.get("command", "")) is not None
             )
-            guard = workspace_lock(self.workspace) if writes_build or dependencies else nullcontext()
+            guard = workspace_lock(self.workspace) if not workspace_locked and (writes_build or dependencies) else nullcontext()
             with guard:
                 prepare_directories(self.workspace)
                 discovered = None

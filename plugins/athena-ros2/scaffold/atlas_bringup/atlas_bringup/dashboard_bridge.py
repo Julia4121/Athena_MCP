@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 
@@ -54,7 +55,7 @@ class DashboardBridgeNode(Node):
         if not 1 <= bind_port <= 65535:
             raise ValueError("ATLAS_DASHBOARD_PORT must be between 1 and 65535.")
 
-        self.dashboard_state = DashboardState(DASHBOARD_ROOM)
+        self.dashboard_state = DashboardState(DASHBOARD_ROOM, bridge_id=os.environ.get("ATHENA_ATLAS_BRIDGE_ID"))
         self.dashboard_server = DashboardHTTPServer(
             (bind_host, bind_port), self.dashboard_state
         )
@@ -103,9 +104,16 @@ class DashboardBridgeNode(Node):
         )
 
     def _pose_callback(self, message: PoseStamped) -> None:
-        point = message.pose.position
+        point, q = message.pose.position, message.pose.orientation
+        norm_squared = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+        yaw_deg = None
+        if 0.8 <= norm_squared <= 1.2:
+            # Match the preflight quaternion tolerance and account for its scale.
+            yaw_deg = math.degrees(math.atan2(
+                2 * (q.w * q.z + q.x * q.y), norm_squared - 2 * (q.y * q.y + q.z * q.z),
+            ))
         self.dashboard_state.update_pose(
-            point.x, point.y, point.z, message.header.frame_id
+            point.x, point.y, point.z, message.header.frame_id, yaw_deg=yaw_deg,
         )
 
     def _control_callback(self, message: VehicleControlMode) -> None:

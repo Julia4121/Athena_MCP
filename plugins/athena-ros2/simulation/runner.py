@@ -19,6 +19,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 
+from atlas_stage import atlas_build_args, stage_atlas
 from processes import stop_group, stop_groups, tail
 from simulation import config
 from simulation.evidence import (
@@ -28,7 +29,7 @@ from simulation.evidence import (
     wait_for_recording,
 )
 from simulation.sdf import gazebo_model_paths, write_sdf
-from workspace import colcon_sources, git, ros_packages
+from workspace import colcon_sources, git, is_launch_filename, ros_packages
 
 SIMULATION_LOCK_PATH = Path("/tmp/athena-ros2-simulation.lock")
 BUNDLED_SCAFFOLD = config.PLUGIN_ROOT / "scaffold" / "sim_bringup"
@@ -74,8 +75,8 @@ def _validate_application_launch(
 ) -> None:
     """Catch package installation mistakes before Gazebo and PX4 start."""
 
-    if Path(application.file).name != application.file:
-        raise ValueError("application_launch.file must be an installed launch filename, such as 'demo.launch.py'.")
+    if not is_launch_filename(application.file):
+        raise ValueError("application_launch.file must be an installed launch filename without a path.")
     prefix = subprocess.run(
         ["ros2", "pkg", "prefix", application.package],
         env=environment, capture_output=True, text=True, timeout=10, check=False,
@@ -948,6 +949,54 @@ def _start_application(run: _Run, application_launch: ApplicationLaunch) -> None
         raise RuntimeError(f"Application launch exited before the test started ({application.returncode}).")
 
 
+def _build_simulation_atlas(
+    run: _Run, base_env: dict[str, str], revision: dict, scenario_id: str, application: ApplicationLaunch,
+) -> tuple[Path, Path]:
+    run.enter_phase("atlas_build")
+    package, manifest = stage_atlas(
+        run.run_dir, Path(revision["repository_path"]), revision["sha"], scenario_id, application.package,
+    )
+    install = run.run_dir / "atlas_install"
+    log = run.run_dir / "atlas_build.log"
+    run.result["artifacts"]["atlas_build_log"] = str(log)
+    with log.open("wb") as output:
+        build = subprocess.run(
+            atlas_build_args(str(package), str(install)), cwd=run.run_dir, env=base_env,
+            stdout=output, stderr=subprocess.STDOUT, timeout=180, check=False,
+        )
+    if build.returncode or not (install / "local_setup.bash").is_file():
+        raise RuntimeError("Could not build the Atlas startup check; see atlas_build.log.")
+    return manifest, install
+
+
+def _check_atlas_startup(run: _Run, manifest: Path, install: Path, scenario_id: str) -> None:
+    run.enter_phase("atlas_startup")
+    artifacts = run.run_dir / "atlas_startup"
+    log = run.run_dir / "atlas_startup.log"
+    run.result["artifacts"]["atlas_startup_log"] = str(log)
+    run.result["artifacts"]["atlas_startup_directory"] = str(artifacts)
+    run.result["atlas_startup"] = {"scenario_id": scenario_id, "passed": False}
+    # Leave the normal simulation test's environment alone.
+    environment = _source_env([install / "local_setup.bash"], run.env)
+    runner = install / "atlas_bringup/lib/atlas_bringup/atlas-scenario-runner"
+    with log.open("wb") as output:
+        process = subprocess.Popen(
+            [str(runner), "--check-startup", "--manifest", str(manifest), "--scenario-id", scenario_id,
+             "--run-id", run.result["run_id"], "--artifact-dir", str(artifacts)],
+            cwd=run.workspace, env=environment, stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        try:
+            code = process.wait(timeout=30)
+        finally:
+            if process.poll() is None:
+                stop_group(process)
+    if code:
+        lines = tail(log, 1500).strip().splitlines()
+        reason = lines[-1] if lines else f"Atlas startup check exited {code}"
+        raise RuntimeError(f"{reason} See atlas_startup.log and atlas_startup/scenario-child.log.")
+    run.result["atlas_startup"] = {"scenario_id": scenario_id, "passed": True}
+
+
 def _run_test_command(run: _Run, test_argv: list[str], timeout_seconds: int) -> None:
     run.enter_phase("test")
     result = run.result
@@ -1060,6 +1109,7 @@ def run_test(
     test_kind: config.TestKind = "flight",
     headed: bool = False,
     rerun_after_pass_reason: str | None = None,
+    aaa_scenario_id: str | None = None,
 ) -> dict[str, object]:
     """Return observed execution facts and artifacts, without a causal verdict."""
 
@@ -1101,7 +1151,11 @@ def run_test(
             workspace, drone_model, drone_sdf, world, test_argv, timeout_seconds,
             record_topics, px4_parameters, headed,
         )
-        result["source_revision"] = _source_revision(workspace, source_repository_path)
+        revision = result["source_revision"] = _source_revision(workspace, source_repository_path)
+        if aaa_scenario_id is not None and (
+            not revision or revision["dirty"] or application_launch is None or drone_model != "dev_drone"
+        ):
+            raise ValueError("aaa_scenario_id requires a clean source repository, application launch, and Dev drone.")
         if source_repository_path is not None and application_launch is not None:
             _require_application_in_source(source_repository_path, application_launch.package)
         lock = _acquire_simulation_lock()
@@ -1122,13 +1176,21 @@ def run_test(
             "disable_rendering_sensors": disable_rendering_sensors,
             "headed": headed,
         }
+        if aaa_scenario_id is not None:
+            result["inputs"]["aaa_scenario_id"] = aaa_scenario_id
         base_env = _build_application(run, application_launch)
+        atlas = (
+            _build_simulation_atlas(run, base_env, revision, aaa_scenario_id, application_launch)
+            if aaa_scenario_id is not None else None
+        )
         scaffold = _scaffold_install(run, base_env)
         run.env = _run_environment(run, base_env, scaffold, drone, world)
         _start_bringup(run, effective_drone, effective_world, spawn_pose, parameters, headed)
         _start_recording(run, effective_drone, record_topics)
         if application_launch is not None:
             _start_application(run, application_launch)
+        if atlas is not None:
+            _check_atlas_startup(run, *atlas, aaa_scenario_id)
         _run_test_command(run, test_argv, timeout_seconds)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
         result["diagnostics"].append(f"{type(exc).__name__}: {exc}")

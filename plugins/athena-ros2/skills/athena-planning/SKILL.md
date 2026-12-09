@@ -33,7 +33,9 @@ Record the model, world, exact input or planned output paths, spawn pose, varian
 
 Inspect the prototype, onboard configuration, physical Vicon, AAA fence, and Atlas setup only when supervised flight is agreed. Start at `ATHENA_PLATFORM_ROOT` (default `~/drone_platform`) with `docs/platform-reference.md`, the active `config/platforms/` entry, `docs/vicon-room-geofence.md`, and the `prepare_aaa` fence profile. Confirm topics, frames, rates, and calibration. Agree on a variant for the available hardware and fixtures. Check the full path, including takeoff and landing, against horizontal and altitude limits with tracking and obstacle clearance. Ask for missing hardware, layout, or fence details and keep affected checks conditional.
 
-Plan a complete Dev drone run in a Gazebo model of the AAA room with matching fixtures, limits, start pose, checkpoints, mode handoffs, and measurable criteria. Require a matching pass on the exact feature revision before [AAA testing](../ros2-aaa-testing/SKILL.md), including after a scenario change. Specify how the physical run exercises the deployed feature, what observations and thresholds prove it, and which criteria are simulation-only.
+Plan Atlas as the pilot for the complete AAA scenario. Once the setup is ready, the operator confirms the scenario in the dashboard and pulls SH when Atlas requests arming. Assign takeoff, positioning and hover, pilot inputs, mode changes, and landing to Atlas. If the feature takes control for a phase, specify the handoff trigger, how Atlas verifies that PX4 accepted the new mode, what the feature must demonstrate, and when Atlas resumes control.
+
+Plan a complete Dev drone run in a Gazebo model of the AAA room with matching fixtures, limits, start pose, checkpoints, mode handoffs, and measurable criteria. Exercise the same scripted pilot actions and completion checks. Require a matching pass on the exact feature revision before [AAA testing](../ros2-aaa-testing/SKILL.md), including after a scenario change. Specify what observations and thresholds prove the deployed feature works and which criteria are simulation-only.
 
 ## Agree on the plan
 

@@ -42,8 +42,9 @@ def _finite_number(value: object) -> float | None:
 class DashboardState:
     """Keep a bounded, thread-safe snapshot of Vicon and runner progress."""
 
-    def __init__(self, room: dict[str, Any]) -> None:
+    def __init__(self, room: dict[str, Any], *, bridge_id: str | None = None) -> None:
         self._room = dict(room)
+        self._bridge_id = bridge_id
         self._condition = threading.Condition(threading.RLock())
         self._revision = 0
         self._telemetry: dict[str, Any] | None = None
@@ -71,6 +72,8 @@ class DashboardState:
         z: float,
         frame_id: str,
         timestamp: str | None = None,
+        *,
+        yaw_deg: float | None = None,
     ) -> bool:
         """Record a Vicon pose and attach the latest PX4 flight status."""
 
@@ -94,6 +97,7 @@ class DashboardState:
             self._telemetry = {
                 "timestamp": timestamp,
                 "position": position,
+                "yaw_deg": _finite_number(yaw_deg),
                 "armed": flight_state.get("armed"),
                 "nav_state_name": flight_state.get("nav_state_name", "Unavailable"),
                 "frame_id": frame_id,
@@ -394,6 +398,7 @@ class DashboardState:
     def _snapshot_unlocked(self) -> dict[str, Any]:
         return {
             "schema_version": 1,
+            **({"bridge_id": self._bridge_id} if self._bridge_id else {}),
             "revision": self._revision,
             "updated_at": (
                 self._telemetry["timestamp"]
@@ -461,6 +466,10 @@ class DashboardProgressReporter:
             steps = scenario.get("steps")
             if not isinstance(scenario_id, str) or not isinstance(steps, list):
                 continue
+            name = str(scenario.get("name") or scenario_id).strip()
+            prefix = "atlas-supervised "
+            if name.lower().startswith(prefix):
+                name = name[len(prefix):].lstrip()
             success_criteria = scenario.get("success_criteria")
             failure_criteria = scenario.get("failure_criteria")
             clean_steps = [
@@ -474,7 +483,7 @@ class DashboardProgressReporter:
             self._scenarios.append(
                 {
                     "scenario_id": scenario_id,
-                    "name": str(scenario.get("name") or scenario_id),
+                    "name": name or scenario_id,
                     "objective": str(scenario.get("objective") or ""),
                     "success_criteria": [
                         item for item in success_criteria if isinstance(item, str)
@@ -509,9 +518,10 @@ class DashboardProgressReporter:
         if not self._select_scenario(scenario_id, "awaiting_confirmation"):
             return None
         self._confirmation_id = uuid4().hex
+        name = self._scenarios[self._scenario_index]["name"]
         self._emit_event(
             "Scenario confirmation required",
-            f"Review {scenario_id} on the Atlas dashboard before arming.",
+            f"Review {name} on the Atlas dashboard before arming.",
         )
         return self._confirmation_id
 
@@ -521,7 +531,8 @@ class DashboardProgressReporter:
         if not self._select_scenario(scenario_id, "running"):
             return
         self._confirmation_id = None
-        self._emit_event("Scenario started", f"Started {scenario_id}.")
+        name = self._scenarios[self._scenario_index]["name"]
+        self._emit_event("Scenario started", f"Started {name}.")
 
     def _select_scenario(self, scenario_id: str, state: str) -> bool:
         """Reset progress for a known scenario before publishing its new state."""

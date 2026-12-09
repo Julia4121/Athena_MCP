@@ -36,6 +36,8 @@ docker run --rm --user "$(id -u):$(id -g)" \
     source /opt/ros/jazzy/setup.bash
     source /px4cache/install/px4_msgs/share/px4_msgs/local_setup.bash
     uv sync --locked -q
-    PYTHONPATH="$PYTHONPATH:/venv/lib/python3.12/site-packages" \
-      python3 -m pytest -q -p no:cacheprovider "$@"
+    # pytest comes from the ROS image. Start the test process in the venv so
+    # stdio server subprocesses use the same installed MCP dependencies.
+    PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}/usr/lib/python3/dist-packages" \
+      exec /venv/bin/python -m pytest -q -p no:cacheprovider "$@"
   ' _ "$@"

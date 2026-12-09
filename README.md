@@ -78,7 +78,7 @@ rsync -rlcni --delete --exclude='__pycache__/' --exclude='.venv/' --exclude='.py
 Restart Codex after installing or refreshing the plugin. The plugin has two MCP entries:
 
 - `athena-ros2` runs on the laptop host and starts a development container on the session's first tool call. `build_packages` builds named ROS packages, and `dev_exec` runs debugging commands there. `build_world` prepares worlds there, and `run_simulation_test` runs Gazebo, PX4 SITL, and ROS and stores evidence under `/home/ws/agent/athena/simulation/`.
-- `athena-aaa` runs on the laptop host. `preflight_onboard` checks Pi SSH and Git access. `deploy_onboard`, `check_onboard`, `prepare_aaa`, and `run_aaa_test` start inspectable jobs; `aaa_status` reads their progress and artifacts. The physical flight path uses the maintained `drone_platform` launcher and Atlas runner/dashboard.
+- `athena-aaa` runs on the laptop host. `preflight_onboard` validates a proposed deployment and checks Pi connectivity. `deploy_onboard`, `check_onboard`, `prepare_aaa`, and `run_aaa_test` start background jobs. `aaa_status` reads their progress and artifacts and can wait for a phase change, operator action, or completion. The physical flight path uses the maintained `drone_platform` launcher and Atlas runner/dashboard.
 
 Pass the host folder Codex was launched in as `project_dir` on Athena tool calls. An explicit `ATHENA_WORKSPACE` overrides it. Athena uses that folder directly. Its `src` directory holds imported repositories, and feature packages can live at the workspace root or under `src`. Sessions using the same folder share their source, build outputs, and logs, with build writes serialized.
 
@@ -86,7 +86,7 @@ Each development session gets its own container, removed at session close or aft
 
 Use the [Athena planning skill](plugins/athena-ros2/skills/athena-planning/SKILL.md) to clarify the task, agree on one scenario and its measurable criteria, and choose which tests it needs. The [ROS development skill](plugins/athena-ros2/skills/ros2-development/SKILL.md) implements the scenario and steering in the feature's source repository.
 
-The [Gazebo skill](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md) verifies the ROS application when simulation is needed. It can add larger layouts, more obstacles, and fault cases. The [AAA skill](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md) uses the same ROS launch and exact commit that passed the agreed in-bounds scenario with the Dev drone in simulation. Atlas supervises the physical run and records its results.
+The Gazebo workflow verifies the ROS application and can add larger layouts, more obstacles, and fault cases. AAA uses the same ROS launch and exact commit that passed the agreed in-bounds scenario with the Dev drone in simulation. The operator confirms the scenario and pulls SH when prompted. Atlas handles the scripted pilot actions and records the physical run. [Gazebo skill](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md) · [AAA skill](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md)
 
 Athena ships the `sim_bringup` and `atlas_bringup` ROS packages and stages them for each run. The feature repository owns its AAA scenario module and manifest; see [examples](plugins/athena-ros2/examples/aaa/README.md).
 

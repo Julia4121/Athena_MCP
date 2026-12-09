@@ -13,7 +13,7 @@ Use the [agreed scenario](../athena-planning/SKILL.md) and [delivered ROS code](
 - **Planned PX4 response** (`test_kind="failsafe"`). Assert the expected response during the agreed window. See [fault testing](references/fault-testing.md) for parameters, evidence, and recovery.
 - **Ground-only probes** (`test_kind="diagnostic"`).
 
-For AAA, run the complete physical scenario with `drone_model="dev_drone"` and the selected Dev SDF. Match the room, fixtures, clearance limits, start pose, route, mode handoffs, parameters, and shared criteria. Include planned touchdown and disarm, including after a failsafe observation. Pass the shared `application_launch` and `source_repository_path` for the clean feature checkout. Supply `source_repository_path` only for a Git checkout root. Keep extra worlds, obstacles, or faults in separate simulations.
+For AAA, run the complete physical scenario with `drone_model="dev_drone"` and the selected Dev SDF. Match the room, fixtures, clearance limits, start pose, route, mode handoffs, parameters, and shared criteria. Exercise the scripted pilot sequence that Atlas will run at AAA, including pilot inputs that trigger the feature and the handback to Atlas. Replay the same Atlas scenario in simulation where supported. Include planned touchdown and disarm, including after a failsafe observation. Pass the shared `application_launch`, `aaa_scenario_id` and the clean Git checkout root as `source_repository_path`. Athena builds the committed Atlas scenario and checks that the installed supervisor and child start and that the Offboard topics have zero publishers while SITL is disarmed. It runs this check before `test_argv`. Keep extra worlds, obstacles, or faults in separate simulations.
 
 ## Inputs
 

@@ -20,6 +20,11 @@ REPOSITORY_PATH = re.compile(r"src/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
+def is_launch_filename(value: str) -> bool:
+    """Recognize a package launch filename without a path or CLI option."""
+    return value not in ("", ".", "..") and not value.startswith("-") and Path(value).name == value
+
+
 def platform_root() -> Path:
     return Path(os.environ.get("ATHENA_PLATFORM_ROOT", Path.home() / "drone_platform")).expanduser().resolve()
 

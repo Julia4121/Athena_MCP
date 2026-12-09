@@ -5,14 +5,55 @@ from __future__ import annotations
 import fcntl
 import io
 import json
+import shlex
+import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import Mock, call, patch
+
+from mcp import Client, StdioServerParameters
+from mcp_types import ElicitResult
 
 import aaa_server
 import aaa_workflow as aaa
 from workspace import git
+
+
+class GroundSetupCardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stdio_card_requires_an_explicit_confirmation(self) -> None:
+        server = StdioServerParameters(command=sys.executable, args=[aaa_server.__file__])
+        checked = ElicitResult(action="accept", content={"confirmed": True})
+        cases = (
+            ("deployment", checked, True),
+            ("bench check", checked, True),
+            ("bench check", ElicitResult(action="accept", content={"confirmed": False}), False),
+            ("bench check", ElicitResult(action="decline"), False),
+            ("bench check", ElicitResult(action="cancel"), False),
+        )
+        prompts = []
+
+        async def answer_card(_context, prompt):
+            prompts.append(prompt)
+            return answer
+
+        for mode in ("2026-07-28", "legacy"):
+            async with Client(server, mode=mode, elicitation_callback=answer_card, read_timeout_seconds=5) as client:
+                for operation, answer, confirmed in cases:
+                    with self.subTest(mode=mode, operation=operation, answer=answer):
+                        prompts.clear()
+                        result = await client.call_tool("confirm_ground_setup", {"operation": operation})
+                        self.assertFalse(result.is_error, result.content)
+                        self.assertEqual(result.structured_content, {"ground_setup_confirmed": confirmed})
+                        self.assertEqual(len(prompts), 1)
+                        prompt = prompts[0]
+                        self.assertIn(operation, prompt.message)
+                        self.assertIn("PX4 is disarmed", prompt.message)
+                        self.assertIn("aircraft is grounded", prompt.message)
+                        self.assertIn("all propellers removed", prompt.message)
+                        self.assertIn("access to the aircraft side controlled", prompt.message)
+                        self.assertEqual(prompt.requested_schema["required"], ["confirmed"])
 
 
 class AAAWorkflowTests(unittest.TestCase):
@@ -23,6 +64,10 @@ class AAAWorkflowTests(unittest.TestCase):
         self.workspace = self.root / "workspace"
         self.workspace.mkdir()
         self.settings = aaa.Settings(self.root / "platform", self.root / "atlas", self.workspace)
+        self.vicon = {"object_name": "tas", "pose_topic": "/vicon/tas/tas", "source_topic": "/vicon/tas/tas"}
+        self.enterContext(patch.object(aaa, "_configured_vicon", side_effect=lambda _settings: (
+            self.vicon["object_name"], self.vicon["pose_topic"], f'/vicon/{self.vicon["object_name"]}/root',
+        )))
         self.simulation_path = self.workspace / "agent/athena/simulation/run-1/result.json"
         self.simulation_path.parent.mkdir(parents=True)
         self.hardware_state = self.root / "hardware"
@@ -119,11 +164,88 @@ class AAAWorkflowTests(unittest.TestCase):
 
     def test_deploy_onboard_does_not_queue_when_connectivity_preflight_fails(self) -> None:
         with patch.object(aaa_server.Settings, "from_env", return_value=self.settings), patch.object(
-            aaa_server, "onboard_preflight", side_effect=RuntimeError("Pi SSH failed"),
+            aaa_server, "preflight_deployment", side_effect=RuntimeError("Pi SSH failed"),
         ), patch.object(aaa_server, "start_job") as start:
             with self.assertRaisesRegex(aaa_server.ToolError, "Pi SSH failed"):
                 aaa_server.deploy_onboard("src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", True)
         start.assert_not_called()
+
+    def test_full_preflight_uses_published_worktree_and_validates_before_queueing(self) -> None:
+        def publish(checkout: Path) -> tuple[Path, str]:
+            origin = self.root / f"{checkout.name}.git"
+            origin.mkdir()
+            git(origin, "init", "--bare", "--quiet")
+            git(checkout, "init", "--quiet", "--initial-branch=main")
+            git(checkout, "add", ".")
+            git(checkout, "-c", "user.name=Athena Test", "-c", "user.email=test@example.invalid",
+                "commit", "--quiet", "-m", "Publish fixture")
+            git(checkout, "remote", "add", "origin", str(origin))
+            git(checkout, "push", "--quiet", "origin", "main")
+            return origin, git(checkout, "rev-parse", "HEAD")
+
+        checkout = self.workspace / "src/new_sensor"
+        checkout.mkdir(parents=True)
+        (checkout / "package.xml").write_text("<package><name>new_sensor</name></package>")
+        feature_origin, source_sha = publish(checkout)
+        manifests = self.settings.platform / "manifests"
+        manifests.mkdir(parents=True)
+        pins = {"repositories": {"src/new_sensor": {"type": "git", "url": str(feature_origin), "version": source_sha}}}
+        for manifest in ("onboard.repos", "development.repos"):
+            (manifests / manifest).write_text(json.dumps(pins))
+        _, platform_sha = publish(self.settings.platform)
+        (manifests / "onboard.repos").write_text("local changes")
+        (self.settings.platform / "local.txt").write_text("keep this too")
+        evidence = self._passing_simulation()
+        evidence["source_revision"]["sha"] = evidence["source_revision_end"]["sha"] = source_sha
+        evidence["inputs"]["application_launch"] = {"package": "new_sensor"}
+        self.simulation_path.write_text(json.dumps(evidence))
+        request = {
+            "repository_path": "src/new_sensor", "package_name": "new_sensor", "source_sha": source_sha,
+            "platform_sha": platform_sha, "simulation_result_path": str(self.simulation_path),
+        }
+        with (
+            patch.object(aaa_server.Settings, "from_env", return_value=self.settings),
+            patch.object(aaa, "_onboard_network", return_value=aaa.OnboardNetwork(aaa.AAA_PI, aaa.VICON_PROFILES[0])) as network,
+            patch.object(aaa, "_ssh", return_value="") as ssh,
+            patch.object(aaa_server, "start_job") as start,
+        ):
+            result = aaa_server.preflight_onboard(**request)
+            worktree = Path(result["platform_worktree"])
+            self.assertEqual(git(worktree, "rev-parse", "HEAD"), platform_sha)
+            self.assertEqual(json.loads((worktree / "manifests/onboard.repos").read_text()), pins)
+            self.assertEqual((manifests / "onboard.repos").read_text(), "local changes")
+            self.assertTrue((self.settings.platform / "local.txt").is_file())
+            self.assertFalse((worktree / "local.txt").exists())
+            self.assertEqual(aaa._deployment_worktree(self.settings, platform_sha), worktree)
+            ssh.assert_called_once()
+            start.assert_not_called()
+            with self.assertRaisesRegex(aaa_server.ToolError, "fresh operator confirmation"):
+                aaa_server.deploy_onboard(**request, preflight_id=result["preflight_id"])
+            with self.assertRaisesRegex(aaa_server.ToolError, "Deployment inputs changed"):
+                aaa_server.deploy_onboard(
+                    **(request | {"package_name": "another_package"}),
+                    preflight_id=result["preflight_id"], ground_setup_confirmed=True,
+                )
+            start.assert_not_called()
+            aaa_server.deploy_onboard(**request, preflight_id=result["preflight_id"], ground_setup_confirmed=True)
+            start.assert_called_once()
+            network.assert_called_once()
+            evidence["test_exit_code"] = 1
+            self.simulation_path.write_text(json.dumps(evidence))
+            with self.assertRaisesRegex(aaa_server.ToolError, "Simulation did not pass"):
+                aaa_server.preflight_onboard(**request)
+            network.assert_called_once()
+
+    def test_full_preflight_reports_dirty_pi_before_storing_a_plan(self) -> None:
+        validated = aaa.ValidatedDeployment(self.settings.platform, self.workspace, "platform", "feature", "result.json")
+        with (
+            patch.object(aaa, "_validate_deployment", return_value=validated),
+            patch.object(aaa, "_network_preflight", return_value={"pi_address": aaa.AAA_PI}),
+            patch.object(aaa, "_ssh", return_value=" M scripts/onboard/deploy.py"),
+        ):
+            with self.assertRaisesRegex(ValueError, "Pi platform checkout has local changes"):
+                aaa.preflight_deployment(self.settings, {})
+        self.assertFalse((self.settings.jobs.parent / "preflights").exists())
 
     def test_ground_setup_confirmation_is_required_before_queueing(self) -> None:
         with patch.object(aaa_server, "preflight_onboard") as preflight, patch.object(aaa_server, "start_job") as start:
@@ -147,9 +269,25 @@ class AAAWorkflowTests(unittest.TestCase):
                     self.assertIs(evidence["props_removed_confirmed"], field == "props_removed_confirmed")
                     self.assertIs(evidence["protected_ground_setup_confirmed"], field == "protected_ground_setup_confirmed")
 
+    def test_deploy_and_bench_check_can_queue_without_identifying_which_setup(self) -> None:
+        with patch.object(aaa_server, "preflight_onboard"), patch.object(aaa_server, "start_job") as start:
+            aaa_server.deploy_onboard(
+                "src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", ground_setup_confirmed=True,
+            )
+            aaa_server.check_onboard("d" * 32, "test.launch.py", ground_setup_confirmed=True)
+        self.assertEqual([job.args[0] for job in start.call_args_list], ["deploy", "check"])
+        for job in start.call_args_list:
+            payload = job.args[1]
+            self.assertIs(payload["ground_setup_confirmed"], True)
+            self.assertNotIn("props_removed_confirmed", payload)
+            self.assertNotIn("protected_ground_setup_confirmed", payload)
+
     def test_worker_rejects_missing_or_non_boolean_ground_setup_confirmation(self) -> None:
         for worker in (aaa.deploy, aaa.check_onboard):
-            for request in ({}, {"protected_ground_setup_confirmed": "true"}, {"props_removed_confirmed": 1}):
+            for request in (
+                {}, {"protected_ground_setup_confirmed": "true"}, {"props_removed_confirmed": 1},
+                {"ground_setup_confirmed": "true"},
+            ):
                 with self.subTest(worker=worker.__name__, request=request):
                     with self.assertRaisesRegex(ValueError, "fresh operator confirmation"):
                         worker(self.settings, self.workspace, request)
@@ -161,10 +299,52 @@ class AAAWorkflowTests(unittest.TestCase):
         ), patch.object(aaa.time, "monotonic", side_effect=[0, 1, 36]), patch.object(aaa.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "NetworkManager will restore"):
                 aaa._switch_pi_wifi(aaa.AAA_PI, aaa.HOTSPOT_PROFILE, aaa.HOTSPOT_PI, (aaa.HOTSPOT_PROFILE,))
-        network.assert_called_once_with(aaa.AAA_PI, "switch", aaa.HOTSPOT_PROFILE, timeout=30)
+        network.assert_called_once_with(aaa.AAA_PI, "switch", aaa.HOTSPOT_PROFILE, timeout=45)
+
+    def test_wifi_profile_requires_completed_activation(self) -> None:
+        profile = aaa.VICON_PROFILES[0]
+        with patch.object(aaa, "_ssh", side_effect=[f"70 (connecting)\n{profile}", f"100 (connected)\n{profile}"]):
+            with self.assertRaisesRegex(RuntimeError, "Wi-Fi is not active yet"):
+                aaa._pi_wifi_profile(aaa.AAA_PI)
+            self.assertEqual(aaa._pi_wifi_profile(aaa.AAA_PI), profile)
+
+    def test_vicon_readiness_retries_stale_settings_and_resets_after_ssh_loss(self) -> None:
+        profile = aaa.VICON_PROFILES[0]
+        with patch.object(aaa, "_probe_pi", side_effect=[
+            (profile, None), (profile, None), (None, "SSH timed out"), (profile, None), (profile, None),
+        ]) as probe, patch.object(aaa, "_ssh", side_effect=[
+            RuntimeError("Vicon settings are stale"), "", "", "", "",
+        ]) as ssh, patch.object(aaa.time, "monotonic", return_value=0), patch.object(aaa.time, "sleep"):
+            aaa._wait_for_vicon((profile,))
+        self.assertEqual(probe.call_count, 5)
+        self.assertEqual(ssh.call_count, 5)
+        self.assertIn("fastdds_vicon.xml", ssh.call_args_list[-2].args[1])
+        self.assertIn("QGC_HOST=192.168.200.178", ssh.call_args_list[-2].args[1])
+        self.assertIn("/fmu/out/sensor_combined --once", ssh.call_args.args[1])
+
+    def test_vicon_settings_alone_do_not_pass_without_a_live_px4_sample(self) -> None:
+        profile = aaa.VICON_PROFILES[0]
+        with (
+            patch.object(aaa, "_probe_pi", return_value=(profile, None)),
+            patch.object(aaa, "_ssh", side_effect=["", "", RuntimeError("No ROS messages")]),
+            patch.object(aaa.time, "monotonic", side_effect=[0, 1, 4, 120]),
+            patch.object(aaa.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no live PX4 ROS sample"):
+                aaa._wait_for_vicon((profile,))
+
+    def test_vicon_readiness_times_out_if_ros_settings_stay_stale(self) -> None:
+        profile = aaa.VICON_PROFILES[0]
+        with patch.object(aaa, "_probe_pi", return_value=(profile, None)), patch.object(
+            aaa, "_ssh", side_effect=RuntimeError("Vicon settings are stale"),
+        ), patch.object(aaa.time, "monotonic", side_effect=[0, 1, 120]), patch.object(aaa.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "Vicon settings are stale"):
+                aaa._wait_for_vicon((profile,))
 
     def _deploy_with_hotspot(
         self, hotspot_error: str | None, *, disarm_error: RuntimeError | None = None,
+        restoration_error: RuntimeError | None = None,
+        setup_field: str = "protected_ground_setup_confirmed",
     ) -> tuple[dict | None, Mock]:
         job_dir = self.workspace / "deploy-job"
         job_dir.mkdir()
@@ -176,18 +356,20 @@ class AAAWorkflowTests(unittest.TestCase):
             "source_sha": source_sha,
             "platform_sha": platform_sha,
             "simulation_result_path": "/home/ws/agent/athena/simulation/run-1/result.json",
-            "protected_ground_setup_confirmed": True,
+            setup_field: True,
         }
         steps = Mock()
         steps.run_logged.return_value = 0
         steps.switch.side_effect = ["hotspot-checkpoint", "vicon-checkpoint"]
         steps.git_error.return_value = hotspot_error
+        steps.wait_for_vicon.side_effect = restoration_error
         if disarm_error:
             steps.disarmed.side_effect = [None, disarm_error]
         with patch.object(aaa, "_verified_simulation", return_value="/tmp/sim-result.json"), patch.object(
             aaa, "_manifest_url", return_value="git@github.com:Julia4121/new_sensor.git"
         ), patch.object(aaa, "feature_checkout", return_value=self.workspace / "src/new_sensor"), patch.object(
             aaa, "_require_clean_commit"
+        ), patch.object(aaa, "_deployment_worktree", return_value=self.settings.platform
         ), patch.object(aaa, "git", side_effect=[
             "git@github.com:Julia4121/drone_platform.git", platform_sha + "\trefs/heads/main",
             "git@github.com:Julia4121/new_sensor.git", source_sha + "\trefs/heads/main",
@@ -200,13 +382,19 @@ class AAAWorkflowTests(unittest.TestCase):
             aaa, "_pi_disarmed", steps.disarmed,
         ), patch.object(aaa, "_run", steps.run), patch.object(
             aaa, "_run_logged", steps.run_logged,
-        ), patch.object(aaa, "_ssh", return_value=f"{platform_sha}\n{source_sha}\n/opt/ros/new_sensor"):
+        ), patch.object(aaa, "_ssh", return_value=f"{platform_sha}\n{source_sha}\n/opt/ros/new_sensor"), patch.object(
+            aaa, "_wait_for_vicon", steps.wait_for_vicon,
+        ):
             if hotspot_error:
                 with self.assertRaisesRegex(RuntimeError, r"(?s)Vicon Git failed.*Hotspot Git failed.*restore"):
                     aaa.deploy(self.settings, job_dir, request)
                 return None, steps
             if disarm_error:
                 with self.assertRaisesRegex(RuntimeError, "PX4 disarm is not confirmed"):
+                    aaa.deploy(self.settings, job_dir, request)
+                return None, steps
+            if restoration_error:
+                with self.assertRaisesRegex(RuntimeError, "Network restoration failed.*Vicon settings are stale"):
                     aaa.deploy(self.settings, job_dir, request)
                 return None, steps
             return aaa.deploy(self.settings, job_dir, request), steps
@@ -228,11 +416,20 @@ class AAAWorkflowTests(unittest.TestCase):
             call.network(aaa.HOTSPOT_PI, "finish", "hotspot-checkpoint"),
         ])
         self.assertIn("scripts/onboard/deploy.py ros", steps.run_logged.call_args.args[0][-1])
-        self.assertEqual(steps.mock_calls[-3:], [
+        self.assertEqual(steps.mock_calls[-4:], [
             call.switch(aaa.HOTSPOT_PI, vicon, aaa.AAA_PI, (vicon,)),
             call.network(aaa.AAA_PI, "finish", "vicon-checkpoint"),
             call.run([hotspot_script, "normal"], timeout=60),
+            call.wait_for_vicon((vicon,)),
         ])
+
+    def test_deployment_fails_if_vicon_settings_do_not_recover(self) -> None:
+        _, steps = self._deploy_with_hotspot(None, restoration_error=RuntimeError("Vicon settings are stale"))
+        steps.wait_for_vicon.assert_called_once_with((aaa.VICON_PROFILES[0],))
+
+    def test_deploy_worker_records_confirmation_without_identifying_which_setup(self) -> None:
+        result, _ = self._deploy_with_hotspot(None, setup_field="ground_setup_confirmed")
+        self.assertEqual(result["ground_setup"], {"ground_setup_confirmed": True})
 
     def test_failed_hotspot_git_check_leaves_rollback_pending_without_installing(self) -> None:
         _, steps = self._deploy_with_hotspot("Hotspot Git failed")
@@ -296,6 +493,7 @@ class AAAWorkflowTests(unittest.TestCase):
             "source_sha": "a" * 40, "scenario_id": "test-hover", "deploy_job_id": "d" * 32,
             "atlas_setup": str(self.atlas_setup), "bringup_digest": self.bringup_digest,
             "install_digest": aaa._bringup_digest(self.atlas_setup.parent),
+            "vicon": self.vicon.copy(),
         }}
 
     def _mock_runner(self, _command: list[str], _log: Path, *, timeout: int | None) -> int:
@@ -304,32 +502,49 @@ class AAAWorkflowTests(unittest.TestCase):
         result_path.write_text(json.dumps(self.runner_result))
         return 0
 
-    def test_pi_check_stops_launch_after_disarm(self) -> None:
+    def test_pi_launch_passes_python_xml_and_yaml_filenames_to_ros(self) -> None:
+        for launch_file in ("demo.launch.py", "demo.launch.xml", "demo.launch.yaml"):
+            with self.subTest(launch_file=launch_file), patch.object(aaa, "_ssh", return_value="123") as ssh:
+                pid, _ = aaa._start_pi_launch("run-1", "new_sensor", launch_file, ["label:=flight demo"])
+                self.assertEqual(pid, 123)
+                remote_command = shlex.split(ssh.call_args.args[1])
+                ros_command = shlex.split(remote_command[remote_command.index("-lc") + 1])
+                self.assertEqual(ros_command[ros_command.index("exec") + 1:], [
+                    "ros2", "launch", "new_sensor", launch_file, "label:=flight demo",
+                ])
+
+    def test_pi_launch_rejects_paths_and_options_before_ssh(self) -> None:
+        with patch.object(aaa, "_ssh") as ssh:
+            for launch_file in ("", ".", "..", "launch/demo.launch.xml", "../demo.launch.yaml", "--debug"):
+                with self.subTest(launch_file=launch_file), self.assertRaisesRegex(ValueError, "launch file"):
+                    aaa._start_pi_launch("run-1", "new_sensor", launch_file, [])
+        ssh.assert_not_called()
+
+    def test_pi_check_starts_xml_launch_and_stops_after_disarm(self) -> None:
         job_dir = self.workspace / "check-job"
         job_dir.mkdir()
         request = {
             "deploy_job_id": "d" * 32,
-            "pi_launch_file": "test.launch.py",
+            "pi_launch_file": "test.launch.xml",
             "pi_launch_arguments": [],
             "expected_topics": ["/new_sensor/status"],
             "duration_seconds": 5,
-            "props_removed_confirmed": True,
+            "ground_setup_confirmed": True,
         }
-        replies = iter(["a" * 40, "", "/new_sensor/status\n/rosout"])
+        replies = iter(["a" * 40, "123", "", "/new_sensor/status\n/rosout"])
         steps = Mock()
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
             aaa, "_ssh", side_effect=lambda *_args, **_kwargs: next(replies)
         ), patch.object(aaa, "_pi_disarmed", steps.disarmed), patch.object(
-            aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")
-        ), patch.object(aaa, "_stop_pi_launch", steps.stop), patch.object(
+            aaa, "_stop_pi_launch", steps.stop,
+        ), patch.object(
             aaa.time, "sleep"
         ), patch.object(aaa, "_run", return_value=""):
             result = aaa.check_onboard(self.settings, job_dir, request)
         self.assertEqual(result["observed_topics"], ["/new_sensor/status", "/rosout"])
+        self.assertEqual(result["pi_launch_file"], "test.launch.xml")
         self.assertTrue(result["disarmed_confirmed"])
-        self.assertEqual(result["ground_setup"], {
-            "props_removed_confirmed": True, "protected_ground_setup_confirmed": False,
-        })
+        self.assertEqual(result["ground_setup"], {"ground_setup_confirmed": True})
         self.assertEqual(steps.mock_calls, [
             call.disarmed(self.settings, aaa.AAA_PI),
             call.disarmed(self.settings, aaa.AAA_PI),
@@ -343,7 +558,7 @@ class AAAWorkflowTests(unittest.TestCase):
         request = {
             "deploy_job_id": "d" * 32, "pi_launch_file": "test.launch.py",
             "pi_launch_arguments": [], "expected_topics": [],
-            "duration_seconds": 5, "protected_ground_setup_confirmed": True,
+            "duration_seconds": 5, "ground_setup_confirmed": True,
         }
         replies = iter(["a" * 40, "", "/rosout"])
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
@@ -353,12 +568,12 @@ class AAAWorkflowTests(unittest.TestCase):
         ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")), patch.object(
             aaa, "_stop_pi_launch"
         ) as stop, patch.object(aaa.time, "sleep"):
-            with self.assertRaisesRegex(RuntimeError, "Stay behind the protective boundary"):
+            with self.assertRaisesRegex(RuntimeError, "maintain the approved ground setup"):
                 aaa.check_onboard(self.settings, job_dir, request)
         stop.assert_not_called()
         outcome = json.loads((job_dir / "outcome.json").read_text())
         self.assertFalse(outcome["disarmed_confirmed"])
-        self.assertTrue(outcome["ground_setup"]["protected_ground_setup_confirmed"])
+        self.assertEqual(outcome["ground_setup"], {"ground_setup_confirmed": True})
 
     def test_protected_bench_check_requires_disarm_after_shutdown(self) -> None:
         request = {
@@ -371,7 +586,7 @@ class AAAWorkflowTests(unittest.TestCase):
         ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")), patch.object(
             aaa, "_stop_pi_launch",
         ) as stop, patch.object(aaa.time, "sleep"), patch.object(aaa, "_copy_pi_log"):
-            with self.assertRaisesRegex(RuntimeError, "Stay behind the protective boundary"):
+            with self.assertRaisesRegex(RuntimeError, "maintain the approved ground setup"):
                 aaa.check_onboard(self.settings, self.workspace, request)
         stop.assert_called_once_with(123)
         outcome = json.loads((self.workspace / "outcome.json").read_text())
@@ -408,8 +623,31 @@ class AAAWorkflowTests(unittest.TestCase):
         self.assertTrue(result["disarmed_confirmed"])
         self.assertTrue(result["pi_launch_stopped"])
         self.assertEqual(result["fence_profile"], "alternative")
+        for field in ("deploy_job_id", "check_job_id", "prepare_job_id"):
+            self.assertEqual(result[field], request[field])
         start.assert_called_once_with("run-1", "new_sensor", "test.launch.py", ["scenario:=aaa"])
         stop.assert_called_once_with(123)
+
+    def test_flight_rejects_a_changed_pi_platform_commit_before_starting_the_launch(self) -> None:
+        job_dir, request = self._flight_inputs()
+
+        def jobs(job_id, settings):
+            job = self._mock_jobs(job_id, settings)
+            if job["kind"] == "deploy":
+                job["result"]["platform_sha"] = "b" * 40
+            return job
+
+        with (
+            patch.object(aaa, "read_job", side_effect=jobs),
+            patch.object(aaa, "_require_clean_commit"),
+            patch.object(aaa, "_run"),
+            patch.object(aaa, "_ssh", return_value="a" * 40 + "\n" + "c" * 40) as ssh,
+            patch.object(aaa, "_start_pi_launch") as launch,
+        ):
+            with self.assertRaisesRegex(ValueError, "Pi platform commit differs"):
+                aaa.flight(self.settings, job_dir, request)
+        self.assertIn("git -C ~/drone-platform/repo rev-parse HEAD", ssh.call_args.args[1])
+        launch.assert_not_called()
 
     def test_flight_rejects_existing_deployment_with_x500_evidence(self) -> None:
         job_dir, request = self._flight_inputs()
@@ -451,6 +689,9 @@ class AAAWorkflowTests(unittest.TestCase):
                 aaa.flight(self.settings, job_dir, request)
 
     def test_prepare_stages_only_the_committed_feature_scenario(self) -> None:
+        self.vicon = {
+            "object_name": "Quad_2", "pose_topic": "/vicon/Quad_2/Quad_2", "source_topic": "/vicon/Quad_2/root",
+        }
         feature = self.workspace / "src/new_sensor"
         scenario = feature / "athena/aaa/test-hover"
         scenario.mkdir(parents=True)
@@ -469,31 +710,144 @@ class AAAWorkflowTests(unittest.TestCase):
         job = self.settings.jobs / ("p" * 32)
         job.mkdir(parents=True)
 
-        def build(_tool, arguments, *, dependencies):
+        def build(_tool, arguments, *, dependencies, workspace_locked):
             self.assertEqual(dependencies, "aaa")
+            self.assertTrue(workspace_locked)
             self.assertEqual(arguments["scaffold"], f"/home/ws/{job.relative_to(self.workspace)}/atlas_bringup")
             install = job / "atlas_install"
             install.mkdir()
             (install / "setup.bash").touch()
             return {"exit_code": 0, "timed_out": False, "log_path": "/home/ws/agent/athena/build.log"}
 
-        with patch.object(aaa, "read_job", return_value=deploy), patch.object(aaa, "DevelopmentContainer") as runtime, patch.object(
+        def launch(command, _log, *, timeout, env):
+            bridge_command = command[command.index("--dashboard-bridge-command") + 1:]
+            with patch.object(aaa.sys, "argv", bridge_command[1:]), patch.dict(aaa.os.environ, env), patch.object(
+                aaa.Settings, "from_env", return_value=self.settings,
+            ):
+                aaa.main()
+            self.assertEqual(connect.call_count, 2)
+            Path(env["ATHENA_VICON_SELECTION_FILE"]).write_text(json.dumps(self.vicon))
+            return 0
+
+        with patch.object(aaa, "read_job", return_value=deploy), patch.object(aaa, "_run", return_value="test-image"), patch.object(
+            aaa, "DevelopmentContainer"
+        ) as runtime, patch.object(
             aaa, "_start_dashboard"
-        ), patch.object(aaa, "_run_logged", return_value=0) as launcher, patch.object(
-            aaa, "_start_staged_bridge", return_value=job / "bridge.log"
-        ), patch.object(aaa, "urlopen", side_effect=lambda *_args, **_kwargs: io.BytesIO(b'{"connected": true}')) as connect:
+        ), patch.object(aaa, "_run_logged", side_effect=launch) as launcher, patch.object(
+            aaa, "_start_staged_bridge"
+        ) as bridge, patch.object(aaa, "urlopen", side_effect=lambda *_args, **_kwargs: io.BytesIO(b'{"connected": true}')) as connect, patch.object(
+            aaa, "_get_json", return_value={"schema_version": 1},
+        ) as snapshot:
             runtime.return_value.call.side_effect = build
             result = aaa.prepare(self.settings, job, "p" * 32, request)
         package = job / "atlas_bringup"
-        self.assertEqual(launcher.call_args.args[0][-2:], ["--fence-profile", "alternative"])
+        arguments = launcher.call_args.args[0]
+        self.assertEqual(arguments[arguments.index("--fence-profile") + 1], "alternative")
+        self.assertEqual(result["vicon"], self.vicon)
+        bridge.assert_called_once_with(self.settings, job, job / "atlas_install/setup.bash", self.vicon["pose_topic"])
         self.assertEqual([json.loads(call.args[0].data)["host"] for call in connect.call_args_list], ["localhost", "127.0.0.1"])
+        snapshot.assert_called_once_with(aaa.DASHBOARD_URL + "/api/atlas/snapshot")
         self.assertEqual(result["fence_profile"], "alternative")
         self.assertEqual(result["takeoff_pose_vicon"], {"x_m": 11.425, "y_m": -0.053, "yaw_deg": 90})
         self.assertEqual(json.loads((package / "config" / aaa.FENCE_CONFIG_NAME).read_text()), self._fence(self.settings, "alternative"))
         self.assertEqual(result["source_sha"], sha)
+        self.assertFalse(result["bringup_build_reused"])
         self.assertEqual(result["bringup_digest"], aaa._bringup_digest(package))
         self.assertEqual((package / "atlas_bringup/scenarios/test-hover.py").read_text(), (scenario / "scenario.py").read_text())
         self.assertFalse((self.workspace / "src/athena_01").exists())
+
+    def test_retry_reuses_verified_atlas_install_and_rebuilds_changed_underlay(self) -> None:
+        self.settings.jobs.mkdir(parents=True)
+        underlay = self.workspace / "install"
+        underlay.mkdir()
+        underlay_setup = underlay / "setup.bash"
+        underlay_setup.write_text("original underlay")
+        job = self.settings.jobs / ("a" * 32)
+        retry = self.settings.jobs / ("b" * 32)
+        for directory in (job, retry):
+            (directory / "atlas_bringup").mkdir(parents=True)
+
+        def build(_tool, arguments, **_kwargs):
+            install = self.workspace / Path(arguments["install"]).relative_to("/home/ws")
+            install.mkdir()
+            (install / "setup.bash").write_text("original overlay")
+            return {"exit_code": 0, "timed_out": False, "log_path": "/home/ws/agent/athena/build.log"}
+
+        with (
+            patch.object(aaa, "_run", return_value="test-image"),
+            patch.object(aaa, "DevelopmentContainer") as runtime,
+            patch.object(aaa, "stage_dependencies") as validate_pins,
+        ):
+            runtime.return_value.call.side_effect = build
+            digest = aaa._bringup_digest(job / "atlas_bringup")
+            with aaa.workspace_lock(self.workspace):
+                original = aaa._prepare_atlas_install(self.settings, job, job / "atlas_bringup", digest)
+                reused = aaa._prepare_atlas_install(self.settings, retry, retry / "atlas_bringup", digest)
+                self.assertEqual(reused, (*original[:3], True))
+                runtime.return_value.call.assert_called_once()
+                validate_pins.assert_called_once_with(self.settings.platform, self.workspace, "aaa")
+                underlay_setup.write_text("changed underlay")
+                rebuilt = aaa._prepare_atlas_install(self.settings, retry, retry / "atlas_bringup", digest)
+                self.assertFalse(rebuilt[3])
+                self.assertEqual(rebuilt[0], retry / "atlas_install/setup.bash")
+                self.assertEqual(runtime.return_value.call.call_count, 2)
+
+    def test_bridge_retry_stops_previous_owner_and_waits_for_new_identity(self) -> None:
+        self.hardware_state.mkdir()
+        job = self.workspace / "job"
+        job.mkdir()
+        old_id = "a" * 32
+        new_id = "b" * 32
+        owner = self.hardware_state / "bridge.json"
+        owner.write_text(json.dumps({"container": "aaa-container", "bridge_id": old_id}))
+
+        def run(command):
+            if command[:2] == ["docker", "inspect"]:
+                return "aaa-container"
+            self.assertIn(f"ATHENA_ATLAS_BRIDGE_ID={new_id}", command)
+            self.assertEqual(json.loads(owner.read_text())["bridge_id"], new_id)
+            return ""
+
+        with (
+            patch.object(aaa, "_run", side_effect=run),
+            patch.object(aaa, "_stop_staged_bridge") as stop,
+            patch.object(aaa, "_bridge_port_in_use", return_value=False),
+            patch.object(aaa, "_get_json", side_effect=[{"bridge_id": old_id}, {"bridge_id": new_id}]) as snapshot,
+            patch.object(aaa.uuid, "uuid4", return_value=Mock(hex=new_id)),
+            patch.object(aaa.time, "sleep"),
+        ):
+            self.assertEqual(
+                aaa._start_staged_bridge(self.settings, job, job / "setup.bash", self.vicon["pose_topic"]),
+                ("aaa-container", new_id),
+            )
+        stop.assert_called_once_with("aaa-container", old_id)
+        self.assertEqual(snapshot.call_count, 2)
+
+    def test_bridge_failed_launch_is_cleaned_up(self) -> None:
+        self.hardware_state.mkdir()
+        job = self.workspace / "job"
+        job.mkdir()
+        with (
+            patch.object(aaa, "_run", side_effect=["aaa-container", RuntimeError("launch failed")]),
+            patch.object(aaa, "_stop_staged_bridge") as stop,
+            patch.object(aaa, "_bridge_port_in_use", return_value=False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "launch failed"):
+                aaa._start_staged_bridge(self.settings, job, job / "setup.bash", self.vicon["pose_topic"])
+        stop.assert_called_once_with("aaa-container", json.loads((self.hardware_state / "bridge.json").read_text())["bridge_id"])
+
+    def test_bridge_does_not_replace_unowned_listener(self) -> None:
+        job = self.workspace / "job"
+        job.mkdir()
+        with (
+            patch.object(aaa, "_run", return_value="aaa-container") as run,
+            patch.object(aaa, "_stop_staged_bridge") as stop,
+            patch.object(aaa, "_bridge_port_in_use", return_value=True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Port 8765 is still in use"):
+                aaa._start_staged_bridge(self.settings, job, job / "setup.bash", self.vicon["pose_topic"])
+        run.assert_called_once_with(["docker", "inspect", "--format", "{{.Id}}", "drone-aaa"])
+        stop.assert_not_called()
 
     def test_flight_rejects_changed_platform_fence_before_starting_pi(self) -> None:
         job_dir, request = self._flight_inputs()
@@ -501,6 +855,17 @@ class AAAWorkflowTests(unittest.TestCase):
             aaa, "_fence_configuration", return_value={"profile": "original"}
         ), patch.object(aaa, "_start_pi_launch") as start:
             with self.assertRaisesRegex(ValueError, "Platform fence differs"):
+                aaa.flight(self.settings, job_dir, request)
+        start.assert_not_called()
+
+    def test_flight_rejects_changed_vicon_object_before_starting_pi(self) -> None:
+        job_dir, request = self._flight_inputs()
+        prepared = self._mock_jobs("p" * 32, self.settings)
+        self.vicon = {"object_name": "Quad_2", "pose_topic": "/vicon/Quad_2/Quad_2", "source_topic": "/vicon/Quad_2/root"}
+        with patch.object(aaa, "read_job", side_effect=lambda job, settings: (
+            prepared if job == request["prepare_job_id"] else self._mock_jobs(job, settings)
+        )), patch.object(aaa, "_start_pi_launch") as start:
+            with self.assertRaisesRegex(ValueError, "Vicon object or pose topic differs"):
                 aaa.flight(self.settings, job_dir, request)
         start.assert_not_called()
 
@@ -520,7 +885,8 @@ class AAAWorkflowTests(unittest.TestCase):
         prompt.assert_called_once_with("run-1", 12.0)
         disarm.assert_called_once_with(self.settings)
         prepare.assert_called_once_with(self.settings, job / "resume-1", "run-1",
-                                        self._fence(self.settings, "alternative"), self.atlas_setup)
+                                        self._fence(self.settings, "alternative"), self.atlas_setup,
+                                        expected_vicon=self.vicon)
         self.assertEqual(flight.call_args.args[1], job / "resume-1")
         self.assertEqual(result["battery_changes"], [{"battery_percent": 12.0, "artifact_dir": str(job / "flight")}])
 
@@ -638,6 +1004,88 @@ class AAAWorkflowTests(unittest.TestCase):
         status = json.loads((job_dir / "status.json").read_text())
         self.assertEqual(status["state"], "failed")
         self.assertEqual(status["outcome"], {"disarmed_confirmed": False})
+
+    def test_status_wait_returns_next_phase_and_reads_terminal_result(self) -> None:
+        job_dir = self.settings.jobs / ("a" * 32)
+        job_dir.mkdir(parents=True)
+        path = job_dir / "status.json"
+        status = {"job_id": job_dir.name, "kind": "deploy", "state": "running", "phase": "checking_pi_network"}
+        aaa._write_json(path, status)
+        initial = aaa.read_job(job_dir.name, self.settings)
+
+        def finish_phase(_duration: float) -> None:
+            aaa._set_job_phase(job_dir, "installing_on_pi")
+
+        with patch.object(aaa.time, "sleep", side_effect=finish_phase) as sleep:
+            changed = aaa.read_job(job_dir.name, self.settings, wait_seconds=20, after_revision=initial["revision"])
+        sleep.assert_called_once()
+        self.assertEqual(changed["phase"], "installing_on_pi")
+        self.assertNotEqual(changed["revision"], initial["revision"])
+        self.assertFalse(changed["wait_timed_out"])
+        aaa._write_json(path, {**status, "state": "succeeded", "result": {"source_sha": "a" * 40}})
+        terminal = aaa.read_job(job_dir.name, self.settings, wait_seconds=20, after_revision=changed["revision"])
+        self.assertEqual(terminal["state"], "succeeded")
+        self.assertEqual(terminal["result"]["source_sha"], "a" * 40)
+
+    def test_status_wait_ignores_telemetry_and_surfaces_current_prompt(self) -> None:
+        job_dir = self.settings.jobs / ("a" * 32)
+        job_dir.mkdir(parents=True)
+        aaa._write_json(job_dir / "status.json", {
+            "job_id": job_dir.name, "kind": "prepare", "state": "running", "phase": "live_preflight",
+            "run_id": job_dir.name, "started_at": 100.0,
+        })
+        prompt = {"run_id": job_dir.name, "id": "prompt", "kind": "aaa", "message": "Check pad placement",
+                  "choices": ["READY", "CANCEL"], "answer": None, "created_at": 99.0}
+        clock = 0.0
+
+        def get_json(url: str, _timeout: float) -> dict:
+            return dict(prompt) if url.endswith("/operator-prompt") else {"revision": clock}
+
+        def advance(duration: float) -> None:
+            nonlocal clock
+            clock += duration
+
+        with (
+            patch.object(aaa, "_get_json", side_effect=get_json),
+            patch.object(aaa.time, "monotonic", side_effect=lambda: clock),
+            patch.object(aaa.time, "sleep", side_effect=advance),
+        ):
+            initial = aaa.read_job(job_dir.name, self.settings)
+            self.assertNotIn("operator_action", initial)
+            unchanged = aaa.read_job(job_dir.name, self.settings, wait_seconds=2, after_revision=initial["revision"])
+            self.assertTrue(unchanged["wait_timed_out"])
+            self.assertEqual(unchanged["revision"], initial["revision"])
+            self.assertNotEqual(unchanged["dashboard"], initial["dashboard"])
+            prompt["created_at"] = 101.0
+            action = aaa.read_job(job_dir.name, self.settings, wait_seconds=2)
+            self.assertEqual(action["operator_action"]["message"], "Check pad placement")
+            self.assertFalse(action["wait_timed_out"])
+            prompt["answer"] = "READY"
+            answered = aaa.read_job(job_dir.name, self.settings, wait_seconds=2, after_revision=action["revision"])
+            self.assertNotIn("operator_action", answered)
+            self.assertFalse(answered["wait_timed_out"])
+
+    def test_status_reports_flight_confirm_and_sh_only_for_current_run(self) -> None:
+        job_dir = self.settings.jobs / ("a" * 32)
+        job_dir.mkdir(parents=True)
+        run_id = "b" * 32
+        aaa._write_json(job_dir / "status.json", {
+            "job_id": job_dir.name, "kind": "flight", "state": "running", "phase": "starting_flight",
+            "run_id": run_id, "started_at": 100.0,
+        })
+        scenario = {"run_id": run_id, "scenario_id": "test-hover", "state": "awaiting_confirmation",
+                    "confirmation_status": "pending", "confirmation_id": "card",
+                    "timestamp": datetime.fromtimestamp(101, UTC).isoformat()}
+        snapshot = {"scenario": scenario, "readiness": {"run_id": run_id, "scenario_id": "test-hover", "ready": True}}
+        with (
+            patch.object(aaa, "_get_json", side_effect=lambda url, _timeout: snapshot if url.endswith("/snapshot") else {}),
+            patch.object(aaa.time, "time", return_value=102),
+        ):
+            self.assertEqual(aaa.read_job(job_dir.name, self.settings)["operator_action"]["kind"], "confirm_flight")
+            scenario["state"] = "arming"
+            self.assertEqual(aaa.read_job(job_dir.name, self.settings)["operator_action"]["kind"], "pull_sh")
+            scenario["run_id"] = "other-run"
+            self.assertNotIn("operator_action", aaa.read_job(job_dir.name, self.settings))
 
     def test_active_aaa_job_has_exclusive_hardware_access(self) -> None:
         job_dir = self.settings.jobs / ("a" * 32)

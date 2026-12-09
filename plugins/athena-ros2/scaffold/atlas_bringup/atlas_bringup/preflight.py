@@ -104,6 +104,13 @@ class PreflightMonitor:
     def accept_status(self, message: Any, now: float | None = None) -> None:
         self.status, self.status_at = message, time.monotonic() if now is None else now
 
+    def prearm_issue(self) -> str | None:
+        # VehicleStatus can go quiet. A reported failure needs a subsequent
+        # passing sample before Atlas can consider another arm request.
+        if getattr(self.status, "pre_flight_checks_pass", None) is False:
+            return "PX4 reports failed pre-arm checks. Check PX4 Messages in QGroundControl."
+        return None
+
     def accept_control(self, message: Any, now: float | None = None) -> None:
         self.control, self.control_at = message, time.monotonic() if now is None else now
         if message.flag_armed:
@@ -276,8 +283,9 @@ class PreflightMonitor:
         elif battery_percent < BATTERY_MIN_PERCENT:
             shown = math.floor(battery_percent * 10) / 10
             reasons.append(f"PX4 battery is below 15% ({shown:.1f}%).")
-        # VehicleStatus may pause; fresh control mode, failsafe flags, and the
-        # runner's MAVLink health probe remain required for confirmation.
+        if issue := self.prearm_issue():
+            reasons.append(issue)
+        # Fresh control mode and failsafe flags still matter when VehicleStatus pauses.
         if self.status is not None and now - self.status_at <= PX4_STALE_SECONDS and (
             self.status.arming_state != self.status.ARMING_STATE_DISARMED
             or self.status.failsafe
