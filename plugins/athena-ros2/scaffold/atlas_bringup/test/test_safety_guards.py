@@ -1,9 +1,9 @@
 """Exercise the PX4 safety gates with the installed ROS message types."""
 
+import itertools
 import json
 import math
 import sys
-import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -16,11 +16,8 @@ from atlas_bringup.dashboard import DashboardProgressReporter, DashboardState
 from atlas_bringup.dashboard_bridge import DashboardBridgeNode
 from atlas_bringup.fence import FenceArea
 from atlas_bringup.flight import (
-    FeatureRegion,
     FlightSession,
-    _FeatureGate,
     _launch_altitude_above_home,
-    feature_setpoint_violation,
 )
 from atlas_bringup.preflight import PreflightMonitor
 from atlas_bringup.scenario_plan import (
@@ -31,7 +28,6 @@ from atlas_bringup.scenario_plan import (
 from geometry_msgs.msg import PoseStamped
 from px4_msgs.msg import (
     BatteryStatus,
-    TrajectorySetpoint,
     VehicleCommand,
     VehicleControlMode,
     VehicleLandDetected,
@@ -55,12 +51,13 @@ def test_bag_records_configured_vicon_pose_once():
     assert runner.DASHBOARD_POSE_TOPIC_DEFAULT not in topics
 
 
-def test_battery_check_blocks_low_missing_and_stale_telemetry():
+def test_battery_reading_is_shown_but_px4_decides_the_minimum():
     monitor = PreflightMonitor()
     assert monitor.battery_percent(now=1.0) is None
     monitor.accept_battery(BatteryStatus(connected=True, remaining=0.14), now=1.0)
     assert monitor.battery_percent(now=2.0) == pytest.approx(14)
-    assert any("below 15%" in reason for reason in monitor.evaluate(now=2.0).reasons)
+    # PX4's COM_ARM_BAT_MIN refuses the arm; Atlas has no threshold of its own.
+    assert not any("battery" in reason for reason in monitor.evaluate(now=2.0).reasons)
     assert monitor.battery_percent(now=6.1) is None
     monitor.accept_battery(BatteryStatus(connected=False, remaining=0.8), now=6.2)
     assert monitor.battery_percent(now=6.2) is None
@@ -90,19 +87,6 @@ def test_nav_land_retries_until_auto_land_then_disarms_only_after_stable_touchdo
     node.command.assert_called_once_with(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0.0)
     monitor.accept_landed(VehicleLandDetected(timestamp=4, landed=True, at_rest=True), now=4.1)
     assert not monitor.stable_touchdown(4.1, 3.0)
-
-
-def test_feature_gate_rejects_overspeed_and_detects_a_missing_trajectory_stream():
-    region = FeatureRegion(radius_m=1.0, min_up_m=0.4, max_up_m=1.5)
-    point = TrajectorySetpoint(position=[0.0, 0.0, -1.0], velocity=[1.1, 0.0, math.nan])
-    assert "horizontally" in feature_setpoint_violation(point, origin=(0, 0, 0), region=region, max_up_m=1.8)
-    now = time.monotonic()
-    session = FlightSession.__new__(FlightSession)
-    session._take_over_feature = Mock()
-    gate = _FeatureGate(region, offboard_requested=True, last_mode_at=now, offboard_confirmed_at=now - 1.0)
-    with pytest.raises(RuntimeError, match="stopped streaming TrajectorySetpoint"):
-        session._check_feature_gate(gate)
-    session._take_over_feature.assert_called_once()
 
 
 def test_portable_pass_binds_commands_and_completion():
@@ -180,7 +164,7 @@ def test_monitored_custom_child_initializes_flight_before_its_first_step(tmp_pat
         assert planned_scenario == scenario
         context.flight.start.assert_called_once_with(
             (1, 2, 3), 400, vicon_ground_up_m=0.5, stabilized_hover_thrust_mpc=None,
-            fence=FenceArea.from_config(fence, (0.1, 0.0)),
+            fence=FenceArea.from_config(fence, (0.1, 0.0)), rtl_altitudes_m=None,
         )
 
     module = tmp_path / "custom.py"
@@ -207,6 +191,7 @@ def test_native_takeoff_uses_vicon_launch_height_with_recorded_altitude_disagree
     session._origin = (0.0, 0.0, -0.165)
     session.types = {"command": VehicleCommand}
     samples = {
+        "control": SimpleNamespace(flag_armed=True),
         "landed": SimpleNamespace(landed=True),
         "global": SimpleNamespace(alt=400.076, alt_valid=True),
     }
@@ -214,7 +199,7 @@ def test_native_takeoff_uses_vicon_launch_height_with_recorded_altitude_disagree
     session._require_active = Mock(return_value=SimpleNamespace(x=0.0, y=0.0, z=-1.165, vz=0.0, heading=0.0))
     session._wait_manual_neutral = Mock()
     session._command = Mock(return_value=True)
-    clock = iter((0.0, 0.1, 0.2, 0.5, 0.8, 1.0, 1.2))
+    clock = itertools.count(0.0, 0.1)
     monkeypatch.setattr(atlas_flight, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
 
     assert session.takeoff(1)["measured_up_m"] == pytest.approx(1.0)
@@ -235,7 +220,7 @@ def test_only_a_simulated_session_arms_and_only_on_fresh_landed_state(monkeypatc
     calls = []
     ground = SimpleNamespace(x=0.0, y=0.0, z=-0.06)
     home = SimpleNamespace(valid_alt=True, valid_hpos=True, alt=488.0)
-    samples = {"status": SimpleNamespace(pre_flight_checks_pass=True), "home": home}
+    samples = {"status": SimpleNamespace(pre_flight_checks_pass=True, nav_state=2, arming_state=1), "home": home}
     session._sample = lambda key, *_args: samples.get(key)
     session.wait_manual_ready = lambda: calls.append("joystick")
     session._command = lambda command, parameters, _deadline: calls.append((command, tuple(parameters))) or True
@@ -266,7 +251,7 @@ def test_simulated_arming_gets_its_own_deadline_after_slow_prearm_waits(monkeypa
     now = [0.0]
     deadlines = {}
     samples = {
-        "status": SimpleNamespace(pre_flight_checks_pass=True),
+        "status": SimpleNamespace(pre_flight_checks_pass=True, nav_state=2, arming_state=1),
         "landed": SimpleNamespace(landed=True),
         "home": SimpleNamespace(valid_alt=True, valid_hpos=True, alt=488.0),
     }
@@ -286,8 +271,8 @@ def test_simulated_arming_gets_its_own_deadline_after_slow_prearm_waits(monkeypa
     session.arm_in_position()
     arm = VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM
     arm_deadline, armed_at = deadlines[arm]
-    # 12 s of pre-arm waits would leave only 3 s of a shared 15 s deadline.
-    assert armed_at == 12.0
+    # 18 s of pre-arm waits would leave nothing of a shared deadline.
+    assert armed_at == 18.0
     assert arm_deadline == armed_at + FlightSession.ARM_TIMEOUT_SECONDS
     assert deadlines["armed"][0] == arm_deadline
 

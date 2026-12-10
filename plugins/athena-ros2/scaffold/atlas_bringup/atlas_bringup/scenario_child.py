@@ -79,6 +79,7 @@ def main() -> int:
                 vicon_ground_up_m=vicon["z"],
                 stabilized_hover_thrust_mpc=health.get("stabilized_hover_thrust_mpc"),
                 fence=FenceArea.from_config(fence, (vicon["x"], vicon["y"])),
+                rtl_altitudes_m=health.get("rtl_altitudes_m"),
             )
         if run is None:
             context.run_maneuvers()

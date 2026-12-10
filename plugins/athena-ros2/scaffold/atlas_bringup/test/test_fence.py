@@ -3,12 +3,14 @@
 from types import SimpleNamespace
 
 import pytest
-from atlas_bringup.fence import FenceArea, _metres_per_degree
+from atlas_bringup.feature_guard import GuardState, measured_violation
+from atlas_bringup.fence import FENCE_TOLERANCE_M, FenceArea, _metres_per_degree
 from atlas_bringup.flight import (
+    FEATURE_BRAKING_SECONDS,
     FeatureRegion,
+    FlightPolicy,
     FlightSession,
     Pose,
-    feature_position_violation,
 )
 
 HOME = (47.4, 8.6, 400.0)
@@ -56,7 +58,7 @@ def test_launch_outside_the_fence_is_rejected():
 
 def _session(fence):
     return SimpleNamespace(
-        _origin=(1.0, 2.0, -0.1), fence=fence, MAX_HORIZONTAL_M=FlightSession.MAX_HORIZONTAL_M,
+        _origin=(1.0, 2.0, -0.1), fence=fence, policy=FlightPolicy.AAA,
         _max_up_from_launch=lambda: 1.8, _require_position=lambda: SimpleNamespace(heading=0.0),
     )
 
@@ -72,31 +74,36 @@ def test_flight_targets_use_the_saved_fence():
         FlightSession._absolute(_session(None), Pose(0.0, 4.5, 1.0))
 
 
-def test_feature_region_keeps_its_tracked_edge_the_margin_inside_the_fence():
+def test_feature_region_corners_keep_the_tolerance_inside_the_fence():
     alternative = FenceArea.from_config(ALTERNATIVE, (11.425, -0.053))
-    # Radius 0.7 + 0.3 tracking + 0.5 margin = 1.5 m, exactly the room to the east edge.
-    fits = FeatureRegion(radius_m=0.7, min_up_m=0.5, max_up_m=1.5)
-    too_wide = FeatureRegion(radius_m=0.8, min_up_m=0.5, max_up_m=1.5)
-    session = _session(alternative)
-    with pytest.raises(ValueError, match="feature region does not fit"):
-        FlightSession.feature_flight(session, 10.0, too_wide, timeout_seconds=30)
-    # The fitting region passes the region checks; the stub session then stops the live handover.
-    with pytest.raises(Exception) as stopped:
-        FlightSession.feature_flight(session, 10.0, fits, timeout_seconds=30)
-    assert "feature region" not in str(stopped.value)
+    # The east edge is 1.5 m away: a 1.2 m circle plus the 0.3 m tolerance fits exactly.
+    assert FENCE_TOLERANCE_M == 0.3
+    fits = FeatureRegion.circle(1.2, min_up_m=0.5, max_up_m=1.5)
+    too_wide = FeatureRegion.circle(1.3, min_up_m=0.5, max_up_m=1.5)
+    assert fits.issues(ceiling_m=1.8, fence=alternative, tolerance_m=FENCE_TOLERANCE_M) == []
+    assert "feature region does not fit" in " ".join(
+        too_wide.issues(ceiling_m=1.8, fence=alternative, tolerance_m=FENCE_TOLERANCE_M)
+    )
+    # The polygon is inscribed: it never reaches beyond the circle.
+    assert max(east for _north, east in fits.polygon) == pytest.approx(1.2)
+    assert FeatureRegion.from_mapping({"radius_m": 1.2}).polygon == FeatureRegion.circle(1.2).polygon
+    with pytest.raises(ValueError):
+        FeatureRegion.circle(0.0)
 
 
 def test_feature_braking_projection_must_stay_inside_the_saved_fence():
     alternative = FenceArea.from_config(ALTERNATIVE, (11.425, -0.053))
-    region = FeatureRegion(radius_m=1.4, min_up_m=0.5, max_up_m=1.5)
 
-    def state(east, east_speed):
-        return SimpleNamespace(x=0.0, y=east, z=-1.0, vx=0.0, vy=east_speed, vz=0.0)
+    def violation(east, east_speed, fence=None):
+        position = SimpleNamespace(x=0.0, y=east, z=-1.0, vx=0.0, vy=east_speed, vz=0.0)
+        state = GuardState(
+            policy=FlightPolicy.AAA, phase=True, landed=False, origin=(0.0, 0.0, 0.0), ceiling_up_m=1.8, fence=fence,
+        )
+        return measured_violation(position, state, braking_seconds=FEATURE_BRAKING_SECONDS)
 
-    check = {"origin": (0.0, 0.0, 0.0), "region": region, "max_horizontal_m": 3.0, "max_up_m": 1.8}
-    assert feature_position_violation(state(1.2, 0.5), **check) is None  # The 3 m circle allows it.
-    assert "flight envelope" in feature_position_violation(state(1.2, 0.8), **check, fence=alternative)
-    assert feature_position_violation(state(1.2, 0.0), **check, fence=alternative) is None
+    assert violation(1.2, 0.5) is None  # The 3 m circle allows it.
+    assert "flight envelope" in violation(1.2, 1.0, alternative)
+    assert violation(1.2, 0.0, alternative) is None
 
 
 def _stick_session(fence, east, east_speed=0.0):

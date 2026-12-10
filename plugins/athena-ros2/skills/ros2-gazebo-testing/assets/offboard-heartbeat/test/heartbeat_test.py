@@ -24,8 +24,10 @@ def main() -> int:
             lambda message: latest_status.append(int(message.timestamp)),
             px4_subscription_qos(),
         )
+        # The runner remaps the application's PX4 inputs to /atlas/feature/*;
+        # a FlightSession forwards them to PX4 during a feature phase.
         node.create_subscription(
-            OffboardControlMode, "/fmu/in/offboard_control_mode",
+            OffboardControlMode, "/atlas/feature/offboard_control_mode",
             lambda message: heartbeats.append(int(message.timestamp)),
             QoSProfile(depth=10),
         )

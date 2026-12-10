@@ -21,6 +21,14 @@ def _platform(root: Path) -> Path:
             ParamSpec("UXRCE_DDS_DOM_ID", AAA_ROS_DOMAIN_ID, INT32),
             ParamSpec("MPC_THR_HOVER", 0.31, REAL32),
             ParamSpec("EKF2_BARO_CTRL", 0, INT32),
+            ParamSpec("COM_ARM_BAT_MIN", 0.35, REAL32),
+            ParamSpec("BAT_LOW_THR", 0.25, REAL32),
+            ParamSpec("BAT_CRIT_THR", 0.15, REAL32),
+            ParamSpec("BAT_EMERGEN_THR", 0.03, REAL32),
+            ParamSpec("COM_LOW_BAT_ACT", 2, INT32),
+            ParamSpec("COM_FLTT_LOW_ACT", 1, INT32),
+            ParamSpec("RTL_RETURN_ALT", 1.5, REAL32),
+            ParamSpec("RTL_DESCEND_ALT", 1.5, REAL32),
         )
         EXTERNAL_VISION_POSITION_MODE_PARAMS = (
             ParamSpec("EKF2_EV_CTRL", 11, INT32),
@@ -35,6 +43,8 @@ def test_estimator_settings_come_from_the_launcher_without_importing_it(tmp_path
     scripts = _platform(tmp_path)
     assert aaa_vision_parameters(scripts) == {
         "EKF2_EV_CTRL": 11, "EKF2_HGT_REF": 3, "COM_ARM_WO_GPS": 1, "EKF2_BARO_CTRL": 0, "EKF2_GPS_CTRL": 0,
+        "COM_ARM_BAT_MIN": 0.35, "BAT_LOW_THR": 0.25, "BAT_CRIT_THR": 0.15, "BAT_EMERGEN_THR": 0.03,
+        "COM_LOW_BAT_ACT": 2, "COM_FLTT_LOW_ACT": 1, "RTL_RETURN_ALT": 1.5, "RTL_DESCEND_ALT": 1.5,
     }
     assert aaa_vicon_origin(scripts) == (47.4023749, 8.6114852, 0.0)
 
@@ -47,8 +57,17 @@ def test_a_launcher_without_external_vision_is_rejected(tmp_path):
         aaa_vision_parameters(scripts)
 
 
+def test_a_launcher_without_the_battery_rules_is_rejected(tmp_path):
+    scripts = _platform(tmp_path)
+    path = scripts / "aaa_launching/prepare_px4_vicon_room.py"
+    path.write_text(path.read_text().replace('"COM_ARM_BAT_MIN"', '"COM_ARM_OTHER"'))
+    with pytest.raises(ValueError, match="does not set COM_ARM_BAT_MIN"):
+        aaa_vision_parameters(scripts)
+
+
 @pytest.mark.skipif(not (platform_root() / "scripts/config.py").is_file(), reason="needs the drone_platform checkout")
 def test_the_real_launcher_enables_vision_position_height_and_yaw():
     parameters = aaa_vision_parameters(platform_root() / "scripts")
     assert parameters["EKF2_EV_CTRL"] == 11 and parameters["EKF2_HGT_REF"] == 3
     assert parameters["EKF2_GPS_CTRL"] == 0
+    assert parameters["COM_ARM_BAT_MIN"] == 0.35 and parameters["COM_LOW_BAT_ACT"] == 2

@@ -5,21 +5,20 @@ import json
 import re
 from pathlib import Path
 
-from .flight import FEATURE_GATE_TOPICS
+from .feature_guard import ESTIMATOR_TOPICS, FEATURE_PREFIX
 from .portable_maneuvers import maneuver_diagnostics, maneuver_digest
 
 SCENARIO_PASS_NAME = "scenario_pass.json"
 # The Atlas code that flies a scenario, in the Gazebo replay and at AAA. A pass
 # counts only for the Atlas version that will fly it.
 ATLAS_FLIGHT_CODE = (
-    "config.py", "fence.py", "flight.py", "portable_maneuvers.py", "px4_topics.py",
-    "scenario_child.py", "scenario_context.py", "scenario_plan.py", "simulate_scenario.py",
+    "config.py", "feature_guard.py", "fence.py", "flight.py", "flight_policy.py", "flight_px4.py",
+    "portable_maneuvers.py", "px4_topics.py", "scenario_child.py", "scenario_context.py",
+    "scenario_plan.py", "simulate_scenario.py",
 )
-PX4_CONTROL_TOPIC = re.compile(
-    r"^/fmu/in/(offboard_control_mode|trajectory_setpoint|goto_setpoint"
-    r"|vehicle_command(_mode_executor)?|manual_control_input"
-    r"|vehicle_(attitude|rates|thrust|torque)_setpoint|actuator_(motors|servos))(_v\d+)?$"
-)
+PX4_INPUT_TOPIC = re.compile(r"^/fmu/in/([a-z0-9_]+?)(_v\d+)?$")
+FEATURE_TOPIC = re.compile(rf"^{re.escape(FEATURE_PREFIX)}/")
+ATLAS_NODES = frozenset({"/atlas_scenario_supervisor", "/atlas_scenario_child"})
 
 
 def portable_digest(scenario: dict) -> str | None:
@@ -33,7 +32,7 @@ def portable_digest(scenario: dict) -> str | None:
         or step["time_budget_seconds"] <= 0 for step in steps
     ) or len({step["step_id"] for step in steps}) != len(steps):
         raise ValueError("Portable maneuvers require unique step IDs and positive time budgets")
-    if any(step["maneuver"].get("kind") == "feature_flight" for step in steps):
+    if any(step["maneuver"].get("kind") in {"feature_phase", "feature_flight"} for step in steps):
         node = scenario.get("feature_node")
         if not isinstance(node, str) or not re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", node):
             raise ValueError("Feature-controlled flight requires the feature's fully qualified ROS feature_node")
@@ -89,17 +88,24 @@ def verify_scenario_pass(scenario: dict, module_source: str | None, evidence: di
 
 
 def publisher_issue(graph, feature_node: str | None) -> str | None:
+    """Only Atlas publishes PX4's inputs; the feature reaches PX4 only through Atlas's guard.
+
+    The Vicon bridge may also feed PX4's estimator inputs, but the feature never does.
+    """
+
     def publisher_name(info) -> str:
         return f"{info.node_namespace.rstrip('/')}/{info.node_name}"
 
-    allowed = {"/atlas_scenario_supervisor", "/atlas_scenario_child"}
     for topic, _types in graph.get_topic_names_and_types():
-        if PX4_CONTROL_TOPIC.fullmatch(topic) and any(
-            publisher_name(info) not in allowed for info in graph.get_publishers_info_by_topic(topic)
-        ):
-            return f"Only Atlas may publish {topic} during a verified maneuver."
-    for topic in FEATURE_GATE_TOPICS.values():
-        publishers = graph.get_publishers_info_by_topic(topic)
-        if len(publishers) > 1 or any(publisher_name(info) != feature_node for info in publishers):
-            return f"Only the approved feature may publish {topic}."
+        if match := PX4_INPUT_TOPIC.fullmatch(topic):
+            publishers = {publisher_name(info) for info in graph.get_publishers_info_by_topic(topic)}
+            if match.group(1) in ESTIMATOR_TOPICS:
+                if feature_node is not None and feature_node in publishers:
+                    return f"The feature may not publish {topic}; Atlas's guard decides PX4's estimator inputs."
+            elif publishers - ATLAS_NODES:
+                return f"Only Atlas may publish {topic} during a verified maneuver."
+        elif FEATURE_TOPIC.match(topic):
+            publishers = {publisher_name(info) for info in graph.get_publishers_info_by_topic(topic)}
+            if publishers - {feature_node}:
+                return f"Only the approved feature may publish {topic}."
     return None

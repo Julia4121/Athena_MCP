@@ -27,22 +27,19 @@ from atlas_stage import read_scenario, stage_atlas
 from development_container import IMAGE, DevelopmentContainer
 from processes import stop_group, tail
 from scaffold.atlas_bringup.atlas_bringup.config import (
-    BATTERY_MIN_PERCENT,
     DEFAULT_FENCE_PROFILE,
     FENCE_CONFIG_NAME,
     FENCE_PROFILES,
     ORIGIN_HORIZONTAL_TOLERANCE_M,
     ORIGIN_YAW_TOLERANCE_DEG,
+    PX4_ARM_BATTERY_MIN_PERCENT,
     RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
 )
+from scaffold.atlas_bringup.atlas_bringup.feature_guard import FeatureRegion
 from scaffold.atlas_bringup.atlas_bringup.fence import (
-    FENCE_MARGIN_M,
+    FENCE_TOLERANCE_M,
     check_targets,
     takeoff_heading_rad,
-)
-from scaffold.atlas_bringup.atlas_bringup.flight import (
-    FEATURE_TRACKING_MARGIN_M,
-    FeatureRegion,
 )
 from scaffold.atlas_bringup.atlas_bringup.portable_maneuvers import waypoint_north_east
 from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
@@ -1082,11 +1079,15 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
         maneuver = step["maneuver"]
         if maneuver["kind"] == "goto":
             regions.append((*waypoint_north_east(maneuver, takeoff_heading),
-                            FENCE_MARGIN_M + ORIGIN_HORIZONTAL_TOLERANCE_M + _heading_drift_m(maneuver)))
-        if maneuver["kind"] == "feature_flight":
-            region = FeatureRegion.from_mapping(maneuver["region"])
-            regions.append((region.center_north_m, region.center_east_m, region.radius_m
-                            + FEATURE_TRACKING_MARGIN_M + FENCE_MARGIN_M + ORIGIN_HORIZONTAL_TOLERANCE_M))
+                            FENCE_TOLERANCE_M + ORIGIN_HORIZONTAL_TOLERANCE_M + _heading_drift_m(maneuver)))
+        if maneuver["kind"] == "feature_phase":
+            # No polygon means the whole room: the session keeps the feature
+            # inside the fence tolerance itself.
+            polygon = FeatureRegion.from_mapping(maneuver.get("region")).polygon or ()
+            regions.extend(
+                (north, east, FENCE_TOLERANCE_M + ORIGIN_HORIZONTAL_TOLERANCE_M)
+                for north, east in polygon
+            )
     check_targets(fence, regions)
     module = package / "atlas_bringup/scenarios" / f"{scenario_id}.py"
     module_source = None if portable else module.read_text(encoding="utf-8")
@@ -1462,7 +1463,7 @@ def _flight_with_battery_recovery(settings: Settings, job_dir: Path, request: di
                 _write_json(job_dir / "outcome.json", outcome)
             return outcome
         percent = result.get("battery_percent")
-        if type(percent) not in (int, float) or not 0 <= percent < BATTERY_MIN_PERCENT:
+        if type(percent) not in (int, float) or not 0 <= percent < PX4_ARM_BATTERY_MIN_PERCENT:
             raise ValueError("Atlas returned an invalid low-battery reading")
         battery_changes.append({"battery_percent": percent, "artifact_dir": outcome["artifact_dir"]})
         _write_json(job_dir / "outcome.json", {**outcome, "battery_changes": battery_changes})

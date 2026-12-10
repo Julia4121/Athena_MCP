@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 import time
 from collections.abc import Callable, Mapping
 from functools import partial
@@ -15,7 +14,6 @@ from uuid import uuid4
 
 import rclpy
 from px4_msgs.msg import VehicleCommand
-from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 
@@ -48,25 +46,25 @@ class ScenarioContext:
         if vicon_pose_topic != DASHBOARD_POSE_TOPIC_DEFAULT:
             remap = ["--ros-args", "--remap", f"{DASHBOARD_POSE_TOPIC_DEFAULT}:={vicon_pose_topic}"]
         self.node = Node("atlas_scenario_child", cli_args=remap)
-        self.flight = FlightSession(
-            self.node, px4_topic_for_message, artifact_dir / "abort.flag",
-            artifact_dir / "flight_health_ready.flag", simulation=simulation,
-        )
-        self._executor = SingleThreadedExecutor()
-        self._executor.add_node(self.node)
-        self._spin = threading.Thread(target=self._executor.spin, daemon=True)
-        self._spin.start()
-        self._command_publisher = self.node.create_publisher(
-            VehicleCommand,
-            px4_topic_for_message("/fmu/in/vehicle_command", VehicleCommand),
-            10,
-        )
         self._steps = {str(step["step_id"]): dict(step) for step in scenario["steps"]}
         self._order = list(self._steps)
         self._completed: set[str] = set()
         self._started_at = time.monotonic()
         self._scenario_deadline = self._started_at + int(
             scenario["scenario_deadline_seconds"]
+        )
+        # The session spins the node on its own executor. Every re-arm needs a
+        # fresh operator confirmation; the runner checks the recorded event.
+        self.flight = FlightSession(
+            self.node, px4_topic_for_message, artifact_dir / "abort.flag",
+            artifact_dir / "flight_health_ready.flag", simulation=simulation,
+            confirm_rearm=self.confirm_rearm,
+            on_event=lambda kind, message: self.event(kind, message=message),
+        )
+        self._command_publisher = self.node.create_publisher(
+            VehicleCommand,
+            px4_topic_for_message("/fmu/in/vehicle_command", VehicleCommand),
+            10,
         )
 
     def start(self) -> None:
@@ -175,6 +173,11 @@ class ScenarioContext:
             time.sleep(0.2)
         raise TimeoutError("Operator did not respond before the scenario deadline")
 
+    def confirm_rearm(self, reason: str) -> bool:
+        """Ask the operator before every re-arm after the first (D15)."""
+
+        return self.ask_operator(f"{reason} Re-arm now?", ("ARM", "CANCEL")) == "ARM"
+
     def flight_command(
         self,
         command: int,
@@ -217,8 +220,6 @@ class ScenarioContext:
             )
 
     def close(self) -> None:
-        self._executor.shutdown(timeout_sec=2)
-        self._spin.join(timeout=2)
         self.flight.close()
         self.node.destroy_node()
         if self._owns_ros and rclpy.ok():

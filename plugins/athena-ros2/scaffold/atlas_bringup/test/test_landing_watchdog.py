@@ -73,7 +73,10 @@ class LandingWatchdogTests(TestCase):
                 reject_hor_pos=False, reject_ver_pos=False, reject_yaw=False,
             ), estimator_at=now,
         )
-        node = SimpleNamespace(portable_maneuvers=False, monitor=monitor, get_publishers_info_by_topic=lambda _topic: [])
+        node = SimpleNamespace(
+            portable_maneuvers=False, monitor=monitor, get_publishers_info_by_topic=lambda _topic: [],
+            armed=lambda: monitor.control.flag_armed,
+        )
 
         class Child:
             returncode = 0
@@ -102,6 +105,58 @@ class LandingWatchdogTests(TestCase):
                         Child(), artifact,
                     )
                 )
+
+    def _rearm_watch(self, confirm: bool) -> str | None:
+        """Fly, land and disarm, then let PX4 re-arm, with or without the operator's confirmation."""
+
+        state = {"armed": True, "landed": True}
+
+        class Landed:
+            @property
+            def landed(self) -> bool:
+                return state["landed"]
+
+        node = SimpleNamespace(armed=lambda: state["armed"], monitor=SimpleNamespace(
+            landed=Landed(), landed_at=time.monotonic(), control=None, status=None,
+        ))
+
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory)
+            events = artifact / "steps.jsonl"
+
+            class Child:
+                polls = 0
+
+                def poll(self) -> int | None:
+                    self.polls += 1
+                    node.monitor.landed_at = time.monotonic()
+                    if self.polls == 2:
+                        state["landed"] = False  # Airborne.
+                    elif self.polls == 3:
+                        state.update(landed=True, armed=False)  # Touchdown and disarm.
+                    elif self.polls == 4 and confirm:
+                        events.write_text('{"kind": "rearm_confirmed"}\n')
+                    elif self.polls == 5:
+                        state["armed"] = True  # PX4 re-arms.
+                    elif self.polls == 7:
+                        (artifact / "child_result.json").write_text('{"passed": true}')
+                    return None
+
+            with (
+                patch.object(scenario_runner, "_landing_confirmed", side_effect=lambda _node: state["landed"] and not state["armed"]),
+                patch.object(scenario_runner, "_speed_guard_enabled", return_value=False),
+                patch.object(scenario_runner, "_offboard_publisher_issue", return_value=None),
+                patch.object(scenario_runner, "_feature_publisher_issue", return_value=None),
+                patch.object(scenario_runner, "_in_flight_fault", return_value=None),
+                patch.object(scenario_runner, "_manual_input_issue", return_value=None),
+            ):
+                return scenario_runner._watch_flight(
+                    node, SimpleNamespace(), {"scenario_deadline_seconds": 30, "steps": []}, Child(), artifact, [],
+                )
+
+    def test_a_rearm_after_touchdown_needs_the_operators_confirmation(self) -> None:
+        self.assertEqual(self._rearm_watch(confirm=False), "PX4 re-armed without operator confirmation")
+        self.assertIsNone(self._rearm_watch(confirm=True))
 
     def test_stale_ros_control_needs_fresh_landing_and_mavlink_disarm(self) -> None:
         monitor = SimpleNamespace(

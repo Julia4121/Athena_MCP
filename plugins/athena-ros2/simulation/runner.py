@@ -906,12 +906,23 @@ def _start_vicon_relay(run: _Run) -> None:
     }
 
 
-def _start_application(run: _Run, application_launch: ApplicationLaunch) -> None:
+def _start_application(run: _Run, application_launch: ApplicationLaunch, aaa: bool) -> None:
     run.enter_phase("application_launch")
-    application = run.start("application", [
-        "ros2", "launch", application_launch.package, application_launch.file,
-        *[f"{key}:={value}" for key, value in application_launch.arguments.items()],
-    ])
+    arguments = [f"{key}:={value}" for key, value in application_launch.arguments.items()]
+    if aaa:
+        # An AAA replay runs the application launch as AAA does: it remaps its
+        # own /fmu/in/* topics, and the publisher check proves it.
+        command = ["ros2", "launch", application_launch.package, application_launch.file, *arguments]
+    else:
+        # Simulation-only tests route the app's PX4 control inputs through the
+        # test's FlightSession, so app authors write ordinary PX4 code.
+        command = [
+            "ros2", "launch", "sim_bringup", "feature_application.launch.py",
+            f"application_package:={application_launch.package}",
+            f"application_launch_file:={application_launch.file}",
+            *arguments,
+        ]
+    application = run.start("application", command)
     time.sleep(1)
     if application.poll() is not None:
         raise RuntimeError(f"Application launch exited before the test started ({application.returncode}).")
@@ -1162,7 +1173,7 @@ def run_test(
             record_topics = [*(record_topics or []), SIMULATED_VICON_TOPIC]
         _start_recording(run, effective_drone, record_topics)
         if application_launch is not None:
-            _start_application(run, application_launch)
+            _start_application(run, application_launch, aaa_scenario_id is not None)
         if atlas is not None:
             _check_atlas_startup(run, *atlas, aaa_scenario_id)
         _run_test_command(run, test_argv, timeout_seconds)

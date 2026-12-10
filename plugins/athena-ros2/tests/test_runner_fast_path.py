@@ -229,7 +229,11 @@ def test_runner_can_use_test_owned_or_separate_application(
         assert result["inputs"]["drone_sdf"] == str(drone)
         assert launch_parameters == {}
     assert any(command[0] == "python3" for command in started)
-    assert any(command[:3] == ["ros2", "launch", "demo"] for command in started) == separate_application
+    # The app's PX4 control topics run through the test's FlightSession guard.
+    wrapped = [command for command in started if command[:4] == ["ros2", "launch", "sim_bringup", "feature_application.launch.py"]]
+    assert bool(wrapped) == separate_application
+    if separate_application:
+        assert "application_package:=demo" in wrapped[0]
     assert any("--packages-up-to" in command for command in commands) == separate_application
     assert source_env.call_count == (3 if separate_application else 2)
     assert validate_application.called == separate_application

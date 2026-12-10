@@ -11,9 +11,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .fence import FENCE_TOLERANCE_M
 from .flight import (
     FEATURE_HANDOVER_SECONDS,
-    FEATURE_MAX_DURATION_SECONDS,
+    FEATURE_START_TIMEOUT_SECONDS,
     FeatureRegion,
     FlightSession,
     Pose,
@@ -22,16 +23,22 @@ from .flight import (
 MODES = {"position", "offboard", "altitude"}
 ACTIONS = {
     "takeoff", "goto", "move_relative", "turn", "hover", "set_mode", "land",
-    "feature_flight",
+    "feature_phase",
 }
+TAKEOFF_METHODS = {"native", "stick"}
 FEATURE_RETURN_MODES = {"position", "altitude"}
+# Every module whose code flies a portable scenario; a change invalidates scenario passes.
+FLIGHT_CODE = (
+    "portable_maneuvers.py", "flight.py", "flight_px4.py", "flight_policy.py",
+    "feature_guard.py", "fence.py",
+)
 IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
 
 def maneuver_digest(scenario: Mapping[str, Any]) -> str:
     """Bind the ordered commands and budgets to the shared implementation."""
     digest = hashlib.sha256()
-    for name in ("portable_maneuvers.py", "flight.py", "fence.py"):
+    for name in FLIGHT_CODE:
         digest.update(Path(__file__).with_name(name).read_bytes())
     program = {
         "scenario_id": scenario["scenario_id"],
@@ -54,38 +61,50 @@ def maneuver_digest(scenario: Mapping[str, Any]) -> str:
 
 
 def maneuver_diagnostics(scenario: Mapping[str, Any]) -> list[str]:
-    """Reject maneuvers outside the shared runner's verified command vocabulary."""
+    """Reject maneuvers outside the shared runner's verified command vocabulary.
+
+    A hardware scenario starts on the ground and ends landed and disarmed.
+    Takeoffs and landings in between may be Atlas's or the feature's.
+    """
     steps = scenario["steps"]
     actions = [step.get("maneuver", step["action"]) for step in steps]
-    kinds = [action["kind"] for action in actions]
     errors = []
     if not IDENTIFIER.fullmatch(scenario["scenario_id"]):
         errors.append("Use a Python identifier for a hardware scenario ID.")
-    if (
-        len(kinds) < 2
-        or kinds[0] != "takeoff"
-        or kinds[-1] != "land"
-        or kinds.count("takeoff") != 1
-        or kinds.count("land") != 1
-    ):
-        errors.append(
-            "Hardware scenarios must start with one native takeoff and end with one native land."
-        )
+    if not steps:
+        errors.append("A hardware scenario needs at least one step.")
     mode = None
+    airborne = False
     for step, action in zip(steps, actions, strict=True):
         kind = action["kind"]
         prefix = f"{step['step_id']}: "
-        if kind == "feature_flight":
-            errors.extend(prefix + issue for issue in _feature_flight_issues(step, action, mode))
-            mode = action.get("return_mode", "position")
+        if kind not in ACTIONS:
+            message = (
+                "feature_flight was replaced by feature_phase." if kind == "feature_flight"
+                else f"{kind} is simulation-only. Use goto waypoints for a hardware route."
+            )
+            errors.append(prefix + message)
             continue
+        if kind == "feature_phase":
+            errors.extend(prefix + issue for issue in _feature_phase_issues(step, action, mode, airborne))
+            airborne = not action.get("ends_landed", False)
+            mode = action.get("return_mode", "position") if airborne else None
+            continue
+        if kind == "takeoff":
+            if airborne:
+                errors.append(prefix + "A takeoff must start on the ground.")
+            if action.get("method", "native") not in TAKEOFF_METHODS:
+                errors.append(prefix + "Takeoff method must be native or stick.")
+            airborne = True
+        elif kind == "land":
+            if not airborne:
+                errors.append(prefix + "Landing needs the drone in the air.")
+            airborne = False
+            mode = None
+        elif not airborne:
+            errors.append(prefix + f"{kind} needs the drone in the air; take off first.")
         if kind in {"takeoff", "goto", "hover", "set_mode"} and "mode" in action:
             mode = action["mode"]
-        if kind not in ACTIONS:
-            errors.append(
-                prefix
-                + f"{kind} is simulation-only. Use goto waypoints for a hardware route."
-            )
         if ("mode" in action and action["mode"] not in MODES) or action.get(
             "external_offboard"
         ):
@@ -120,46 +139,50 @@ def maneuver_diagnostics(scenario: Mapping[str, Any]) -> list[str]:
                 prefix
                 + "The hover budget must allow settling before its full hold duration."
             )
+    if airborne:
+        errors.append(
+            "Hardware scenarios must end landed and disarmed: finish with land, or a "
+            "feature_phase with ends_landed true."
+        )
     return errors
 
 
-def _feature_flight_issues(
-    step: Mapping[str, Any], action: Mapping[str, Any], mode: str | None
+def _positive_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        and math.isfinite(value) and value > 0
+    )
+
+
+def _feature_phase_issues(
+    step: Mapping[str, Any], action: Mapping[str, Any], mode: str | None, airborne: bool,
 ) -> list[str]:
-    """Check one Offboard handover to the approved feature."""
+    """Check one feature phase: who flies, where, and how it ends."""
 
     issues = []
-    if mode not in FEATURE_RETURN_MODES:
-        issues.append("A feature flight must start from Position or Altitude mode.")
+    if airborne and mode not in FEATURE_RETURN_MODES:
+        issues.append("A feature phase in the air must start from Position or Altitude mode.")
     if action.get("return_mode", "position") not in FEATURE_RETURN_MODES:
-        issues.append("A feature flight must return to Position or Altitude mode.")
+        issues.append("A feature phase must return to Position or Altitude mode.")
+    if not isinstance(action.get("ends_landed", False), bool):
+        issues.append("ends_landed must be true or false.")
+    for key in ("duration_seconds", "start_timeout_seconds"):
+        if action.get(key) is not None and not _positive_number(action[key]):
+            issues.append(f"{key} must be a positive number of seconds.")
     duration = action.get("duration_seconds")
-    if (
-        not isinstance(duration, (int, float))
-        or isinstance(duration, bool)
-        or not math.isfinite(duration)
-        or not 0 < duration <= FEATURE_MAX_DURATION_SECONDS
-    ):
-        issues.append(
-            f"Feature flight duration must be within (0, {FEATURE_MAX_DURATION_SECONDS:g}] s."
-        )
-    elif step["time_budget_seconds"] < duration + FEATURE_HANDOVER_SECONDS:
+    reserve = (duration if _positive_number(duration) else 0) + FEATURE_HANDOVER_SECONDS
+    if step["time_budget_seconds"] < reserve:
         issues.append(
             f"The step budget must allow {FEATURE_HANDOVER_SECONDS:g} s beyond the feature "
             "duration for handover and return."
         )
     try:
-        region = FeatureRegion.from_mapping(action["region"])
-    except (KeyError, TypeError, ValueError):
-        issues.append("A feature flight needs a region with radius_m, min_up_m, and max_up_m.")
+        region = FeatureRegion.from_mapping(action.get("region"))
+    except (KeyError, TypeError, ValueError) as exc:
+        issues.append(f"A feature region is a polygon of [north_m, east_m] corners with optional heights: {exc}")
     else:
-        issues.extend(
-            region.issues(
-                # AAA preparation and the flight session check the region against the saved fence.
-                max_horizontal_m=None,
-                max_up_m=FlightSession.MAX_UP_M,
-            )
-        )
+        # AAA preparation and the flight session check the region against the saved fence.
+        issues.extend(region.issues(ceiling_m=FlightSession.MAX_UP_M, fence=None, tolerance_m=FENCE_TOLERANCE_M))
     return issues
 
 
@@ -189,18 +212,37 @@ def execute_maneuver(
         return seconds
 
     kind = action["kind"]
-    if kind == "feature_flight":
-        return flight.feature_flight(
-            action["duration_seconds"],
-            FeatureRegion.from_mapping(action["region"]),
+    if kind == "feature_phase":
+        result = flight.feature_phase(
+            FeatureRegion.from_mapping(action.get("region")),
             return_mode=action.get("return_mode", "position"),
+            duration_seconds=action.get("duration_seconds"),
+            start_timeout_seconds=action.get("start_timeout_seconds", FEATURE_START_TIMEOUT_SECONDS),
             timeout_seconds=remaining(),
         )
+        landed = result["ended_by"] in {"landed", "land_request"}
+        if landed != action.get("ends_landed", False):
+            raise RuntimeError(
+                f"The feature phase ended by {result['ended_by']}, but the scenario expects it to end "
+                + ("landed" if action.get("ends_landed", False) else "in the air")
+            )
+        return result
     if kind == "takeoff":
-        result = flight.takeoff(action["altitude_up_m"], timeout_seconds=remaining())
+        if not flight.armed():
+            # After a landing, every re-arm needs a fresh operator confirmation.
+            result_arm = flight.arm("position")
+        else:
+            result_arm = None
+        method = action.get("method", "native")
+        result = flight.takeoff(
+            action["altitude_up_m"], method=method,
+            mode=action["mode"] if method == "stick" else None, timeout_seconds=remaining(),
+        )
         result["mode_change"] = flight.set_mode(
             action["mode"], timeout_seconds=remaining()
         )
+        if result_arm is not None:
+            result["rearm"] = True
         return result
     if kind == "land":
         return flight.land(timeout_seconds=remaining())

@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from .config import (
-    BATTERY_MIN_PERCENT,
     BATTERY_STALE_SECONDS,
     ORIGIN_HORIZONTAL_TOLERANCE_M,
     ORIGIN_STABLE_SECONDS,
@@ -280,9 +279,6 @@ class PreflightMonitor:
         battery_percent = self.battery_percent(now)
         if battery_percent is None:
             reasons.append("PX4 battery percentage is missing, invalid, disconnected, or stale.")
-        elif battery_percent < BATTERY_MIN_PERCENT:
-            shown = math.floor(battery_percent * 10) / 10
-            reasons.append(f"PX4 battery is below 15% ({shown:.1f}%).")
         if issue := self.prearm_issue():
             reasons.append(issue)
         # Fresh control mode and failsafe flags still matter when VehicleStatus pauses.

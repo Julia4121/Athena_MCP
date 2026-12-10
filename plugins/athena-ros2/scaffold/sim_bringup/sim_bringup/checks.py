@@ -11,8 +11,8 @@ class HoldMonitor:
 
     Feed it (time_s, position_error_m, speed_mps) in sim or PX4 time from the
     moment the vehicle arrives at the hold point, for example from
-    FlightSession.offboard_handover's on_sample callback, and use ``done`` as
-    the handover's until condition. The first sample starts the timer, and the
+    atlas_bringup's FlightSession.feature_phase on_sample callback, and use
+    ``done`` as the phase's until condition. The first sample starts the timer, and the
     hold is complete duration_s later; nothing waits for the vehicle to settle.
     Samples in the first ARRIVAL_GRACE_S seconds absorb the arrival overshoot
     and are not checked. A later sample outside the limits raises

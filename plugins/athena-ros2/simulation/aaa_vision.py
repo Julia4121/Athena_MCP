@@ -14,6 +14,18 @@ from pathlib import Path
 PLATFORM_SCRIPTS = Path("/opt/drone_platform/scripts")
 # The Gazebo drone has a GNSS receiver; the AAA drone has none indoors.
 SIMULATION_ONLY_PARAMETERS = {"EKF2_GPS_CTRL": 0}
+# PX4 enforces the AAA battery rules and flies Return with these heights; the
+# replay must refuse to arm, land and return exactly as the AAA drone does.
+FAILSAFE_PARAMETERS = frozenset({
+    "COM_ARM_BAT_MIN",
+    "BAT_LOW_THR",
+    "BAT_CRIT_THR",
+    "BAT_EMERGEN_THR",
+    "COM_LOW_BAT_ACT",
+    "COM_FLTT_LOW_ACT",
+    "RTL_RETURN_ALT",
+    "RTL_DESCEND_ALT",
+})
 
 
 def _assignments(path: Path) -> dict[str, ast.expr]:
@@ -26,7 +38,7 @@ def _assignments(path: Path) -> dict[str, ast.expr]:
 
 
 def aaa_vision_parameters(scripts: Path = PLATFORM_SCRIPTS) -> dict[str, int | float]:
-    """The PX4 estimator parameters the AAA launcher applies, plus disabling simulated GNSS."""
+    """The PX4 estimator, battery and Return parameters the AAA launcher applies, plus disabling simulated GNSS."""
 
     path = scripts / "aaa_launching/prepare_px4_vicon_room.py"
     assignments = _assignments(path)
@@ -39,11 +51,14 @@ def aaa_vision_parameters(scripts: Path = PLATFORM_SCRIPTS) -> dict[str, int | f
             if not (isinstance(spec, ast.Call) and len(spec.args) >= 2):
                 continue
             name = ast.literal_eval(spec.args[0])
-            # Every external-vision setting, and the other estimator settings such as the disabled barometer.
-            if group == "EXTERNAL_VISION_POSITION_MODE_PARAMS" or name.startswith("EKF2_"):
+            # Every external-vision setting, the other estimator settings such as
+            # the disabled barometer, and the battery and Return settings.
+            if group == "EXTERNAL_VISION_POSITION_MODE_PARAMS" or name.startswith("EKF2_") or name in FAILSAFE_PARAMETERS:
                 parameters[name] = ast.literal_eval(spec.args[1])
     if parameters.get("EKF2_EV_CTRL") is None:
         raise ValueError(f"{path} does not configure PX4 external vision")
+    if missing := sorted(FAILSAFE_PARAMETERS - parameters.keys()):
+        raise ValueError(f"{path} does not set {', '.join(missing)}")
     return {**parameters, **SIMULATION_ONLY_PARAMETERS}
 
 

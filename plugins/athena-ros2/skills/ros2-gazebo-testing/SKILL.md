@@ -15,7 +15,7 @@ Use the [agreed scenario](../athena-planning/SKILL.md) and [delivered ROS code](
 
 For AAA, run the complete physical scenario with `drone_model="dev_drone"` and the selected Dev SDF. Match the room, fixtures, clearance limits, start pose, route, mode handoffs, parameters, and shared criteria. The AAA pass must [replay the committed Atlas scenario](../ros2-aaa-testing/SKILL.md#simulate-the-scenario) with `atlas_bringup.simulate_scenario`, so the same scenario code flies the pilot inputs, mode handoffs, feature checks, touchdown, and disarm, including after a planned failsafe. Commit and publish the Atlas scenario files first. Pass the shared `application_launch`, `aaa_scenario_id`, and the clean Git checkout root as `source_repository_path` (`/home/ws` for a checkout at the workspace root, or `/home/ws/src/<feature-repository>`). Athena builds the committed Atlas scenario and checks that the installed supervisor and child start and that the Offboard topics have zero publishers while SITL is disarmed. It runs this check and starts the simulated Vicon relay and AAA's pinned `px4_ros_bridge`, through which PX4 navigates on it as it does at AAA, before `test_argv`. Keep extra worlds, obstacles, or faults in separate simulations.
 
-The AAA fence, simulated Vicon, and Vicon-only PX4 estimator apply only to runs with `aaa_scenario_id`. When the plan has no AAA test, use the world, localization (GNSS included), and flight area the task needs; `sim_bringup`'s `FlightSession` applies no AAA fence.
+The AAA fence, simulated Vicon, and Vicon-only PX4 estimator apply only to runs with `aaa_scenario_id`. When the plan has no AAA test, use the world, localization (GNSS included), and flight area the task needs; `FlightPolicy.open()` applies no fence, ceiling or speed limit.
 
 ## Inputs
 
@@ -51,7 +51,7 @@ Record measured feature behavior and link the result for each agreed criterion i
 
 ## Simulation flight control
 
-For test-owned piloting, use `sim_bringup.flight.FlightSession` as a context manager with a test-owned ROS node. For an application that takes Offboard when the pilot switches modes, let the session pilot in Position and hand over with `offboard_handover()`. Read the [FlightSession reference](references/flight-session.md) for frames, travel, holds, shapes, landing, Offboard loss, and handoff timing before writing the test.
+For test-owned piloting, use `atlas_bringup.flight.FlightSession` with `policy=FlightPolicy.open()` as a context manager with a test-owned ROS node; the session spins the node itself, so use `flight.wait_for()` instead of `rclpy.spin_once`. The runner routes the application's PX4 control topics through the session's feature guard, so keep a session open while the application flies and hand the flight over with `feature_phase()`, on the ground for an app that arms itself or in a Position hover for an app that waits for a pilot. Read the [FlightSession reference](references/flight-session.md) for frames, takeoff methods, travel, holds, shapes, landing, Offboard loss, and feature phases before writing the test.
 
 ## Evidence
 

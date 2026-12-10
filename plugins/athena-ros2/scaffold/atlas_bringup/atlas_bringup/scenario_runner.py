@@ -51,7 +51,6 @@ from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
 
 from .config import (
-    BATTERY_MIN_PERCENT,
     BRIDGE_URL,
     DASHBOARD_POSE_TOPIC_DEFAULT,
     DASHBOARD_PROGRESS_TOPIC,
@@ -59,6 +58,7 @@ from .config import (
     DEFAULT_FENCE_PROFILE,
     EMERGENCY_LAND_CONFIRM_TIMEOUT_SECONDS,
     FENCE_CONFIG_NAME,
+    PX4_ARM_BATTERY_MIN_PERCENT,
     PX4_FAILSAFE_STALE_SECONDS,
     PX4_STALE_SECONDS,
     RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
@@ -97,7 +97,10 @@ class BatteryChangeRequired(RuntimeError):
         self.percent = percent
         self.checked_at = utc_timestamp()
         shown = int(percent * 10) / 10
-        super().__init__(f"PX4 battery is below 15% ({shown:.1f}%).")
+        super().__init__(
+            f"PX4 refuses to arm: battery {shown:.1f}% is below its "
+            f"{PX4_ARM_BATTERY_MIN_PERCENT:.0f}% arming minimum."
+        )
 
 
 class FlightSupervisor(Node):
@@ -504,10 +507,25 @@ def _recover_ros_component(
     return f"Restarted the stalled {component} once. Check occlusion or connection if data remain invalid."
 
 
-def _check_prearm(node: FlightSupervisor, child: subprocess.Popen[str]) -> None:
+def _battery_refusal(node: FlightSupervisor) -> None:
+    """Explain PX4's arming refusal as a battery change when the battery caused it.
+
+    PX4 decides (COM_ARM_BAT_MIN). Atlas only names the cause once PX4 has
+    refused, so the operator is asked to change the battery instead of retrying.
+    """
+
     percent = node.monitor.battery_percent()
-    if percent is not None and percent < BATTERY_MIN_PERCENT and _landing_confirmed(node):
+    if (
+        percent is not None
+        and percent < PX4_ARM_BATTERY_MIN_PERCENT
+        and node.monitor.prearm_issue()
+        and _landing_confirmed(node)
+    ):
         raise BatteryChangeRequired(percent)
+
+
+def _check_prearm(node: FlightSupervisor, child: subprocess.Popen[str]) -> None:
+    _battery_refusal(node)
     if child.poll() is not None:
         raise RuntimeError("Atlas joystick child exited before arming; inspect scenario-child.log")
 
@@ -1017,6 +1035,9 @@ def _watch_flight(
     budgets = {step["step_id"]: step["time_budget_seconds"] for step in scenario["steps"]}
     airborne_seen = False
     touchdown_confirmed = False
+    # Every arm after a touchdown needs an operator decision (D15). The child
+    # records it as a "rearm_confirmed" event before it sends the arm command.
+    rearm_confirmed = False
     while process.poll() is None:
         now = time.monotonic()
         landed = node.monitor.landed
@@ -1040,7 +1061,9 @@ def _watch_flight(
                     except ValueError:
                         continue
                     step_id = event.get("step_id")
-                    if event.get("kind") == "step_started" and step_id in budgets:
+                    if event.get("kind") == "rearm_confirmed" and touchdown_confirmed:
+                        rearm_confirmed = True
+                    elif event.get("kind") == "step_started" and step_id in budgets:
                         active = step_id, now
                         reporter.start_step(step_id)
                     elif (
@@ -1054,6 +1077,11 @@ def _watch_flight(
                         )
                         active = None
                 offset = stream.tell()
+        if touchdown_confirmed and node.armed():
+            if not rearm_confirmed:
+                return "PX4 re-armed without operator confirmation"
+            # A confirmed re-arm starts a new flight: watch it like the first.
+            airborne_seen = touchdown_confirmed = rearm_confirmed = False
         if _speed_guard_enabled(node.monitor, airborne_seen, touchdown_confirmed) and (
             fault := _speed_guard_fault(node.monitor, now)
         ):
@@ -1148,7 +1176,7 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
                 _write_json(artifact_dir / "preflight.json", result["preflight"])
                 _check_prearm(node, child)
                 battery_percent = node.monitor.battery_percent()
-                if battery_percent is None or battery_percent < BATTERY_MIN_PERCENT or node.monitor.prearm_issue():
+                if battery_percent is None or node.monitor.prearm_issue():
                     nonce = request_confirmation()
                     continue
                 arm_requested_at = time.monotonic()
@@ -1183,6 +1211,7 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
                 if not _landing_confirmed(node):
                     _land_and_wait(node, reporter, "Arm status uncertain after SH timeout", artifact_dir, child)
                     raise RuntimeError("Arm status was uncertain after the SH timeout")
+                _battery_refusal(node)
                 nonce = request_confirmation()
             reporter.start_scenario(args.scenario_id)
             (artifact_dir / "start.flag").touch()

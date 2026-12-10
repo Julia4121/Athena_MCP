@@ -81,15 +81,16 @@ def development_tool(function):
 
 
 def dev_exec_environment() -> dict[str, str]:
-    """ROS environment with the bundled sim_bringup helpers importable.
+    """ROS environment with the bundled sim_bringup helpers and Atlas's FlightSession importable.
 
-    The path is appended before the shell sources ROS and the workspace, so a
-    sim_bringup built in the workspace still takes precedence.
+    The paths are appended before the shell sources ROS and the workspace, so
+    packages built in the workspace still take precedence.
     """
 
     environment = ros_runtime_environment(CONTAINER_WORKSPACE)
+    atlas = BUNDLED_SCAFFOLD.parent / "atlas_bringup"
     environment["PYTHONPATH"] = os.pathsep.join(
-        part for part in (environment.get("PYTHONPATH", ""), str(BUNDLED_SCAFFOLD)) if part
+        part for part in (environment.get("PYTHONPATH", ""), str(BUNDLED_SCAFFOLD), str(atlas)) if part
     )
     return environment
 
@@ -103,7 +104,7 @@ def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600,
     """Run a bash command in the session's ROS 2 Jazzy container.
 
     The workspace is mounted at /home/ws. ROS and, once built, the workspace's
-    install/setup.bash are already sourced, and sim_bringup is importable. The
+    install/setup.bash are already sourced, and sim_bringup and atlas_bringup are importable. The
     full output goes to log_path under /home/ws/agent/athena/commands;
     output_tail holds its last 32 KB. After timeout_seconds (1 to 3600) the
     command's process group is stopped and timed_out is true. Pass the Codex

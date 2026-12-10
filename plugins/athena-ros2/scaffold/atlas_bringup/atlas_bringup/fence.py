@@ -10,8 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-# Keep every Atlas flight target this far inside the saved fence.
-FENCE_MARGIN_M = 0.5
+# Planning tolerance: every planned target, region and feature setpoint stays
+# this far inside the saved fence. PX4's own geofence is never shrunk; this
+# only keeps normal tracking error from triggering its failsafe. Horizontal only.
+FENCE_TOLERANCE_M = 0.3
 PLATFORM_AAA_SCRIPTS = Path("/opt/drone_platform/scripts/aaa_launching")
 # Vicon yaw at each fence's Home: +X for original, +Y along the alternative polygon's long side.
 TAKEOFF_YAW_DEG = {"original": 0.0, "alternative": 90.0}
@@ -27,6 +29,29 @@ def _metres_per_degree(latitude: float) -> tuple[float, float]:
     meridian = major * (1 - eccentricity2) / (1 - eccentricity2 * sine2) ** 1.5
     prime = major / math.sqrt(1 - eccentricity2 * sine2)
     return math.pi * meridian / 180, math.pi * prime * math.cos(radians) / 180
+
+
+def polygon_clearance(vertices: Sequence[tuple[float, float]], north_m: float, east_m: float) -> float:
+    """Distance to the nearest polygon edge: positive inside, negative outside."""
+
+    inside = False
+    nearest = math.inf
+    count = len(vertices)
+    for index, (a_north, a_east) in enumerate(vertices):
+        b_north, b_east = vertices[(index + 1) % count]
+        d_north, d_east = b_north - a_north, b_east - a_east
+        length2 = d_north * d_north + d_east * d_east
+        fraction = 0.0 if length2 == 0 else max(0.0, min(1.0, (
+            (north_m - a_north) * d_north + (east_m - a_east) * d_east
+        ) / length2))
+        nearest = min(nearest, math.hypot(
+            north_m - (a_north + fraction * d_north), east_m - (a_east + fraction * d_east)
+        ))
+        if (a_east > east_m) != (b_east > east_m) and north_m < (
+            a_north + (east_m - a_east) * d_north / d_east
+        ):
+            inside = not inside
+    return nearest if inside else -nearest
 
 
 @dataclass(frozen=True)
@@ -70,26 +95,9 @@ class FenceArea:
     def clearance_m(self, north_m: float, east_m: float) -> float:
         """Distance to the nearest fence edge: positive inside, negative outside."""
 
-        inside = False
-        nearest = math.inf
-        count = len(self.vertices)
-        for index, (a_north, a_east) in enumerate(self.vertices):
-            b_north, b_east = self.vertices[(index + 1) % count]
-            d_north, d_east = b_north - a_north, b_east - a_east
-            length2 = d_north * d_north + d_east * d_east
-            fraction = 0.0 if length2 == 0 else max(0.0, min(1.0, (
-                (north_m - a_north) * d_north + (east_m - a_east) * d_east
-            ) / length2))
-            nearest = min(nearest, math.hypot(
-                north_m - (a_north + fraction * d_north), east_m - (a_east + fraction * d_east)
-            ))
-            if (a_east > east_m) != (b_east > east_m) and north_m < (
-                a_north + (east_m - a_east) * d_north / d_east
-            ):
-                inside = not inside
-        return nearest if inside else -nearest
+        return polygon_clearance(self.vertices, north_m, east_m)
 
-    def target_issue(self, north_m: float, east_m: float, clearance_m: float = FENCE_MARGIN_M) -> str | None:
+    def target_issue(self, north_m: float, east_m: float, clearance_m: float = FENCE_TOLERANCE_M) -> str | None:
         clearance = self.clearance_m(north_m, east_m)
         if clearance >= clearance_m:
             return None

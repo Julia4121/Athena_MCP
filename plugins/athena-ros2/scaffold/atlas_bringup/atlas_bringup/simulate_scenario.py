@@ -8,6 +8,7 @@ A complete replay writes the scenario pass that AAA preparation requires.
 """
 
 import argparse
+import ast
 import contextlib
 import json
 import math
@@ -25,7 +26,7 @@ from .config import (
     FENCE_PROFILES,
     isolated_simulation_directory,
 )
-from .fence import FenceArea, platform_fence_config
+from .fence import PLATFORM_AAA_SCRIPTS, FenceArea, platform_fence_config
 from .px4_topics import px4_topic_for_message
 from .scenario_context import ScenarioContext
 from .scenario_plan import (
@@ -76,6 +77,26 @@ def _vicon_ground(context: ScenarioContext) -> tuple[float, float, float]:
     return ground
 
 
+def platform_return_altitudes(scripts: Path = PLATFORM_AAA_SCRIPTS) -> tuple[float, float] | None:
+    """RTL_RETURN_ALT and RTL_DESCEND_ALT as the AAA launcher sets them; the replay applies the same values."""
+
+    path = scripts / "prepare_px4_vicon_room.py"
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+    except OSError:
+        return None
+    values: dict[str, float] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call) and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Constant) and node.args[0].value in {"RTL_RETURN_ALT", "RTL_DESCEND_ALT"}
+        ):
+            values[node.args[0].value] = float(ast.literal_eval(node.args[1]))
+    if len(values) != 2:
+        return None
+    return values["RTL_RETURN_ALT"], values["RTL_DESCEND_ALT"]
+
+
 def run_simulated_scenario(manifest: Path, directory: Path, profile: str) -> None:
     scenarios = json.loads(manifest.read_text(encoding="utf-8"))["scenarios"]
     if len(scenarios) != 1:
@@ -110,10 +131,13 @@ def run_simulated_scenario(manifest: Path, directory: Path, profile: str) -> Non
             if issue := publisher_issue(context.node, scenario.get("feature_node")):
                 raise RuntimeError(issue)
 
-        ground, home = flight.arm_in_position(before_arming=only_atlas_publishes)
+        armed = flight.arm("position", before_arming=only_atlas_publishes)
         # As at AAA, monitored flight health starts for portable or opted-in custom scenarios.
         if portable or scenario.get("monitor_flight_health") is True:
-            flight.start((ground.x, ground.y, ground.z), home.alt, vicon_ground_up_m=vicon_ground[2], fence=fence)
+            flight.start(
+                armed["ground_ned"], armed["home_alt_amsl_m"], vicon_ground_up_m=vicon_ground[2], fence=fence,
+                rtl_altitudes_m=platform_return_altitudes(),
+            )
             (directory / "flight_health_ready.flag").touch()
         context.start()
         # The AAA runner lands after the child, whether or not it passed.

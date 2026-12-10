@@ -16,5 +16,7 @@
   <exec_depend>px4_msgs</exec_depend>
   <exec_depend>rosgraph_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
+  <!-- FlightSession and the feature guard live in atlas_bringup. -->
+  <exec_depend>atlas_bringup</exec_depend>
   <export><build_type>ament_python</build_type></export>
 </package>

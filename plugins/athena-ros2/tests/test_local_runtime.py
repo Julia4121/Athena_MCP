@@ -57,5 +57,7 @@ def test_tool_errors_reach_the_agent_with_their_message(monkeypatch):
 def test_dev_exec_can_import_bundled_sim_bringup(monkeypatch):
     monkeypatch.setenv("PYTHONPATH", "/home/ws/extra")
     environment = server.dev_exec_environment()
-    assert environment["PYTHONPATH"].split(server.os.pathsep) == ["/home/ws/extra", str(server.BUNDLED_SCAFFOLD)]
+    assert environment["PYTHONPATH"].split(server.os.pathsep) == [
+        "/home/ws/extra", str(server.BUNDLED_SCAFFOLD), str(server.BUNDLED_SCAFFOLD.parent / "atlas_bringup"),
+    ]
     assert (server.BUNDLED_SCAFFOLD / "sim_bringup" / "checks.py").is_file()

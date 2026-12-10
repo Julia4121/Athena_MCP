@@ -1253,7 +1253,7 @@ class SavedFenceTests(unittest.TestCase):
         self.settings = aaa.Settings(platform_root(), Path("/unused"), Path("/unused"))
 
     def test_alternative_fence_rejects_a_waypoint_past_its_east_edge(self) -> None:
-        clearance = aaa.FENCE_MARGIN_M + aaa.ORIGIN_HORIZONTAL_TOLERANCE_M
+        clearance = aaa.FENCE_TOLERANCE_M + aaa.ORIGIN_HORIZONTAL_TOLERANCE_M
         fence = aaa._fence_configuration(self.settings, "alternative")
         self.assertEqual(fence["profile"], "alternative")
         self.assertAlmostEqual(aaa.takeoff_heading_rad(fence), 0.0)
@@ -1274,8 +1274,8 @@ class SavedFenceTests(unittest.TestCase):
         self.assertAlmostEqual(aaa._heading_drift_m({"forward_m": 3.0, "right_m": 0.0}), 0.523, places=3)
         self.assertEqual(aaa._heading_drift_m({"north_m": 3.0, "east_m": 0.0}), 0.0)
         fence = aaa._fence_configuration(self.settings, "alternative")
-        base = aaa.FENCE_MARGIN_M + aaa.ORIGIN_HORIZONTAL_TOLERANCE_M
-        # 2.2 m forward is 0.8 m inside the north edge: enough for 0.65 m, not for 0.65 m plus 0.38 m of yaw drift.
+        base = aaa.FENCE_TOLERANCE_M + aaa.ORIGIN_HORIZONTAL_TOLERANCE_M
+        # 2.2 m forward is 0.8 m inside the north edge: enough for 0.45 m, not for 0.45 m plus 0.38 m of yaw drift.
         waypoint = {"forward_m": 2.2, "right_m": 0.0}
         aaa.check_targets(fence, [(*aaa.waypoint_north_east(waypoint, 0.0), base)])
         with self.assertRaisesRegex(ValueError, "alternative AAA fence"):
