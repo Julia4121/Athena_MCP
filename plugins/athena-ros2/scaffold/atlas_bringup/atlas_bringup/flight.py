@@ -2106,7 +2106,7 @@ class FlightSession:
 
         The phase ends successfully when the feature publishes ``done``
         (Atlas takes back control in ``return_mode``) or ``land_request``
-        (Atlas lands) on ``/atlas/feature/request``, when the feature lands
+        (Atlas lands) on ``/atlas/feature/request`` (optional, test-only), when the feature lands
         and PX4 disarms, when ``duration_seconds`` of PX4 time pass, or when
         ``until(position, status)`` is true. ``on_sample`` gets every fresh
         local position. A refused message, a limit, a stream loss, a PX4
@@ -2323,8 +2323,8 @@ class FlightSession:
             f"Within {waited:.0f} s the feature neither streamed OffboardControlMode for "
             f"{FEATURE_PRIMING_SECONDS:g} s ({len(recent)} messages over {span:.1f} s, "
             f"{publishers} publisher(s) on /atlas/feature/offboard_control_mode) nor sent a flight command. "
-            "Check the feature's own readiness conditions in its log and that its launch remaps "
-            f"/fmu/in/* to /atlas/feature/*; {self._state()}"
+            "Check the feature's own readiness conditions in its log and that Athena started it "
+            f"through its feature_application wrapper, which remaps /fmu/in/* to /atlas/feature/*; {self._state()}"
         )
         error.diagnostic_snapshot = {
             "offboard_priming": {

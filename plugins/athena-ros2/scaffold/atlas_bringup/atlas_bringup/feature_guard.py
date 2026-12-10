@@ -1,7 +1,9 @@
 """The only path from a feature to PX4: forward everything unless it is harmful.
 
-A feature's launch remaps every ``/fmu/in/*`` topic it publishes to
-``/atlas/feature/*``. The guard, which runs inside Atlas's flight session,
+During a test, Athena launches the feature through
+``sim_bringup/launch/feature_application.launch.py``, which remaps every
+``/fmu/in/*`` topic the feature publishes to ``/atlas/feature/*``; the feature's
+own code and launch files stay ordinary PX4 code. The guard, which runs inside Atlas's flight session,
 looks at each message and forwards it to PX4 unless the result would be
 harmful. Each topic and each ``VehicleCommand`` ID has a fixed rule here. A
 rule returns *forward*, *drop* (normal traffic that has no effect right now,
@@ -112,7 +114,7 @@ def feature_topic(name: str) -> str:
 
 
 def feature_remaps(names: Sequence[str] | None = None) -> list[tuple[str, str]]:
-    """(PX4 topic, feature topic) pairs a feature's launch must remap."""
+    """(PX4 topic, feature topic) pairs Athena's test launch remaps."""
 
     return [(px4_topic(name), feature_topic(name)) for name in (names or FEATURE_TOPICS)]
 
@@ -124,6 +126,12 @@ def feature_remap_arguments(names: Sequence[str] | None = None) -> list[str]:
     for source, target in feature_remaps(names):
         arguments += ["-r", f"{source}:={target}"]
     return arguments
+
+
+def feature_topics_argument(names: Sequence[str] | None = None) -> str:
+    """The ``feature_topics`` argument of Athena's feature application launch."""
+
+    return "feature_topics:=" + ",".join(names or FEATURE_TOPICS)
 
 
 @dataclass(frozen=True)

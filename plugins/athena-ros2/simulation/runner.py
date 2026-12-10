@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from atlas_stage import atlas_build_args, stage_atlas
 from processes import stop_group, stop_groups, tail
+from scaffold.atlas_bringup.atlas_bringup.feature_guard import SIMULATION_FEATURE_TOPICS, feature_topics_argument
 from simulation import config
 from simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
 from simulation.evidence import (
@@ -909,19 +910,17 @@ def _start_vicon_relay(run: _Run) -> None:
 def _start_application(run: _Run, application_launch: ApplicationLaunch, aaa: bool) -> None:
     run.enter_phase("application_launch")
     arguments = [f"{key}:={value}" for key, value in application_launch.arguments.items()]
-    if aaa:
-        # An AAA replay runs the application launch as AAA does: it remaps its
-        # own /fmu/in/* topics, and the publisher check proves it.
-        command = ["ros2", "launch", application_launch.package, application_launch.file, *arguments]
-    else:
-        # Simulation-only tests route the app's PX4 control inputs through the
-        # test's FlightSession, so app authors write ordinary PX4 code.
-        command = [
-            "ros2", "launch", "sim_bringup", "feature_application.launch.py",
-            f"application_package:={application_launch.package}",
-            f"application_launch_file:={application_launch.file}",
-            *arguments,
-        ]
+    # The runner, not the app, routes the app's /fmu/in/* topics to the test's
+    # FlightSession, so the app keeps ordinary PX4 code. An AAA replay remaps
+    # every PX4 input as the Pi launch does; a simulation-only test leaves the
+    # simulated sensor and estimator inputs on PX4.
+    command = [
+        "ros2", "launch", "sim_bringup", config.FEATURE_APPLICATION_LAUNCH.name,
+        f"application_package:={application_launch.package}",
+        f"application_launch_file:={application_launch.file}",
+        feature_topics_argument(None if aaa else SIMULATION_FEATURE_TOPICS),
+        *arguments,
+    ]
     application = run.start("application", command)
     time.sleep(1)
     if application.poll() is not None:

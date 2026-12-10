@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import base64
 import fcntl
 import hashlib
 import io
@@ -20,10 +22,12 @@ from mcp_types import ElicitResult
 
 import aaa_server
 import aaa_workflow as aaa
+from scaffold.atlas_bringup.atlas_bringup.feature_guard import FEATURE_TOPICS
 from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
     scenario_pass,
     verify_scenario_pass,
 )
+from simulation.config import FEATURE_APPLICATION_LAUNCH
 from workspace import Pin, git, platform_root
 
 
@@ -579,7 +583,8 @@ class AAAWorkflowTests(unittest.TestCase):
         result_path.write_text(json.dumps(self.runner_result))
         return 0
 
-    def test_pi_launch_passes_python_xml_and_yaml_filenames_to_ros(self) -> None:
+    def test_pi_launch_runs_the_feature_through_athena_wrapper_in_the_run_folder(self) -> None:
+        wrapper = "/home/pi/drone-platform/test-runs/run-1/feature_application.launch.py"
         for launch_file in ("demo.launch.py", "demo.launch.xml", "demo.launch.yaml"):
             with self.subTest(launch_file=launch_file), patch.object(aaa, "_ssh", return_value="123") as ssh:
                 pid, _ = aaa._start_pi_launch("run-1", "new_sensor", launch_file, ["label:=flight demo"])
@@ -587,8 +592,80 @@ class AAAWorkflowTests(unittest.TestCase):
                 remote_command = shlex.split(ssh.call_args.args[1])
                 ros_command = shlex.split(remote_command[remote_command.index("-lc") + 1])
                 self.assertEqual(ros_command[ros_command.index("exec") + 1:], [
-                    "ros2", "launch", "new_sensor", launch_file, "label:=flight demo",
+                    "ros2", "launch", wrapper,
+                    "application_package:=new_sensor", f"application_launch_file:={launch_file}",
+                    "feature_topics:=" + ",".join(FEATURE_TOPICS), "label:=flight demo",
                 ])
+                # The wrapper travels inside the command, byte for byte.
+                encoded = remote_command[remote_command.index("echo") + 1]
+                self.assertEqual(base64.b64decode(encoded), FEATURE_APPLICATION_LAUNCH.read_bytes())
+                self.assertEqual(remote_command[remote_command.index("base64") + 2], f">{wrapper}")
+
+    def test_feature_application_wrapper_imports_only_ros_launch(self) -> None:
+        tree = ast.parse(FEATURE_APPLICATION_LAUNCH.read_text(encoding="utf-8"))
+        modules = {
+            (node.module if isinstance(node, ast.ImportFrom) else alias.name).split(".")[0]
+            for node in ast.walk(tree) if isinstance(node, ast.Import | ast.ImportFrom)
+            for alias in node.names
+        }
+        self.assertLessEqual(modules, {"__future__", "re", "launch", "launch_ros", "ros2launch"})
+
+    def _feature_repository(self, files: dict[str, str], name: str = "standalone") -> Path:
+        checkout = self.root / name
+        for name, text in files.items():
+            (checkout / name).parent.mkdir(parents=True, exist_ok=True)
+            (checkout / name).write_text(text)
+        git(checkout, "init", "--quiet")
+        git(checkout, "add", ".")
+        return checkout
+
+    def test_standalone_feature_check_allows_test_code_and_the_request_topic(self) -> None:
+        checkout = self._feature_repository({
+            "README.md": "Tested with sim_bringup.",
+            "pkg/package.xml": (
+                "<package><name>new_sensor</name><exec_depend>px4_msgs</exec_depend>"
+                "<test_depend>sim_bringup</test_depend></package>"
+            ),
+            "pkg/new_sensor/node.py": 'import rclpy\nREQUEST = "/atlas/feature/request"\nPX4 = "/fmu/in/trajectory_setpoint"\n',
+            "pkg/launch/demo.launch.py": "from launch_ros.actions import Node\n",
+            "pkg/test/simulation_test.py": "from sim_bringup.test_support import write_step_event\n",
+            "pkg/tests/aaa.py": "from atlas_bringup.flight import FlightSession\n",
+            "athena/aaa/hover/scenario.py": "from atlas_bringup.portable_maneuvers import hover\n",
+            "pkg/docs/notes.md": "Remap /fmu/in/* to /atlas/feature/* during tests.\n",
+            "other/package.xml": "<package><name>other</name><depend>sim_bringup</depend></package>",
+        })
+        aaa._require_standalone_feature(checkout, "new_sensor")
+        # A package at the repository root sees the scenario folder too.
+        root_package = self._feature_repository({
+            "package.xml": "<package><name>new_sensor</name></package>",
+            "athena/aaa/hover/scenario.py": "from atlas_bringup.portable_maneuvers import hover\n",
+        }, "root-package")
+        aaa._require_standalone_feature(root_package, "new_sensor")
+
+    def test_standalone_feature_check_rejects_test_only_runtime_dependencies(self) -> None:
+        cases = {
+            "python import": {"pkg/new_sensor/node.py": "from sim_bringup.test_support import ControlStream\n"},
+            "atlas import": {"pkg/new_sensor/node.py": "import atlas_bringup.feature_guard\n"},
+            "launch remap": {"pkg/launch/demo.launch.py": 'remappings=[("/fmu/in/x", "/atlas/feature/x")]\n'},
+            "feature prefix": {"pkg/new_sensor/node.py": 'PREFIX = "/atlas/feature"\n'},
+            "launch package": {"pkg/launch/demo.launch.xml": '<include file="$(find-pkg-share sim_bringup)/a.py"/>\n'},
+            "exec_depend": {"pkg/package.xml": (
+                "<package><name>new_sensor</name><exec_depend>atlas_bringup</exec_depend></package>"
+            )},
+            "depend": {"pkg/package.xml": "<package><name>new_sensor</name><depend>sim_bringup</depend></package>"},
+        }
+        for label, files in cases.items():
+            with self.subTest(label):
+                checkout = self._feature_repository(
+                    {"pkg/package.xml": "<package><name>new_sensor</name></package>"} | files, label.replace(" ", "-"),
+                )
+                with self.assertRaisesRegex(ValueError, "without Athena's test packages"):
+                    aaa._require_standalone_feature(checkout, "new_sensor")
+
+    def test_standalone_feature_check_needs_the_committed_package(self) -> None:
+        checkout = self._feature_repository({"package.xml": "<package><name>other</name></package>"})
+        with self.assertRaisesRegex(ValueError, "one committed package.xml named new_sensor"):
+            aaa._require_standalone_feature(checkout, "new_sensor")
 
     def test_pi_launch_rejects_paths_and_options_before_ssh(self) -> None:
         with patch.object(aaa, "_ssh") as ssh:

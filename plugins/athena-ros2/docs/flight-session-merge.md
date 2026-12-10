@@ -1,6 +1,6 @@
 # Plan: one FlightSession for Gazebo tests and AAA
 
-Status: implemented on `refactor/athena-flight-workflow`, not yet flown at AAA. All decisions are agreed and listed in [Decisions](#decisions); [Implementation notes](#implementation-notes) records where the code differs from the original text and what is still to verify.
+Status: implemented and merged into `main`, not yet flown at AAA. All decisions are agreed and listed in [Decisions](#decisions); [Implementation notes](#implementation-notes) records where the code differs from the original text and what is still to verify.
 
 ## Context
 
@@ -97,7 +97,7 @@ Effect on Gazebo tests: tests stop calling `rclpy.spin_once`. Their own subscrip
 
 ### Feature guard
 
-The feature's launch remaps **every** `/fmu/in/*` topic it publishes to `/atlas/feature/*`. Atlas is the only node publishing to PX4's inputs, apart from the Vicon bridge's odometry. Atlas looks at each message and forwards it unless the result would be harmful. When Athena's runner launches a feature for a Gazebo test, it adds the remaps itself, so app authors write ordinary PX4 code.
+During a test, **every** `/fmu/in/*` topic the feature publishes is remapped to `/atlas/feature/*`. Atlas is the only node publishing to PX4's inputs, apart from the Vicon bridge's odometry. Atlas looks at each message and forwards it unless the result would be harmful. Athena applies the remaps from outside the feature, in Gazebo and on the Pi, so app authors write ordinary PX4 code that runs without Athena after testing (see [Implementation notes](#implementation-notes)).
 
 Three general rules decide every message:
 
@@ -305,7 +305,9 @@ Each phase is one reviewable change with its own checks. Any phase that touches 
 
 Where the implementation differs from or adds to the text above:
 
-- **Gazebo remaps.** Simulation-only runs start the application through `sim_bringup/launch/feature_application.launch.py`, which remaps only the control, command and external-mode topics, plus the refused pilot-input topics (`SIMULATION_FEATURE_TOPICS`). Sensor and estimator inputs go straight to PX4: `Open` forwards them anyway, and remapping them would make simulated sensors depend on an open `FlightSession`. AAA and its replay remap every `/fmu/in/*` topic. Consequence for Gazebo tests: the app reaches PX4 only while the test holds a session open, and flies only inside `feature_phase()`.
+- **Athena applies the remaps; features stay standalone.** Feature launch files contain no remaps. Athena starts every feature through `sim_bringup/launch/feature_application.launch.py`, which imports only ROS 2's launch packages and remaps the `/fmu/in/*` topics named in its `feature_topics` argument (`feature_guard.feature_topics_argument()`). Simulation-only runs pass the control, command and external-mode topics, plus the refused pilot-input topics (`SIMULATION_FEATURE_TOPICS`). Sensor and estimator inputs go straight to PX4: `Open` forwards them anyway, and remapping them would make simulated sensors depend on an open `FlightSession`. The AAA replay and the Pi pass every `/fmu/in/*` topic. On the Pi, `_start_pi_launch` writes the wrapper into `~/drone-platform/test-runs/<run_id>/` and launches it by path, so neither `sim_bringup` nor `atlas_bringup` is installed there. Consequence for Gazebo tests: the app reaches PX4 only while the test holds a session open, and flies only inside `feature_phase()`.
+- **Deployment refuses test-only dependencies.** Deployment preflight scans the feature package's committed files at the deployed commit, skipping `test/`, `tests/` and Markdown or reStructuredText docs. It refuses `sim_bringup` or `atlas_bringup` in any file and as a non-test dependency in `package.xml`, and any `/atlas/feature` name except `/atlas/feature/request`.
+- **`/atlas/feature/request` is optional and test-only.** A feature may end its phase with `done` or `land_request` there. Without Atlas nobody listens, so the feature behaves the same; it can also end the phase by landing, or the scenario can use `duration_seconds` or `until`.
 - **Feature phases on the ground under `Open`.** A Gazebo app that arms and takes off by itself starts its phase disarmed on the ground. At AAA the phase starts armed, after the pilot's arm.
 - **Atlas's re-arm on hardware.** `arm()` on hardware is allowed only after `start()` and with operator confirmation; it emits the same `rearm_confirmed` event as a feature's re-arm. Whether PX4 also needs the pilot's SH arm switch for that re-arm is not verified.
 - **The guard runs for the whole session**, not only during phases, so external-mode registration and arming-check replies work. Outside a phase, setpoints are dropped and flight-state commands refused; NAV_LAND and NAV_PRECLAND are forwarded and fail Atlas's current step.
@@ -314,7 +316,7 @@ Where the implementation differs from or adds to the text above:
 - **Runner re-arm check.** After a confirmed touchdown, a PX4 re-arm without a `rearm_confirmed` event in `steps.jsonl` fails the run; a confirmed one starts a new flight for the watchdog.
 - **The sim session is removed** (phase 9); its white-box tests are replaced by `atlas_bringup/test/test_flight_session.py`, which flies the merged session against a fake PX4, and `test_feature_guard.py`.
 
-Still to verify (see [Migration](#migration)): the Gazebo suite on the merged session, which also decides the `goto` controller (Atlas's is used now); AAA example replays; Pi forwarding latency under load; supervised AAA flights. The AAA launcher now sets `RTL_RETURN_ALT` to 1.5 m and `RTL_DESCEND_ALT` to 1.0 m (previously 2.5 m, above the ceiling), so a feature's Return is forwarded; fly Return once supervised before relying on it.
+Still to verify (see [Migration](#migration)): a supervised AAA flight through the Pi wrapper launch and the new deployment check; the Gazebo suite on the merged session, which also decides the `goto` controller (Atlas's is used now); AAA example replays; Pi forwarding latency under load; supervised AAA flights. The AAA launcher now sets `RTL_RETURN_ALT` to 1.5 m and `RTL_DESCEND_ALT` to 1.0 m (previously 2.5 m, above the ceiling), so a feature's Return is forwarded; fly Return once supervised before relying on it.
 
 ## Risks
 

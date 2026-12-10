@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import runpy
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -11,9 +12,14 @@ from unittest.mock import Mock
 
 import pytest
 
+from scaffold.atlas_bringup.atlas_bringup.feature_guard import (
+    FEATURE_TOPICS,
+    SIMULATION_FEATURE_TOPICS,
+    feature_topics_argument,
+)
 from scaffold.sim_bringup.sim_bringup.startup import _sensor_bridges
 from simulation import runner
-from simulation.config import DEV_DRONE_SDF, MODEL_ROOT
+from simulation.config import DEV_DRONE_SDF, FEATURE_APPLICATION_LAUNCH, MODEL_ROOT
 
 DRONE_SDF = """<sdf version="1.6"><model name="drone"><link name="base">
 <collision name="body"><geometry><box><size>1 1 1</size></box></geometry></collision>
@@ -234,10 +240,39 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert bool(wrapped) == separate_application
     if separate_application:
         assert "application_package:=demo" in wrapped[0]
+        assert feature_topics_argument(SIMULATION_FEATURE_TOPICS) in wrapped[0]
     assert any("--packages-up-to" in command for command in commands) == separate_application
     assert source_env.call_count == (3 if separate_application else 2)
     assert validate_application.called == separate_application
     assert ("application_launch" in result["phase_seconds"]) == separate_application
+
+
+@pytest.mark.parametrize("aaa", [True, False])
+def test_application_runs_through_the_feature_wrapper(monkeypatch, aaa: bool) -> None:
+    run = Mock()
+    run.start.return_value.poll.return_value = None
+    monkeypatch.setattr(runner.time, "sleep", lambda _seconds: None)
+    launch = runner.ApplicationLaunch(package="demo", file="demo.launch.py", arguments={"speed": "1"})
+    runner._start_application(run, launch, aaa)
+    command = run.start.call_args.args[1]
+    assert command[:4] == ["ros2", "launch", "sim_bringup", "feature_application.launch.py"]
+    # An AAA replay remaps every PX4 input as the Pi does; Gazebo-only leaves sensors on PX4.
+    topics = command[6].removeprefix("feature_topics:=").split(",")
+    assert topics == list(FEATURE_TOPICS if aaa else SIMULATION_FEATURE_TOPICS)
+    assert command[4:6] == ["application_package:=demo", "application_launch_file:=demo.launch.py"]
+    assert command[7:] == ["speed:=1"]
+
+
+def test_feature_wrapper_accepts_only_topic_names() -> None:
+    wrapper = runpy.run_path(str(FEATURE_APPLICATION_LAUNCH))
+    names = wrapper["feature_topic_names"]
+    assert names("trajectory_setpoint, vehicle_command,") == ["trajectory_setpoint", "vehicle_command"]
+    for value in ("", " , ", "../x", "/fmu/in/x", "Vehicle"):
+        with pytest.raises(ValueError, match="feature_topics"):
+            names(value)
+    assert [argument.name for argument in wrapper["generate_launch_description"]().get_launch_arguments()] == [
+        "application_package", "application_launch_file", "feature_topics",
+    ]
 
 
 def test_test_command_must_be_executable(tmp_path: Path) -> None:

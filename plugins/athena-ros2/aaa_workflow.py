@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import hashlib
 import json
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from contextlib import closing, suppress
 from dataclasses import asdict, dataclass, replace
@@ -35,7 +37,7 @@ from scaffold.atlas_bringup.atlas_bringup.config import (
     PX4_ARM_BATTERY_MIN_PERCENT,
     RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
 )
-from scaffold.atlas_bringup.atlas_bringup.feature_guard import FeatureRegion
+from scaffold.atlas_bringup.atlas_bringup.feature_guard import FeatureRegion, feature_topics_argument
 from scaffold.atlas_bringup.atlas_bringup.fence import (
     FENCE_TOLERANCE_M,
     check_targets,
@@ -48,6 +50,7 @@ from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
     verify_scenario_pass,
 )
 from simulation.aaa_vision import aaa_vision_parameters
+from simulation.config import FEATURE_APPLICATION_LAUNCH
 from workspace import (
     CONTAINER_WORKSPACE,
     REPOSITORY_PATH,
@@ -165,6 +168,81 @@ def _require_pi_source(repository_path: str, sha: str, *, platform_sha: str | No
     if platform_sha is not None and platform != platform_sha:
         raise ValueError(f"Pi platform commit differs from the verified deployment: {platform or 'unavailable'}")
     return observed
+
+
+# Packages and topics that exist only while Athena tests a feature. The
+# deployed feature must run without them once testing is over.
+TEST_ONLY_PACKAGES = ("sim_bringup", "atlas_bringup")
+TEST_ONLY_REFERENCE = re.compile(r"\b(?:sim_bringup|atlas_bringup)\b|atlas/feature\b(?!/request\b)")
+TEST_DIRECTORIES = frozenset({"test", "tests"})
+SCENARIO_FOLDER = Path("athena")
+DOCUMENTATION_SUFFIXES = frozenset({".md", ".rst"})
+# package.xml may list the test-only packages as test_depend, never as these.
+RUNTIME_DEPENDENCY_TAGS = ("depend", "build_depend", "build_export_depend", "exec_depend", "run_depend")
+
+
+def _feature_package_files(checkout: Path, package: str) -> tuple[Path, list[str]]:
+    """The package folder of ``package`` in ``checkout`` and its committed files, relative to it."""
+
+    tracked = git(checkout, "ls-files", "-z").split("\0")
+    roots = []
+    for name in tracked:
+        if Path(name).name != "package.xml":
+            continue
+        try:
+            if ET.parse(checkout / name).getroot().findtext("name", "").strip() == package:
+                roots.append(Path(name).parent)
+        except ET.ParseError:
+            continue
+    if len(roots) != 1:
+        raise ValueError(f"Expected one committed package.xml named {package} in {checkout}, found {len(roots)}")
+    root = roots[0]
+    return checkout / root, [
+        Path(name).relative_to(root).as_posix() for name in tracked
+        # athena/ holds the repository's Atlas scenarios, staged only for AAA tests.
+        if name and Path(name).is_relative_to(root) and not Path(name).is_relative_to(SCENARIO_FOLDER)
+    ]
+
+
+def _require_standalone_feature(checkout: Path, package: str) -> None:
+    """Reject a feature whose deployed files depend on Athena's test-only packages.
+
+    ``sim_bringup`` and ``atlas_bringup`` are never installed on the Pi, and
+    Athena itself routes the feature's PX4 topics to Atlas during a test. Only
+    files under ``test/`` or ``tests/``, the repository's ``athena/`` scenario
+    folder and ``test_depend`` entries may name them. Publishing ``done`` or
+    ``land_request`` on ``/atlas/feature/request`` stays allowed: without Atlas
+    nobody listens, so the feature still works on its own.
+    """
+
+    root, files = _feature_package_files(checkout, package)
+    manifest = ET.parse(root / "package.xml").getroot()
+    issues = [
+        f"package.xml <{element.tag}>{element.text.strip()}</{element.tag}>"
+        for tag in RUNTIME_DEPENDENCY_TAGS for element in manifest.iter(tag)
+        if (element.text or "").strip() in TEST_ONLY_PACKAGES
+    ]
+    for name in files:
+        if name == "package.xml":
+            continue
+        relative = Path(name)
+        if TEST_DIRECTORIES.intersection(relative.parts[:-1]) or relative.suffix in DOCUMENTATION_SUFFIXES:
+            continue
+        try:
+            text = (root / relative).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            if match := TEST_ONLY_REFERENCE.search(line):
+                issues.append(f"{name}:{number} references {match.group(0)}")
+                break
+    if issues:
+        raise ValueError(
+            f"{package} must run on the Pi without Athena's test packages. Move test code that uses "
+            f"{' or '.join(TEST_ONLY_PACKAGES)} under test/, drop those dependencies from package.xml, and "
+            "remove /atlas/feature/* remaps or topics from the launch files and code: Athena applies the "
+            "remaps during tests. Only /atlas/feature/request may stay. Found: " + "; ".join(issues[:10])
+        )
 
 
 def _require_clean_commit(checkout: Path, sha: str) -> None:
@@ -556,6 +634,7 @@ def _validate_deployment(settings: Settings, request: dict, preflight: dict | No
         _require_simulation_digest(_simulation_result_path(settings, result_path), simulation)
         launch_arguments = preflight["launch_arguments"]
     _require_clean_commit(checkout, source_sha)
+    _require_standalone_feature(checkout, package)
     # The Pi commit check follows the install.
     if repository_identity(git(checkout, "remote", "get-url", "origin")) != repository_identity(source_url):
         raise ValueError("The feature checkout origin differs from the platform pin")
@@ -1127,9 +1206,19 @@ def _start_pi_launch(run_id: str, package: str, launch_file: str, arguments: lis
         raise ValueError("pi_launch_arguments must be nonempty strings")
     remote_dir = f"/home/pi/drone-platform/test-runs/{run_id}"
     remote_log = f"{remote_dir}/{package}.log"
-    ros = f"{PI_ROS_SETUP} && exec " + shlex.join(["ros2", "launch", package, launch_file, *arguments])
+    # Athena's test wrapper, not the feature, remaps the feature's /fmu/in/*
+    # topics to Atlas's guard. It lives only in this run's folder, so the
+    # deployed feature stays ordinary PX4 code that runs without Athena.
+    wrapper = f"{remote_dir}/{FEATURE_APPLICATION_LAUNCH.name}"
+    content = base64.b64encode(FEATURE_APPLICATION_LAUNCH.read_bytes()).decode()
+    ros = f"{PI_ROS_SETUP} && exec " + shlex.join([
+        "ros2", "launch", wrapper,
+        f"application_package:={package}", f"application_launch_file:={launch_file}",
+        feature_topics_argument(), *arguments,
+    ])
     command = (
         f"mkdir -p {remote_dir} || exit; "
+        f"echo {content} | base64 -d >{wrapper} || exit; "
         f"setsid bash -lc {shlex.quote(ros)} </dev/null >{remote_log} 2>&1 & echo $!"
     )
     output = _ssh(AAA_PI, command)

@@ -8,7 +8,6 @@ def generate_launch_description() -> LaunchDescription:
             package="athena_offboard_heartbeat",
             executable="heartbeat",
             name="athena_offboard_heartbeat",
-            parameters=[{"use_sim_time": True}],
             output="screen",
         )
     ])
