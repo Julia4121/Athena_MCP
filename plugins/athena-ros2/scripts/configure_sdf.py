@@ -54,7 +54,7 @@ def main() -> int:
 
         manifest = json.load(sys.stdin)
         if not isinstance(manifest, dict):
-            raise ValueError("The configurator manifest must be a JSON object.")
+            raise ValueError("The configurator manifest must be a JSON object.")  # noqa: TRY004 - malformed input is a value error to callers
         output = args.output.expanduser().resolve() if args.output else None
         if output is not None and output.exists():
             raise FileExistsError(f"Choose a new output path. The file already exists: {output}")
@@ -65,11 +65,13 @@ def main() -> int:
             raise FileNotFoundError(f"Configurator checkout unavailable at {root}. Set ATHENA_CONFIGURATOR_ROOT.")
         sys.path.insert(0, str(root))
         if args.command == "drone":
-            from models.drone_sdf import build_drone_sdf as build, write_drone_sdf as write
+            from models.drone_sdf import build_drone_sdf as build
+            from models.drone_sdf import write_drone_sdf as write
 
             options = {}
         else:
-            from models.environment_sdf import build_environment_sdf as build, write_environment_sdf as write
+            from models.environment_sdf import build_environment_sdf as build
+            from models.environment_sdf import write_environment_sdf as write
 
             model = args.model_sdf.expanduser().resolve(strict=True) if args.model_sdf else None
             options = {"model_sdf_path": model}

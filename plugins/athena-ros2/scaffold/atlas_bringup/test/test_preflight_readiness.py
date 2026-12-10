@@ -8,10 +8,9 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from px4_msgs.msg import BatteryStatus, VehicleCommandAck, VehicleStatus
-
 from atlas_bringup import scenario_runner
 from atlas_bringup.preflight import PreflightMonitor
+from px4_msgs.msg import BatteryStatus, VehicleCommandAck, VehicleStatus
 
 
 def _pose() -> SimpleNamespace:

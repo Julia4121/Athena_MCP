@@ -8,7 +8,12 @@ import os
 import threading
 
 from geometry_msgs.msg import PoseStamped
-from px4_msgs.msg import BatteryStatus, FailsafeFlags, VehicleControlMode, VehicleLocalPosition
+from px4_msgs.msg import (
+    BatteryStatus,
+    FailsafeFlags,
+    VehicleControlMode,
+    VehicleLocalPosition,
+)
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String

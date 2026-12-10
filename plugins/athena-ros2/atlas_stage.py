@@ -21,7 +21,7 @@ def read_scenario(manifest: Path, scenario_id: str, package: str) -> dict:
     if scenario.get("feature_package") != package:
         raise ValueError("AAA scenario must identify the deployed feature_package")
     if not isinstance(document.get("recording_topics"), list) or not isinstance(scenario.get("steps"), list):
-        raise ValueError("The AAA manifest must define recording_topics and scenario steps")
+        raise ValueError("The AAA manifest must define recording_topics and scenario steps")  # noqa: TRY004 - malformed input is a value error to callers
     deadline = scenario.get("scenario_deadline_seconds")
     if type(deadline) is not int or deadline <= 0:
         raise ValueError("The AAA scenario must define a positive scenario_deadline_seconds")

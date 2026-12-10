@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
 from simulation import runner
 
 
@@ -154,8 +155,10 @@ def test_flight_fails_on_contacts_other_than_gear_on_floor(
     ]
     if test_kind == "flight":
         assert result["diagnostics"] == [
-            "Collision: contacts other than landing gear on the floor were recorded: "
-            "drone::base_link::base_link_collision with pillar_1::link::collision from 21.4 s",
+            (
+                "Collision: contacts other than landing gear on the floor were recorded: "
+                "drone::base_link::base_link_collision with pillar_1::link::collision from 21.4 s"
+            ),
         ]
     else:
         assert result["diagnostics"] == []

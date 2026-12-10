@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_bringup"))
 
-from sim_bringup.startup import LogFollower, Supervisor, logged_parameter  # noqa: E402
+from sim_bringup.startup import LogFollower, Supervisor, logged_parameter
 
 
 def test_log_follower_returns_only_new_complete_lines(tmp_path: Path) -> None:

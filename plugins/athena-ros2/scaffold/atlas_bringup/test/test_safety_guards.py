@@ -8,15 +8,38 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from geometry_msgs.msg import PoseStamped
-from px4_msgs.msg import BatteryStatus, TrajectorySetpoint, VehicleCommand, VehicleControlMode, VehicleLandDetected, VehicleLocalPosition, VehicleStatus
-
-from atlas_bringup import flight as atlas_flight, scenario_child, scenario_runner as runner
+from atlas_bringup import flight as atlas_flight
+from atlas_bringup import scenario_child
+from atlas_bringup import scenario_runner as runner
+from atlas_bringup.config import FENCE_CONFIG_NAME
 from atlas_bringup.dashboard import DashboardProgressReporter, DashboardState
 from atlas_bringup.dashboard_bridge import DashboardBridgeNode
-from atlas_bringup.flight import FeatureRegion, FlightSession, _FeatureGate, _launch_altitude_above_home, feature_setpoint_violation
+from atlas_bringup.fence import FenceArea
+from atlas_bringup.flight import (
+    FeatureRegion,
+    FlightSession,
+    _FeatureGate,
+    _launch_altitude_above_home,
+    feature_setpoint_violation,
+)
 from atlas_bringup.preflight import PreflightMonitor
-from atlas_bringup.scenario_plan import portable_digest, verify_maneuver_pass
+from atlas_bringup.scenario_plan import (
+    SCENARIO_PASS_NAME,
+    scenario_pass,
+    verify_scenario_pass,
+)
+from geometry_msgs.msg import PoseStamped
+from px4_msgs.msg import (
+    BatteryStatus,
+    TrajectorySetpoint,
+    VehicleCommand,
+    VehicleControlMode,
+    VehicleLandDetected,
+    VehicleLocalPosition,
+    VehicleStatus,
+)
+
+from .test_fence import fence_config
 
 
 def test_bag_records_configured_vicon_pose_once():
@@ -87,12 +110,25 @@ def test_portable_pass_binds_commands_and_completion():
         {"step_id": "up", "time_budget_seconds": 30, "maneuver": {"kind": "takeoff", "mode": "position", "altitude_up_m": 0.7}},
         {"step_id": "down", "time_budget_seconds": 30, "maneuver": {"kind": "land"}},
     ]}
-    evidence = {"status": "passed", "scenario_id": "takeoff_land", "maneuver_digest": portable_digest(scenario),
-                "completed_steps": ["down", "up"]}
-    verify_maneuver_pass(scenario, evidence)
+    evidence = scenario_pass(scenario, None, "original")
+    assert evidence["completed_steps"] == ["down", "up"]
+    verify_scenario_pass(scenario, None, evidence)
     scenario["steps"][0]["maneuver"]["altitude_up_m"] = 0.8
     with pytest.raises(ValueError, match="No complete simulation pass"):
-        verify_maneuver_pass(scenario, evidence)
+        verify_scenario_pass(scenario, None, evidence)
+
+
+def test_python_scenario_pass_binds_module_source():
+    scenario = {"scenario_id": "custom", "scenario_deadline_seconds": 70, "steps": [
+        {"step_id": "fly", "time_budget_seconds": 30},
+    ]}
+    source = "def run(context, scenario):\n    context.run_step('fly', lambda: None)\n"
+    evidence = scenario_pass(scenario, source, "alternative")
+    verify_scenario_pass(scenario, source + "\n", evidence)
+    with pytest.raises(ValueError, match="No complete simulation pass"):
+        verify_scenario_pass(scenario, source.replace("None", "1"), evidence)
+    with pytest.raises(ValueError, match="No complete simulation pass"):
+        verify_scenario_pass(scenario, None, evidence)
 
 
 def test_dashboard_exposes_independent_readouts():
@@ -130,9 +166,11 @@ def test_monitored_custom_child_initializes_flight_before_its_first_step(tmp_pat
     manifest.write_text(json.dumps({"scenarios": [scenario]}))
     (tmp_path / "preflight.json").write_text(json.dumps({
         "px4_local_ground_ned_m": {"x": 1, "y": 2, "z": 3},
-        "vicon_ground_m": {"z": 0.5},
+        "vicon_ground_m": {"x": 0.1, "y": 0.0, "z": 0.5},
         "px4_health": {"home_alt_amsl_m": 400},
     }))
+    fence = fence_config("original", [(-4, -4), (6, -4), (6, 4), (-4, 4)])
+    (tmp_path / FENCE_CONFIG_NAME).write_text(json.dumps(fence))
     (tmp_path / "start.flag").touch()
     (tmp_path / "release.flag").touch()
     context = Mock(result_path=tmp_path / "child_result.json")
@@ -142,14 +180,23 @@ def test_monitored_custom_child_initializes_flight_before_its_first_step(tmp_pat
         assert planned_scenario == scenario
         context.flight.start.assert_called_once_with(
             (1, 2, 3), 400, vicon_ground_up_m=0.5, stabilized_hover_thrust_mpc=None,
+            fence=FenceArea.from_config(fence, (0.1, 0.0)),
         )
 
+    module = tmp_path / "custom.py"
+    module.write_text("def run(context, scenario):\n    pass\n")
     monkeypatch.setattr(scenario_child, "ScenarioContext", lambda *_args, **_kwargs: context)
-    monkeypatch.setattr(scenario_child.importlib, "import_module", Mock(return_value=SimpleNamespace(run=run)))
+    monkeypatch.setattr(scenario_child.importlib, "import_module", Mock(
+        return_value=SimpleNamespace(run=run, __file__=str(module)),
+    ))
     monkeypatch.setattr(sys, "argv", [
         "scenario_child", "--scenario-id", "custom", "--manifest", str(manifest),
         "--artifact-dir", str(tmp_path), "--run-id", "test",
     ])
+    # The child flies only a scenario whose simulated replay passed.
+    assert scenario_child.main() == 1
+    context.flight.start.assert_not_called()
+    (tmp_path / SCENARIO_PASS_NAME).write_text(json.dumps(scenario_pass(scenario, module.read_text(), "original")))
     assert scenario_child.main() == 0
 
 
@@ -177,6 +224,74 @@ def test_native_takeoff_uses_vicon_launch_height_with_recorded_altitude_disagree
     assert _launch_altitude_above_home(400.254, 400, 0.165) == pytest.approx(0.254)
 
 
+def test_only_a_simulated_session_arms_and_only_on_fresh_landed_state(monkeypatch):
+    session = FlightSession.__new__(FlightSession)
+    session._simulation = False
+    with pytest.raises(RuntimeError, match="safety pilot arms"):
+        session.arm_in_position()
+
+    session._simulation = True
+    session.types = {"command": VehicleCommand}
+    calls = []
+    ground = SimpleNamespace(x=0.0, y=0.0, z=-0.06)
+    home = SimpleNamespace(valid_alt=True, valid_hpos=True, alt=488.0)
+    samples = {"status": SimpleNamespace(pre_flight_checks_pass=True), "home": home}
+    session._sample = lambda key, *_args: samples.get(key)
+    session.wait_manual_ready = lambda: calls.append("joystick")
+    session._command = lambda command, parameters, _deadline: calls.append((command, tuple(parameters))) or True
+    session._mode_confirmed = lambda mode: mode == "position"
+    session._require_position = lambda: ground
+    session._wait_armed = lambda _deadline: calls.append("armed")
+    clock = iter(range(1000))
+    monkeypatch.setattr(atlas_flight, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    set_position = (VehicleCommand.VEHICLE_CMD_DO_SET_MODE, (1.0, 3.0))
+
+    # Without a landed sample, PX4 is never asked to arm.
+    with pytest.raises(TimeoutError, match="PX4 landed state"):
+        session.arm_in_position(lambda: calls.append("publishers"))
+    assert calls == ["joystick", set_position, "publishers"]
+
+    calls.clear()
+    samples["landed"] = SimpleNamespace(landed=True)
+    assert session.arm_in_position(lambda: calls.append("publishers")) == (ground, home)
+    assert calls == [
+        "joystick", set_position, "publishers", (VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, (1.0,)), "armed",
+    ]
+
+
+def test_simulated_arming_gets_its_own_deadline_after_slow_prearm_waits(monkeypatch):
+    session = FlightSession.__new__(FlightSession)
+    session._simulation = True
+    session.types = {"command": VehicleCommand}
+    now = [0.0]
+    deadlines = {}
+    samples = {
+        "status": SimpleNamespace(pre_flight_checks_pass=True),
+        "landed": SimpleNamespace(landed=True),
+        "home": SimpleNamespace(valid_alt=True, valid_hpos=True, alt=488.0),
+    }
+
+    def sample(key, *_args):
+        now[0] += 6.0  # PX4 SITL is slow to report pre-arm health and landed state.
+        return samples.get(key)
+
+    session._sample = sample
+    session.wait_manual_ready = lambda: None
+    session._command = lambda command, _parameters, deadline: deadlines.setdefault(command, (deadline, now[0])) or True
+    session._mode_confirmed = lambda _mode: True
+    session._require_position = lambda: SimpleNamespace(x=0.0, y=0.0, z=-0.06)
+    session._wait_armed = lambda deadline: deadlines.setdefault("armed", (deadline, now[0]))
+    monkeypatch.setattr(atlas_flight, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=lambda _: None))
+
+    session.arm_in_position()
+    arm = VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM
+    arm_deadline, armed_at = deadlines[arm]
+    # 12 s of pre-arm waits would leave only 3 s of a shared 15 s deadline.
+    assert armed_at == 12.0
+    assert arm_deadline == armed_at + FlightSession.ARM_TIMEOUT_SECONDS
+    assert deadlines["armed"][0] == arm_deadline
+
+
 def test_dashboard_reports_vicon_yaw_from_the_position_sample():
     state = DashboardState({"frame_id": "map"})
     bridge = SimpleNamespace(dashboard_state=state)
@@ -199,3 +314,16 @@ def test_dashboard_reports_vicon_yaw_from_the_position_sample():
     telemetry = state.snapshot()["telemetry"]
     assert telemetry["position"]["x"] == pytest.approx(11.425)
     assert telemetry["yaw_deg"] is None
+
+
+def test_simulation_answers_operator_prompts_without_the_dashboard(tmp_path, monkeypatch):
+    from atlas_bringup.scenario_context import ScenarioContext
+
+    context = ScenarioContext.__new__(ScenarioContext)
+    context.simulation = True
+    context.run_id = "sim"
+    context.events_path = tmp_path / "steps.jsonl"
+    monkeypatch.setattr("atlas_bringup.scenario_context.urlopen", Mock(side_effect=AssertionError("dashboard")))
+    assert context.ask_operator("Place the target", ("PLACED", "CANCEL")) == "PLACED"
+    event = json.loads(context.events_path.read_text())
+    assert event["kind"] == "operator_prompt" and "simulation answered PLACED" in event["message"]

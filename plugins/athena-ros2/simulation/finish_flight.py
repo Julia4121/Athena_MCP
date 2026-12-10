@@ -60,9 +60,11 @@ def finish_flight(node, recover: bool) -> dict[str, bool | str]:
             evidence = state()
             if all(evidence.values()):
                 return evidence
-            if initial and status is not None and landed is not None:
-                if time.monotonic() - min(status_at, land_at) <= FRESH_SECONDS:
-                    return evidence
+            if (
+                initial and status is not None and landed is not None
+                and time.monotonic() - min(status_at, land_at) <= FRESH_SECONDS
+            ):
+                return evidence
         return state()
 
     evidence = observe(time.monotonic() + OBSERVATION_SECONDS, initial=recover)

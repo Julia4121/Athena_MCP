@@ -92,3 +92,17 @@ def test_closing_the_session_waits_for_the_active_tool(monkeypatch, tmp_path):
         done.set()
         assert job.result(timeout=5) == {}
     stop.assert_called_once()
+
+
+def test_an_aaa_replay_stages_the_vicon_bridge(monkeypatch, tmp_path):
+    runtime = development.DevelopmentContainer(workspace=tmp_path)
+    for name in ("_start", "_stop"):
+        monkeypatch.setattr(runtime, name, Mock())
+    monkeypatch.setattr(runtime, "_call_worker", lambda *_args: {})
+    monkeypatch.setattr(runtime, "_px4_msgs_cache", lambda: None)
+    stage = Mock()
+    monkeypatch.setattr(development, "stage_dependencies", stage)
+    runtime.call("run_simulation_test", {})
+    runtime.call("run_simulation_test", {"aaa_scenario_id": "hover"})
+    assert [recorded.args[2] for recorded in stage.call_args_list] == ["px4", "vicon"]
+    runtime.close()

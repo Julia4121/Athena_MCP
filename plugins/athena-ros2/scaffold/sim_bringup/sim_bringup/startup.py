@@ -195,7 +195,7 @@ class Supervisor:
             timeout=12,
         )
         (self.log_dir / "spawn.log").write_text(response.stdout + response.stderr, encoding="utf-8")
-        if response.returncode or re.search(r"\bdata\s*:\s*true\b", response.stdout, re.I) is None:
+        if response.returncode or re.search(r"\bdata\s*:\s*true\b", response.stdout, re.IGNORECASE) is None:
             raise RuntimeError("Gazebo rejected the drone spawn request; see spawn.log.")
 
     def _entity_probe(self) -> tuple[bool, str]:

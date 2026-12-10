@@ -14,7 +14,6 @@ import subprocess
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,6 +22,7 @@ from pydantic import BaseModel, Field, field_validator
 from atlas_stage import atlas_build_args, stage_atlas
 from processes import stop_group, stop_groups, tail
 from simulation import config
+from simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
 from simulation.evidence import (
     contact_topics,
     list_topics_with_status,
@@ -349,75 +349,10 @@ def _preflight(drone: Path, world: Path, timeout_seconds: int) -> None:
         )
 
 
-CODE_FINGERPRINT_FILE = "code_fingerprint.json"
-FINGERPRINT_CACHE_FILE = "fingerprint_cache.json"
-_FINGERPRINT_SKIP_PARTS = {"vendor", "__pycache__", "build", "install", "log"}
 SIMULATION_HANDOFF = (
     "Use this simulation pass as evidence and continue any remaining validation in the agreed "
     "plan, including supervised AAA when in scope."
 )
-RERUN_RULE = (
-    "Repeating the same passing ordinary flight needs rerun_after_pass_reason naming a pending simulation requirement."
-)
-
-
-def _source_files(workspace: Path):
-    """Yield the workspace's own source files: src, plus the root when it is a ROS package."""
-
-    top = workspace if (workspace / "package.xml").is_file() else workspace / "src"
-    for directory, names, files in os.walk(top):
-        current = Path(directory)
-        names[:] = [
-            name for name in names
-            if not name.startswith(".") and name not in _FINGERPRINT_SKIP_PARTS
-            and not (current == workspace and name == "agent")
-        ]
-        for name in files:
-            if not name.startswith(".") and name not in _FINGERPRINT_SKIP_PARTS:
-                yield current / name
-
-
-def _code_fingerprint(workspace: Path, test_argv: list[str] | None) -> dict[str, str]:
-    """Hash the workspace sources and the test files named in test_argv.
-
-    A file whose size and timestamps match the cache from an earlier run keeps
-    its cached hash, so an unchanged workspace is not read again.
-    """
-
-    paths = set(_source_files(workspace))
-    for argument in test_argv or []:
-        # Commands can also have arguments that are too long or otherwise invalid as file names.
-        with suppress(OSError, RuntimeError, ValueError):
-            candidate = (workspace / argument).resolve()
-            if candidate.is_relative_to(workspace) and candidate.is_file():
-                paths.add(candidate)
-    cache_path = workspace / "agent" / "athena" / "simulation" / FINGERPRINT_CACHE_FILE
-    try:
-        cache = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        cache = {}
-    if not isinstance(cache, dict):
-        cache = {}
-    fingerprint: dict[str, str] = {}
-    entries: dict[str, list] = {}
-    for path in sorted(paths):
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        name = str(path.relative_to(workspace))
-        key = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
-        cached = cache.get(name)
-        digest = cached[3] if isinstance(cached, list) and len(cached) == 4 and cached[:3] == key else _sha256(path)
-        fingerprint[name] = digest
-        entries[name] = [*key, digest]
-    if entries != cache:
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            _write_json(cache_path, entries)
-        except OSError:
-            pass  # The cache only saves time.
-    return fingerprint
 
 
 def _flight_passed(result: dict) -> bool:
@@ -427,46 +362,6 @@ def _flight_passed(result: dict) -> bool:
         and not result.get("diagnostics")
         and not (result.get("flight_completion") or {}).get("recovery_attempted")
     )
-
-
-def _matching_passing_flight(
-    run_root: Path, inputs: dict, revision: dict | None, fingerprint: dict[str, str],
-) -> Path | None:
-    for path in sorted(run_root.glob("*/result.json"), reverse=True):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if (
-                not isinstance(data, dict)
-                or data.get("inputs") != inputs or data.get("source_revision") != revision
-                or not _flight_passed(data)
-            ):
-                continue
-            previous = json.loads((path.parent / CODE_FINGERPRINT_FILE).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if previous == fingerprint:
-            return path.parent
-    return None
-
-
-class _RepeatFlightError(ValueError):
-    """The same simulation has already passed and needs an explicit repeat reason."""
-
-
-def _guard_rerun_after_pass(
-    run_root: Path, inputs: dict, revision: dict | None, fingerprint: dict[str, str], reason: str | None,
-) -> dict[str, object] | None:
-    """Require a reason only for a repeat of the same passing test."""
-
-    previous_dir = _matching_passing_flight(run_root, inputs, revision, fingerprint)
-    if previous_dir is None:
-        return None
-    if reason is None or not reason.strip():
-        raise _RepeatFlightError(
-            f"Flight run {previous_dir.name} already passed with the same source and inputs. "
-            f"{SIMULATION_HANDOFF} {RERUN_RULE}"
-        )
-    return {"previous_pass": previous_dir.name, "reason": reason.strip(), "changed_files": []}
 
 
 def _validate_px4_parameters(values: dict[str, int | float] | None) -> dict[str, int | float]:
@@ -699,11 +594,11 @@ def _require_application_in_source(source_repository_path: str, package: str) ->
     raise ValueError(f"The application package {package} is not in {source}")
 
 
-def _scaffold_digest(ros_distro: str) -> str:
+def _tree_digest(root: Path, ros_distro: str) -> str:
     digest = hashlib.sha256(ros_distro.encode() + b"\0")
-    for path in sorted(BUNDLED_SCAFFOLD.rglob("*")):
+    for path in sorted(root.rglob("*")):
         if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
-            digest.update(str(path.relative_to(BUNDLED_SCAFFOLD)).encode() + b"\0" + _sha256(path).encode())
+            digest.update(str(path.relative_to(root)).encode() + b"\0" + _sha256(path).encode())
     return digest.hexdigest()[:16]
 
 
@@ -743,7 +638,7 @@ class _Run:
 def _check_inputs(
     workspace: Path, drone_model: config.DroneModel, drone_sdf: str | None, world: Path,
     test_argv: list[str] | None, timeout_seconds: int, record_topics: list[str] | None,
-    px4_parameters: dict[str, int | float] | None, headed: bool,
+    px4_parameters: dict[str, int | float] | None, headed: bool, aaa: bool = False,
 ) -> tuple[Path, dict[str, int | float]]:
     """Reject unusable inputs before anything starts; return the drone SDF and PX4 parameters."""
 
@@ -757,7 +652,16 @@ def _check_inputs(
     drone = _resolve_drone_sdf(drone_model, drone_sdf)
     parameters = _validate_px4_parameters(px4_parameters)
     if drone_model == "dev_drone":
-        parameters = {**config.DEV_DRONE_PX4_PARAMETERS, **parameters}
+        # An AAA replay also uses AAA's Vicon-only estimator settings.
+        aaa_estimator = aaa_vision_parameters() if aaa else {}
+        if conflicts := sorted(
+            name for name, value in parameters.items() if name in aaa_estimator and value != aaa_estimator[name]
+        ):
+            raise ValueError(
+                "An AAA replay flies PX4 with AAA's Vicon-only estimator settings; px4_parameters "
+                "must not change " + ", ".join(conflicts) + "."
+            )
+        parameters = {**config.DEV_DRONE_PX4_PARAMETERS, **aaa_estimator, **parameters}
     _preflight(drone, world, timeout_seconds)
     return drone, parameters
 
@@ -791,12 +695,14 @@ def _prepare_sdfs(run: _Run, drone: Path, world: Path, disable_rendering_sensors
     return effective_drone, effective_world
 
 
-def _build_application(run: _Run, application_launch: ApplicationLaunch | None) -> dict[str, str]:
-    """Build the application and px4_msgs when present; return the sourced ROS environment."""
+def _build_application(run: _Run, application_launch: ApplicationLaunch | None, aaa: bool = False) -> dict[str, str]:
+    """Build the application, px4_msgs when present, and for AAA the Vicon bridge; return the ROS environment."""
 
     workspace = run.workspace
     base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
     packages = [application_launch.package] if application_launch else []
+    if aaa:
+        packages.append(VICON_BRIDGE_PACKAGE)
     if "px4_msgs" not in packages and any(package.findtext("name") == "px4_msgs" for _, package in ros_packages(workspace)):
         packages.append("px4_msgs")
     if packages:
@@ -831,7 +737,7 @@ def _scaffold_install(run: _Run, base_env: dict[str, str]) -> Path:
     """Build the bundled sim_bringup once per scaffold revision and reuse that install."""
 
     run.enter_phase("scaffold_build")
-    root = run.workspace / "agent" / "athena" / "sim_bringup" / _scaffold_digest(base_env.get("ROS_DISTRO", ""))
+    root = run.workspace / "agent" / "athena" / "sim_bringup" / _tree_digest(BUNDLED_SCAFFOLD, base_env.get("ROS_DISTRO", ""))
     install = root / "install"
     run.result["artifacts"]["scaffold_install"] = str(install)
     complete = root / "complete"
@@ -939,6 +845,67 @@ def _start_recording(run: _Run, drone: Path, record_topics: list[str] | None) ->
         raise RuntimeError("Contact monitor did not become ready; see contact_monitor.log.")
 
 
+SIMULATED_VICON_TOPIC = "/vicon/tas/tas"
+VICON_BRIDGE_PACKAGE = "px4_ros_bridge"
+
+
+def _vicon_bridge_revision(workspace: Path) -> str:
+    """The clean Git revision of the workspace's px4_ros_bridge source."""
+
+    sources = [manifest.parent for manifest, package in ros_packages(workspace)
+               if package.findtext("name") == VICON_BRIDGE_PACKAGE]
+    if len(sources) != 1:
+        raise RuntimeError(f"Expected one {VICON_BRIDGE_PACKAGE} source in the workspace, found {len(sources)}.")
+    revision = git(sources[0], "rev-parse", "HEAD")
+    if git(sources[0], "status", "--porcelain", "--untracked-files=all"):
+        raise RuntimeError(f"{sources[0]} must be a clean Git checkout of the pinned {VICON_BRIDGE_PACKAGE}.")
+    return revision
+
+
+def _start_vicon_relay(run: _Run) -> None:
+    """Feed the drone's Gazebo pose to Atlas and PX4 as Vicon is fed at AAA.
+
+    Atlas scenarios read it on the Vicon topic. AAA's px4_ros_bridge turns it
+    into PX4 external vision, which PX4 fuses from the AAA Vicon origin with the
+    AAA estimator settings and no GNSS.
+    """
+
+    run.enter_phase("vicon_relay")
+    revision = _vicon_bridge_revision(run.workspace)
+    share = subprocess.run(
+        ["ros2", "pkg", "prefix", "--share", VICON_BRIDGE_PACKAGE], env=run.env,
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    if share.returncode:
+        raise RuntimeError(f"{VICON_BRIDGE_PACKAGE} is not built in the workspace: {share.stderr.strip()}")
+    # As AAA's drone_in_AAA_launch starts it, on PX4's simulation clock.
+    bridge = run.start("vicon_bridge", [
+        "ros2", "run", VICON_BRIDGE_PACKAGE, "vicon-px4-bridge", "--ros-args",
+        "--params-file", str(Path(share.stdout.strip()) / "config" / "vicon.yaml"),
+        "-p", f"pose_topic:={SIMULATED_VICON_TOPIC}", "-p", "use_sim_time:=true",
+    ])
+    ready = run.run_dir / "vicon_relay_ready.flag"
+    origin = aaa_vicon_origin()
+    relay = run.start("vicon_relay", [
+        "ros2", "run", "sim_bringup", "vicon_relay", "--topic", SIMULATED_VICON_TOPIC, "--ready-file", str(ready),
+        "--ekf-origin", *(repr(value) for value in origin),
+    ])
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline and not ready.is_file() and relay.poll() is None and bridge.poll() is None:
+        time.sleep(0.25)
+    if not ready.is_file():
+        raise RuntimeError(
+            "PX4 did not estimate position, height, and yaw from the simulated Vicon; see vicon_relay.log: "
+            + tail(run.run_dir / "vicon_relay.log", 600)
+            + "\nvicon_bridge.log: " + tail(run.run_dir / "vicon_bridge.log", 600)
+        )
+    run.result["simulated_vicon"] = {
+        "topic": SIMULATED_VICON_TOPIC, "source": "gazebo_world_pose", "px4_external_vision": True,
+        "ekf_origin": list(origin),
+        "px4_bridge": {"package": VICON_BRIDGE_PACKAGE, "executable": "vicon-px4-bridge", "revision": revision},
+    }
+
+
 def _start_application(run: _Run, application_launch: ApplicationLaunch) -> None:
     run.enter_phase("application_launch")
     application = run.start("application", [
@@ -953,20 +920,32 @@ def _start_application(run: _Run, application_launch: ApplicationLaunch) -> None
 def _build_simulation_atlas(
     run: _Run, base_env: dict[str, str], revision: dict, scenario_id: str, application: ApplicationLaunch,
 ) -> tuple[Path, Path]:
+    """Stage the committed scenario and reuse the Atlas build for an identical staged package."""
+
     run.enter_phase("atlas_build")
     package, manifest = stage_atlas(
         run.run_dir, Path(revision["repository_path"]), revision["sha"], scenario_id, application.package,
     )
-    install = run.run_dir / "atlas_install"
+    # atlas_bringup is ament_python with only runtime dependencies, so its staged files fix the build.
+    root = run.workspace / "agent" / "athena" / "atlas_sim" / _tree_digest(package, base_env.get("ROS_DISTRO", ""))
+    install = root / "install"
     log = run.run_dir / "atlas_build.log"
     run.result["artifacts"]["atlas_build_log"] = str(log)
+    run.result["artifacts"]["atlas_install"] = str(install)
+    complete = root / "complete"
+    if complete.is_file():
+        log.write_text(f"Reused the Atlas build in {root}.\n", encoding="utf-8")
+        return manifest, install
+    shutil.rmtree(root, ignore_errors=True)
+    cached = shutil.copytree(package, root / "atlas_bringup")
     with log.open("wb") as output:
         build = subprocess.run(
-            atlas_build_args(str(package), str(install)), cwd=run.run_dir, env=base_env,
+            atlas_build_args(str(cached), str(install)), cwd=root, env=base_env,
             stdout=output, stderr=subprocess.STDOUT, timeout=180, check=False,
         )
     if build.returncode or not (install / "local_setup.bash").is_file():
         raise RuntimeError("Could not build the Atlas startup check; see atlas_build.log.")
+    complete.touch()
     return manifest, install
 
 
@@ -1012,7 +991,7 @@ def _run_test_command(run: _Run, test_argv: list[str], timeout_seconds: int) -> 
             result["test_exit_code"] = test_code
             run.enter_phase("test_finished")
             return
-        for name in ("bringup", "application"):
+        for name in ("bringup", "vicon_bridge", "vicon_relay", "application"):
             if name in run.processes and (code := run.processes[name].poll()) is not None:
                 raise RuntimeError(f"{name} exited while the test was running ({code}).")
         if time.monotonic() >= deadline:
@@ -1078,7 +1057,7 @@ def _finalize(run: _Run, test_kind: config.TestKind, source_repository_path: str
     if _flight_passed(result):
         result["next_step"] = (
             f"This simulated flight passed every test assertion. {SIMULATION_HANDOFF} "
-            f"Keep the verified source revision for the handoff. {RERUN_RULE}"
+            "Keep the verified source revision for the handoff."
         )
     if result["diagnostics"] or result["test_exit_code"] not in (None, 0):
         result["failure_summary"] = {
@@ -1109,7 +1088,6 @@ def run_test(
     drone_model: config.DroneModel = "x500",
     test_kind: config.TestKind = "flight",
     headed: bool = False,
-    rerun_after_pass_reason: str | None = None,
     aaa_scenario_id: str | None = None,
 ) -> dict[str, object]:
     """Return observed execution facts and artifacts, without a causal verdict."""
@@ -1142,7 +1120,7 @@ def run_test(
     try:
         drone, parameters = _check_inputs(
             workspace, drone_model, drone_sdf, world, test_argv, timeout_seconds,
-            record_topics, px4_parameters, headed,
+            record_topics, px4_parameters, headed, aaa_scenario_id is not None,
         )
         revision = result["source_revision"] = _source_revision(workspace, source_repository_path)
         if aaa_scenario_id is not None and (
@@ -1170,14 +1148,8 @@ def run_test(
         }
         if aaa_scenario_id is not None:
             result["inputs"]["aaa_scenario_id"] = aaa_scenario_id
-        fingerprint = _code_fingerprint(workspace, test_argv)
-        _write_json(run_dir / CODE_FINGERPRINT_FILE, fingerprint)
-        if test_kind == "flight":
-            rerun = _guard_rerun_after_pass(run_root, result["inputs"], revision, fingerprint, rerun_after_pass_reason)
-            if rerun is not None:
-                result["rerun_after_pass"] = rerun
         effective_drone, effective_world = _prepare_sdfs(run, drone, world, disable_rendering_sensors)
-        base_env = _build_application(run, application_launch)
+        base_env = _build_application(run, application_launch, aaa_scenario_id is not None)
         atlas = (
             _build_simulation_atlas(run, base_env, revision, aaa_scenario_id, application_launch)
             if aaa_scenario_id is not None else None
@@ -1185,15 +1157,15 @@ def run_test(
         scaffold = _scaffold_install(run, base_env)
         run.env = _run_environment(run, base_env, scaffold, drone, world)
         _start_bringup(run, effective_drone, effective_world, spawn_pose, parameters, headed)
+        if atlas is not None:
+            _start_vicon_relay(run)
+            record_topics = [*(record_topics or []), SIMULATED_VICON_TOPIC]
         _start_recording(run, effective_drone, record_topics)
         if application_launch is not None:
             _start_application(run, application_launch)
         if atlas is not None:
             _check_atlas_startup(run, *atlas, aaa_scenario_id)
         _run_test_command(run, test_argv, timeout_seconds)
-    except _RepeatFlightError as exc:
-        result["diagnostics"].append(str(exc))
-        raise ValueError(str(exc)) from None
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
         result["diagnostics"].append(f"{type(exc).__name__}: {exc}")
         if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):

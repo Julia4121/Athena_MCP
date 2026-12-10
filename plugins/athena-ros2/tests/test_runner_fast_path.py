@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+
 from scaffold.sim_bringup.sim_bringup.startup import _sensor_bridges
 from simulation import runner
 from simulation.config import DEV_DRONE_SDF, MODEL_ROOT
@@ -233,15 +234,6 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert source_env.call_count == (3 if separate_application else 2)
     assert validate_application.called == separate_application
     assert ("application_launch" in result["phase_seconds"]) == separate_application
-    if separate_application:
-        command_count, process_count = len(commands), len(started)
-        with pytest.raises(ValueError, match="already passed with the same source and inputs"):
-            runner.run_test(
-                str(workspace), str(drone) if custom_drone else None, str(world),
-                runner.SpawnPose(x_m=0, y_m=0, z_m=0), launch,
-                ["python3", "mission.py"], disable_rendering_sensors=True, **model_inputs,
-            )
-        assert (len(commands), len(started)) == (command_count, process_count)
 
 
 def test_test_command_must_be_executable(tmp_path: Path) -> None:
@@ -293,3 +285,21 @@ def test_preflight_requires_spherical_coordinates_for_simulated_sensors(tmp_path
         runner._preflight(drone, world, 10)
     assert "magnetometer" in str(error.value)
     assert ("navsat" in str(error.value)) == navsat
+
+
+def test_aaa_replay_rejects_px4_parameters_that_change_the_vicon_estimator(monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "_require_executable", lambda *_args: None)
+    monkeypatch.setattr(runner, "_resolve_drone_sdf", lambda *_args: tmp_path / "drone.sdf")
+    monkeypatch.setattr(runner, "_preflight", lambda *_args: None)
+    monkeypatch.setattr(runner, "aaa_vision_parameters", lambda: {"EKF2_EV_CTRL": 15, "EKF2_GPS_CTRL": 0})
+
+    def check(parameters, aaa=True):
+        return runner._check_inputs(
+            tmp_path, "dev_drone", None, tmp_path / "world.sdf", ["python3"], 60, None, parameters, False, aaa,
+        )[1]
+
+    with pytest.raises(ValueError, match="must not change EKF2_GPS_CTRL"):
+        check({"EKF2_GPS_CTRL": 7, "MPC_XY_VEL_MAX": 1.0})
+    # Restating the AAA value, tuning other parameters, or a non-AAA run are all allowed.
+    assert check({"EKF2_EV_CTRL": 15, "MPC_XY_VEL_MAX": 1.0})["EKF2_GPS_CTRL"] == 0
+    assert check({"EKF2_GPS_CTRL": 7}, aaa=False)["EKF2_GPS_CTRL"] == 7

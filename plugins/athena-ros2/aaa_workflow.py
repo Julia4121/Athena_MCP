@@ -27,16 +27,46 @@ from atlas_stage import read_scenario, stage_atlas
 from development_container import IMAGE, DevelopmentContainer
 from processes import stop_group, tail
 from scaffold.atlas_bringup.atlas_bringup.config import (
-    BATTERY_MIN_PERCENT, DEFAULT_FENCE_PROFILE, FENCE_CONFIG_NAME, FENCE_PROFILES,
-    ORIGIN_HORIZONTAL_TOLERANCE_M, ORIGIN_YAW_TOLERANCE_DEG, RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
+    BATTERY_MIN_PERCENT,
+    DEFAULT_FENCE_PROFILE,
+    FENCE_CONFIG_NAME,
+    FENCE_PROFILES,
+    ORIGIN_HORIZONTAL_TOLERANCE_M,
+    ORIGIN_YAW_TOLERANCE_DEG,
+    RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
 )
-from scaffold.atlas_bringup.atlas_bringup.flight import FEATURE_TRACKING_MARGIN_M, FeatureRegion
+from scaffold.atlas_bringup.atlas_bringup.fence import (
+    FENCE_MARGIN_M,
+    check_targets,
+    takeoff_heading_rad,
+)
+from scaffold.atlas_bringup.atlas_bringup.flight import (
+    FEATURE_TRACKING_MARGIN_M,
+    FeatureRegion,
+)
+from scaffold.atlas_bringup.atlas_bringup.portable_maneuvers import waypoint_north_east
 from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
-    MANEUVER_PASS_NAME, portable_digest, verify_maneuver_pass,
+    SCENARIO_PASS_NAME,
+    portable_digest,
+    verify_scenario_pass,
 )
+from simulation.aaa_vision import aaa_vision_parameters
 from workspace import (
-    CONTAINER_WORKSPACE, REPOSITORY_PATH, SHA, feature_checkout, git, git_root, is_launch_filename, manifest_pins, platform_root,
-    repository_identity, resolve_workspace, stage_dependencies, workspace_lock,
+    CONTAINER_WORKSPACE,
+    REPOSITORY_PATH,
+    SHA,
+    VICON_BRIDGE_SOURCE,
+    feature_checkout,
+    git,
+    git_root,
+    groundstation_pins,
+    is_launch_filename,
+    manifest_pins,
+    platform_root,
+    repository_identity,
+    resolve_workspace,
+    stage_dependencies,
+    workspace_lock,
 )
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
@@ -58,6 +88,8 @@ JOB_KINDS = {
     "prepare": "AAA preparation",
     "flight": "AAA flight",
 }
+SCENARIO_REPLAY_COMMAND = ("-m", "atlas_bringup.simulate_scenario")
+FENCE_MODULE = Path(__file__).resolve().parent / "scaffold/atlas_bringup/atlas_bringup/fence.py"
 REQUIRED_DEPLOYMENT_INPUTS = ("repository_path", "package_name", "source_sha", "platform_sha", "simulation_result_path")
 DEPLOYMENT_INPUTS = (
     *REQUIRED_DEPLOYMENT_INPUTS,
@@ -72,7 +104,7 @@ class Settings:
     workspace: Path
 
     @classmethod
-    def from_env(cls, project_dir: str | None = None, *, workspace: Path | None = None) -> "Settings":
+    def from_env(cls, project_dir: str | None = None, *, workspace: Path | None = None) -> Settings:
         platform = platform_root()
         atlas = Path(os.environ.get("ATHENA_ATLAS_ROOT", Path.home() / "Projects/agentic.worktrees/atlas")).expanduser().resolve()
         workspace = workspace or resolve_workspace(project_dir)
@@ -177,6 +209,20 @@ def _job_result(settings: Settings, request: dict, kind: str) -> dict:
     return job["result"]
 
 
+# Deploy results from before simulation evidence was recorded lack these keys.
+DEPLOY_RESULT_KEYS = ("simulation_result", "simulation_evidence", "pi_launch_arguments", "checkout")
+
+
+def _deploy_result(settings: Settings, request: dict) -> dict:
+    deployed = _job_result(settings, request, "deploy")
+    if missing := [key for key in DEPLOY_RESULT_KEYS if key not in deployed]:
+        raise ValueError(
+            "deploy_job_id names a deployment recorded without " + ", ".join(missing)
+            + ". Run preflight_onboard and deploy_onboard again for a current deployment."
+        )
+    return deployed
+
+
 def _simulation_result_path(settings: Settings, raw_result_path: str) -> Path:
     result_path = Path(raw_result_path)
     if result_path.is_absolute() and result_path.is_relative_to(CONTAINER_WORKSPACE):
@@ -203,7 +249,7 @@ def _verified_simulation(
     data = result_path.read_bytes()
     result = json.loads(data)
     if not isinstance(result, dict):
-        raise ValueError("Simulation result must contain a JSON object")
+        raise ValueError("Simulation result must contain a JSON object")  # noqa: TRY004 - malformed input is a value error to callers
     inputs = result.get("inputs")
     if not isinstance(inputs, dict) or inputs.get("drone_model") != "dev_drone":
         raise ValueError('AAA requires a passing Gazebo simulation with the Dev drone (drone_model="dev_drone")')
@@ -239,6 +285,9 @@ def _verified_simulation(
         raise ValueError("Simulation must record the installed launch of the deployed ROS package")
     if launch.get("package") != package:
         raise ValueError("Simulation launched a different ROS package than the requested deployment")
+    proof = _replay_proof(result_path, inputs)
+    if proof.get("status") != "passed" or proof.get("scenario_id") != scenario_id:
+        raise ValueError("The simulation did not record a passing replay of its AAA scenario")
     arguments = launch.get("arguments", {})
     if not isinstance(arguments, dict) or any(not name or not isinstance(value, str) for name, value in arguments.items()):
         raise ValueError("Simulation launch arguments must map names to strings")
@@ -249,7 +298,7 @@ def _launch_arguments(arguments: list[str]) -> dict[str, str]:
     parsed = {}
     for argument in arguments:
         if not isinstance(argument, str):
-            raise ValueError("Pi launch arguments must use unique name:=value entries")
+            raise ValueError("Pi launch arguments must use unique name:=value entries")  # noqa: TRY004 - malformed input is a value error to callers
         name, separator, value = argument.partition(":=")
         if not separator or not name or name in parsed:
             raise ValueError("Pi launch arguments must use unique name:=value entries")
@@ -363,12 +412,6 @@ def _onboard_network(platform_url: str, source_url: str) -> OnboardNetwork:
             "Verify the laptop USB hotspot profile and the Pi's platform Wi-Fi helper (aaa-deploy-network)."
         ) from exc
     return OnboardNetwork(address, vicon or "vicon", not hotspot, vicon_error)
-
-
-def onboard_preflight(settings: Settings, repository_path: str, source_sha: str) -> dict[str, object]:
-    source_url = _manifest_url(settings, repository_path, source_sha)
-    platform_url = git(settings.platform, "remote", "get-url", "origin")
-    return _network_preflight(platform_url, source_url)
 
 
 def _network_preflight(platform_url: str, source_url: str) -> dict[str, object]:
@@ -496,6 +539,7 @@ def _validate_deployment(settings: Settings, request: dict, preflight: dict | No
     if not IDENTIFIER.fullmatch(package) or not SHA.fullmatch(source_sha) or not SHA.fullmatch(platform_sha):
         raise ValueError("Invalid package name or commit SHA")
     platform_url = git(settings.platform, "remote", "get-url", "origin")
+    # Preflight records do not expire, so publication is re-checked at deployment too.
     if _published_main(settings.platform) != platform_sha:
         raise ValueError("Publish the platform main commit before Pi deployment")
     platform = _deployment_worktree(settings, platform_sha)
@@ -515,6 +559,7 @@ def _validate_deployment(settings: Settings, request: dict, preflight: dict | No
         _require_simulation_digest(_simulation_result_path(settings, result_path), simulation)
         launch_arguments = preflight["launch_arguments"]
     _require_clean_commit(checkout, source_sha)
+    # The Pi commit check follows the install.
     if repository_identity(git(checkout, "remote", "get-url", "origin")) != repository_identity(source_url):
         raise ValueError("The feature checkout origin differs from the platform pin")
     if _published_main(checkout) != source_sha:
@@ -569,15 +614,9 @@ def require_deployment_preflight(settings: Settings, preflight_id: str | None, r
 
 
 def ground_setup_evidence(request: dict) -> dict[str, bool]:
-    evidence = {
-        "props_removed_confirmed": request.get("props_removed_confirmed") is True,
-        "protected_ground_setup_confirmed": request.get("protected_ground_setup_confirmed") is True,
-    }
-    if any(evidence.values()):
-        return evidence
     if request.get("ground_setup_confirmed") is True:
         return {"ground_setup_confirmed": True}
-    raise ValueError("Obtain fresh operator confirmation of propeller removal or an AAA-approved protected ground setup.")
+    raise ValueError("Obtain fresh operator confirmation of the ground setup with confirm_ground_setup.")
 
 
 def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
@@ -655,7 +694,7 @@ def _get_json(url: str, timeout: float = 3) -> dict:
     with urlopen(url, timeout=timeout) as response:
         value = json.load(response)
     if not isinstance(value, dict):
-        raise ValueError(f"Expected JSON object from {url}")
+        raise ValueError(f"Expected JSON object from {url}")  # noqa: TRY004 - malformed input is a value error to callers
     return value
 
 
@@ -815,73 +854,64 @@ def _deployed_checkout(settings: Settings, deployed: dict) -> Path:
 
 
 def _deployment_simulation(settings: Settings, deployed: dict) -> SimulationEvidence:
-    recorded = deployed.get("simulation_evidence")
-    if recorded is None:
-        return _verified_simulation(
-            settings, _deployed_checkout(settings, deployed), deployed["source_sha"],
-            deployed["simulation_result"], package=deployed["package_name"],
-        )
-    evidence = SimulationEvidence(**recorded)
+    evidence = SimulationEvidence(**deployed["simulation_evidence"])
     _require_simulation_digest(_simulation_result_path(settings, deployed["simulation_result"]), evidence)
     return evidence
 
 
-def _deployment_launch_arguments(deployed: dict, simulation: SimulationEvidence) -> list[str]:
-    arguments = deployed.get("pi_launch_arguments")
-    if arguments is None:
-        return _planned_pi_launch(simulation, {})
-    return arguments
+def _fence_configuration(settings: Settings, profile: str) -> dict:
+    """Read the saved fence from the launcher checkout, in a fresh process for its current files."""
 
-
-def _fence_configuration(settings: Settings, profile: str, regions: Sequence[tuple[float, float, float]] = ()) -> dict:
-    # Use the launcher checkout's plan and Vicon projection so they share a source.
-    script = """\
-import json
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from aaa_common import fence_plan_path, load_room_plan, metres_per_degree, signed_fence_distance_m, vicon_xy_for_home
-
-profile = sys.argv[2]
-path = fence_plan_path(profile)
-home, vertices = load_room_plan(path)
-x, y = vicon_xy_for_home(home)
-north_scale, east_scale = metres_per_degree(home[0])
-for north, east, clearance in json.loads(sys.argv[3]):
-    latitude, longitude = home[0] + north / north_scale, home[1] + east / east_scale
-    if signed_fence_distance_m(latitude, longitude, vertices, home[0]) < clearance:
-        raise ValueError('Feature flight region and its tracking margin must fit inside the selected fence')
-print(json.dumps({
-    'profile': profile,
-    'plan': json.loads(path.read_text(encoding='utf-8')),
-    'takeoff_pose': [x, y, 90.0 if profile == 'alternative' else 0.0],
-}, allow_nan=False))
-"""
     return json.loads(_run([
-        sys.executable, "-B", "-c", script, str(settings.platform / "scripts/aaa_launching"), profile,
-        json.dumps(regions, allow_nan=False),
+        sys.executable, "-B", str(FENCE_MODULE), str(settings.platform / "scripts/aaa_launching"), profile,
     ]))
 
 
-def _maneuver_pass(scenario: dict, simulation_result: str, fence: dict) -> dict:
-    result_path = Path(simulation_result)
-    inputs = json.loads(result_path.read_text(encoding="utf-8"))["inputs"]
-    command = inputs.get("test_argv", [])
-    if command[1:3] != ["-m", "atlas_bringup.simulate_maneuvers"]:
-        raise ValueError("Portable maneuvers require the Athena shared maneuver simulation command")
-    if scenario.get("feature_node") and (inputs.get("application_launch") or {}).get("package") != scenario["feature_package"]:
-        raise ValueError("The portable maneuver simulation did not launch the deployed feature package")
-    proof_path = result_path.with_name(MANEUVER_PASS_NAME)
+def _replay_proof(result_path: Path, inputs: dict) -> dict:
+    """Return the scenario pass of a simulation that replayed the Atlas scenario."""
+
+    test_argv = inputs.get("test_argv")
+    if not isinstance(test_argv, list) or test_argv[1:3] != list(SCENARIO_REPLAY_COMMAND):
+        raise ValueError(
+            "The AAA simulation must replay the committed Atlas scenario with "
+            "python3 -m atlas_bringup.simulate_scenario"
+        )
+    proof_path = result_path.with_name(SCENARIO_PASS_NAME)
     if not proof_path.is_file():
-        raise ValueError("The simulation run did not produce a portable maneuver pass")
-    proof = json.loads(proof_path.read_text(encoding="utf-8"))
-    verify_maneuver_pass(scenario, proof)
+        raise ValueError("The simulation run did not produce an Atlas scenario pass")
+    return json.loads(proof_path.read_text(encoding="utf-8"))
+
+
+def _scenario_pass(
+    settings: Settings, scenario: dict, module_source: str | None, simulation_result: str, fence: dict,
+) -> dict:
+    result_path = Path(simulation_result)
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    inputs = result["inputs"]
+    # The replay must have flown PX4 on the simulated Vicon through AAA's bridge, with the current AAA estimator.
+    estimator = aaa_vision_parameters(settings.platform / "scripts")
+    bridge = groundstation_pins(settings.platform, (VICON_BRIDGE_SOURCE,))[VICON_BRIDGE_SOURCE]
+    used = inputs.get("px4_parameters") or {}
+    vicon = result.get("simulated_vicon") or {}
+    if (
+        not vicon.get("px4_external_vision")
+        or (vicon.get("px4_bridge") or {}).get("revision") != bridge.sha
+        or any(used.get(name) != value for name, value in estimator.items())
+    ):
+        raise ValueError(
+            "The scenario simulation did not fly PX4 on the simulated Vicon through the pinned px4_ros_bridge "
+            "with the AAA estimator settings; replay the scenario again"
+        )
+    if scenario.get("feature_node") and (inputs.get("application_launch") or {}).get("package") != scenario["feature_package"]:
+        raise ValueError("The scenario simulation did not launch the deployed feature package")
+    proof = _replay_proof(result_path, inputs)
+    verify_scenario_pass(scenario, module_source, proof)
     if proof.get("fence_profile") != fence["profile"]:
-        raise ValueError("The portable maneuver simulation used a different AAA fence profile")
+        raise ValueError("The scenario simulation used a different AAA fence profile")
     spawn = inputs.get("spawn_pose", {})
     x, y, yaw = fence["takeoff_pose"]
     if not all(isinstance(spawn.get(key), (int, float)) and math.isfinite(spawn[key]) for key in ("x_m", "y_m", "yaw_rad")):
-        raise ValueError("Portable maneuvers require a recorded Gazebo start pose")
+        raise ValueError("The scenario simulation must record a Gazebo start pose")
     yaw_error = (math.degrees(spawn["yaw_rad"]) - yaw + 180) % 360 - 180
     if math.hypot(spawn["x_m"] - x, spawn["y_m"] - y) > ORIGIN_HORIZONTAL_TOLERANCE_M or abs(yaw_error) > ORIGIN_YAW_TOLERANCE_DEG:
         raise ValueError("The Gazebo start pose does not match the selected AAA takeoff pose")
@@ -951,8 +981,6 @@ def _prepare_platform(
     )
     if code:
         raise RuntimeError(f"AAA preparation failed; inspect {log}: {tail(log)}")
-    if _fence_configuration(settings, profile) != fence:
-        raise ValueError("Platform fence changed during AAA preparation; prepare AAA again")
     if not selection_path.is_file():
         raise ValueError("AAA preparation did not report the Vicon source; update the drone_platform checkout")
     vicon = _verify_vicon_selection(settings, json.loads(selection_path.read_text(encoding="utf-8")))
@@ -1020,34 +1048,51 @@ def _prepare_atlas_install(
     return setup, build_log, install_digest, False
 
 
+def _heading_drift_m(maneuver: dict) -> float:
+    """How far a forward/right waypoint moves if launch yaw is off by the allowed tolerance."""
+
+    if maneuver.get("north_m") is not None:
+        return 0.0
+    distance = math.hypot(maneuver["forward_m"], maneuver["right_m"])
+    return 2 * distance * math.sin(math.radians(ORIGIN_YAW_TOLERANCE_DEG) / 2)
+
+
 def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> dict:
     _set_job_phase(job_dir, "staging_atlas")
     profile = request.get("fence_profile", DEFAULT_FENCE_PROFILE)
     if profile not in FENCE_PROFILES:
         raise ValueError("AAA fence_profile must be original or alternative")
     _configured_vicon(settings)
-    deployed = _job_result(settings, request, "deploy")
+    deployed = _deploy_result(settings, request)
     checkout = _deployed_checkout(settings, deployed)
     scenario_id = _require_identifier(request["scenario_id"], "scenario_id")
     simulation = _deployment_simulation(settings, deployed)
     if scenario_id != simulation.scenario_id:
         raise ValueError("AAA preparation scenario differs from the verified simulation")
-    _require_clean_commit(checkout, deployed["source_sha"])
+    # Staging reads the scenario from the deployed commit, not the working tree.
     package, manifest = stage_atlas(job_dir, checkout, deployed["source_sha"], scenario_id, deployed["package_name"])
     scenario = read_scenario(manifest, scenario_id, deployed["package_name"])
+    portable = portable_digest(scenario) is not None
+    # Check planned waypoints and feature regions against the saved fence. The
+    # flight session checks every target again from the measured launch point.
     fence = _fence_configuration(settings, profile)
-    if portable_digest(scenario) is not None:
-        regions = []
-        for step in scenario["steps"]:
-            maneuver = step["maneuver"]
-            if maneuver["kind"] == "feature_flight":
-                region = FeatureRegion.from_mapping(maneuver["region"])
-                regions.append((region.center_north_m, region.center_east_m,
-                                region.radius_m + FEATURE_TRACKING_MARGIN_M + ORIGIN_HORIZONTAL_TOLERANCE_M))
-        if regions:
-            fence = _fence_configuration(settings, profile, regions)
-        proof = _maneuver_pass(scenario, simulation.path, fence)
-        _write_json(manifest.with_name(MANEUVER_PASS_NAME), proof)
+    takeoff_heading = takeoff_heading_rad(fence)
+    regions = []
+    for step in scenario["steps"] if portable else ():
+        maneuver = step["maneuver"]
+        if maneuver["kind"] == "goto":
+            regions.append((*waypoint_north_east(maneuver, takeoff_heading),
+                            FENCE_MARGIN_M + ORIGIN_HORIZONTAL_TOLERANCE_M + _heading_drift_m(maneuver)))
+        if maneuver["kind"] == "feature_flight":
+            region = FeatureRegion.from_mapping(maneuver["region"])
+            regions.append((region.center_north_m, region.center_east_m, region.radius_m
+                            + FEATURE_TRACKING_MARGIN_M + FENCE_MARGIN_M + ORIGIN_HORIZONTAL_TOLERANCE_M))
+    check_targets(fence, regions)
+    module = package / "atlas_bringup/scenarios" / f"{scenario_id}.py"
+    module_source = None if portable else module.read_text(encoding="utf-8")
+    _write_json(
+        manifest.with_name(SCENARIO_PASS_NAME), _scenario_pass(settings, scenario, module_source, simulation.path, fence),
+    )
     _write_json(manifest.with_name(FENCE_CONFIG_NAME), fence)
     bringup_digest = _bringup_digest(package)
     with workspace_lock(settings.workspace):
@@ -1123,18 +1168,10 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     """Exercise the deployed launch on a grounded, disarmed vehicle."""
 
     ground_setup = ground_setup_evidence(request)
-    deployed = _job_result(settings, request, "deploy")
+    deployed = _deploy_result(settings, request)
     package = deployed["package_name"]
-    simulation = _deployment_simulation(settings, deployed)
-    launch_file = request.get("pi_launch_file")
-    if launch_file is None:
-        launch_file = simulation.launch_file
-    planned_arguments = _deployment_launch_arguments(deployed, simulation)
-    arguments = request.get("pi_launch_arguments")
-    if arguments is None:
-        arguments = planned_arguments
-    if launch_file != simulation.launch_file or _launch_arguments(arguments) != _launch_arguments(planned_arguments):
-        raise ValueError("Pi bench launch differs from the verified deployment launch")
+    launch_file = deployed["simulation_evidence"]["launch_file"]
+    arguments = deployed["pi_launch_arguments"]
     expected_topics = request.get("expected_topics") or []
     if not isinstance(expected_topics, list) or any(
         not isinstance(topic, str) or not topic.startswith("/") or " " in topic
@@ -1175,7 +1212,7 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
             if readiness["missing"]:
                 raise RuntimeError(f"Expected new Pi publishers were absent: {readiness['missing']}")
             raise RuntimeError(f"Pi launch readiness did not persist for {observe_seconds} seconds")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
         error = f"{type(exc).__name__}: {exc}"
     _set_job_phase(job_dir, "verifying_shutdown")
     try:
@@ -1184,12 +1221,12 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
         stopped = True
         _pi_disarmed(settings, AAA_PI)
         disarmed = True
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
         error = (error + "; " if error else "") + f"Pi cleanup or disarm failed: {exc}"
     if stopped:
         try:
             _copy_pi_log(remote_log, local_log)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
             error = (error + "; " if error else "") + f"Pi log copy failed: {exc}"
     outcome = {
         "deploy_job_id": request["deploy_job_id"],
@@ -1236,23 +1273,23 @@ def _emergency_land(settings: Settings, job_dir: Path, run_id: str, scenario_id:
 
 
 def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
-    deployed = _job_result(settings, request, "deploy")
-    checked = _job_result(settings, request, "check")
-    if checked["deploy_job_id"] != request["deploy_job_id"]:
-        raise ValueError("The Pi check belongs to another deployment")
     prepared = _job_result(settings, request, "prepare")
+    deploy_job_id = prepared["deploy_job_id"]
+    deployed = _deploy_result(settings, {"deploy_job_id": deploy_job_id})
+    checked = _job_result(settings, request, "check")
+    if checked["deploy_job_id"] != deploy_job_id:
+        raise ValueError("The Pi check belongs to another deployment than the AAA preparation")
+    if prepared.get("source_sha") != deployed["source_sha"]:
+        raise ValueError("AAA preparation belongs to a different feature revision")
     profile = prepared.get("fence_profile")
     run_id = str(prepared["run_id"])
-    scenario_id = _require_identifier(request["scenario_id"], "scenario_id")
-    if (prepared.get("scenario_id"), prepared.get("deploy_job_id"), prepared.get("source_sha")) != (
-        scenario_id, request["deploy_job_id"], deployed["source_sha"],
-    ):
-        raise ValueError("AAA preparation belongs to a different deployment, scenario, or feature revision")
+    scenario_id = prepared["scenario_id"]
     manifest = Path(prepared["manifest"])
     fence_config = manifest.with_name(FENCE_CONFIG_NAME)
     atlas_setup = Path(prepared["atlas_setup"])
     _container_path(settings, manifest)
     _container_path(settings, atlas_setup)
+    # The staged digest covers the scenario, fence, and maneuver evidence written during preparation.
     if (
         not manifest.is_file() or not fence_config.is_file() or not atlas_setup.is_file()
         or _bringup_digest(manifest.parent.parent) != prepared["bringup_digest"]
@@ -1263,36 +1300,9 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     if profile not in FENCE_PROFILES or fence != _fence_configuration(settings, profile):
         raise ValueError("Platform fence differs from the prepared fence; prepare AAA again")
     vicon = _verify_vicon_selection(settings, prepared.get("vicon"))
-    scenario = read_scenario(manifest, scenario_id, deployed["package_name"])
-    checkout = _deployed_checkout(settings, deployed)
-    _require_clean_commit(checkout, deployed["source_sha"])
     package = checked["package_name"]
     launch_file = checked["pi_launch_file"]
     launch_arguments = checked["pi_launch_arguments"]
-    if package != deployed["package_name"] or checked["source_sha"] != deployed["source_sha"]:
-        raise ValueError("The Pi check differs from the deployed package or source commit")
-    for field, checked_value in (
-        ("pi_package", package),
-        ("pi_launch_file", launch_file),
-        ("pi_launch_arguments", launch_arguments),
-    ):
-        supplied_value = request.get(field)
-        if supplied_value is not None and supplied_value != checked_value:
-            raise ValueError(f"{field} differs from the verified Pi bench check")
-    simulation = _deployment_simulation(settings, deployed)
-    if scenario_id != simulation.scenario_id or launch_file != simulation.launch_file:
-        raise ValueError("AAA flight scenario or launch file differs from the verified simulation")
-    if _launch_arguments(launch_arguments) != _launch_arguments(_deployment_launch_arguments(deployed, simulation)):
-        raise ValueError("AAA flight launch arguments differ from the verified deployment")
-    if portable_digest(scenario) is not None:
-        proof = _maneuver_pass(scenario, simulation.path, fence)
-        if json.loads(manifest.with_name(MANEUVER_PASS_NAME).read_text(encoding="utf-8")) != proof:
-            raise ValueError("The portable maneuver simulation evidence changed after preparation")
-    else:
-        _run(_docker_ros(settings, [
-            "python3", "-c",
-            "import importlib; importlib.import_module(" + repr("atlas_bringup.scenarios." + scenario_id) + ")",
-        ], atlas_setup), timeout=30)
     pi_sha = _require_pi_source(
         deployed["repository_path"], deployed["source_sha"], platform_sha=deployed.get("platform_sha"),
     )
@@ -1327,18 +1337,18 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         result = json.loads(result_path.read_text(encoding="utf-8"))
         if code and result.get("status") == "passed":
             raise RuntimeError(f"Runner exited {code} despite reporting passed; inspect {log}")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
         runner_error = f"{type(exc).__name__}: {exc}"
         try:
             result = _emergency_land(settings, job_dir, run_id, scenario_id, artifact, atlas_setup, vicon["pose_topic"])
-        except Exception as emergency_exc:
+        except Exception as emergency_exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
             runner_error += f"; emergency landing unavailable: {type(emergency_exc).__name__}: {emergency_exc}"
             result = {"status": "emergency_unconfirmed", "landing_confirmed": False}
     disarmed = False
     try:
         _pi_disarmed(settings, AAA_PI)
         disarmed = True
-    except Exception:
+    except Exception:  # noqa: BLE001, S110 - disarm then stays unconfirmed
         pass
     launch_stopped = False
     local_pi_log: str | None = None
@@ -1348,18 +1358,18 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         try:
             _stop_pi_launch(pid)
             launch_stopped = True
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
             runner_error = (runner_error + "; " if runner_error else "") + f"Pi test launch cleanup failed: {exc}"
         if launch_stopped and remote_log is not None:
             local_path = job_dir / "pi_launch.log"
             try:
                 _copy_pi_log(remote_log, local_path)
                 local_pi_log = str(local_path)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
                 pi_log_copy_error = str(exc)
     outcome = {
         "run_id": run_id,
-        "deploy_job_id": request["deploy_job_id"],
+        "deploy_job_id": deploy_job_id,
         "check_job_id": request["check_job_id"],
         "prepare_job_id": request["prepare_job_id"],
         "scenario_id": scenario_id,
@@ -1378,7 +1388,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         "dashboard_url": DASHBOARD_URL,
         "deployed_source_sha": deployed["source_sha"],
         "observed_pi_sha": pi_sha,
-        "simulation_result": simulation.path,
+        "simulation_result": deployed["simulation_result"],
     }
     _write_json(job_dir / "outcome.json", outcome)
     clean_ground_state = touchdown_confirmed and disarmed and launch_stopped and runner_error is None
@@ -1462,8 +1472,6 @@ def _flight_with_battery_recovery(settings: Settings, job_dir: Path, request: di
         _wait_for_pi_disarm(settings)
         prepared = _job_result(settings, request, "prepare")
         fence = json.loads(Path(prepared["manifest"]).with_name(FENCE_CONFIG_NAME).read_text(encoding="utf-8"))
-        if _fence_configuration(settings, prepared["fence_profile"]) != fence:
-            raise ValueError("Platform fence changed during the battery pause; prepare AAA again")
         vicon = _verify_vicon_selection(settings, prepared.get("vicon"))
         attempt_dir = job_dir / f"resume-{len(battery_changes)}"
         attempt_dir.mkdir()

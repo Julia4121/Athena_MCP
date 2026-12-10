@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
@@ -34,6 +35,7 @@ class ScenarioContext:
     ) -> None:
         self.scenario = dict(scenario)
         self.run_id = run_id
+        self.simulation = simulation
         self.artifact_dir = artifact_dir
         self.artifact_dir.mkdir(parents=True, exist_ok=True)
         self.events_path = artifact_dir / "steps.jsonl"
@@ -77,7 +79,7 @@ class ScenarioContext:
                 raise RuntimeError(issue)
             step_id = step["step_id"]
             deadline = min(self._scenario_deadline, time.monotonic() + step["time_budget_seconds"])
-            result = self.run_step(step_id, lambda: execute_maneuver(self.flight, step["maneuver"], deadline))
+            result = self.run_step(step_id, partial(execute_maneuver, self.flight, step["maneuver"], deadline))
             self.event("maneuver_result", step_id, json.dumps(result, allow_nan=False))
 
     def event(self, kind: str, step_id: str | None = None, message: str = "") -> None:
@@ -134,8 +136,14 @@ class ScenarioContext:
     def ask_operator(
         self, message: str, choices: tuple[str, ...] = ("READY", "CANCEL")
     ) -> str:
-        """Pause a planned manual step for a fresh dashboard operator response."""
+        """Pause a planned manual step for a fresh dashboard operator response.
 
+        Athena's simulation stands in for the operator and answers the first choice.
+        """
+
+        if self.simulation:
+            self.event("operator_prompt", message=f"{message} (simulation answered {choices[0]})")
+            return choices[0]
         nonce = uuid4().hex
         endpoint = DASHBOARD_UI_URL.rstrip("/") + "/api/atlas/operator-prompt"
         payload = {

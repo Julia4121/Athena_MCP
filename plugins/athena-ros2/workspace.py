@@ -46,7 +46,7 @@ def git(path: Path, *arguments: str, required: bool = True, timeout: int = 30) -
     if not path.is_dir() and not required:
         return None
     result = subprocess.run(
-        ["git", "-C", str(path), *arguments], capture_output=True, text=True, timeout=timeout,
+        ["git", "-C", str(path), *arguments], capture_output=True, text=True, timeout=timeout, check=False,
     )
     if result.returncode == 0:
         return result.stdout.strip()
@@ -119,7 +119,7 @@ def manifest_pins(platform: Path, manifests: tuple[str, ...] = MANIFESTS) -> dic
         document = yaml.safe_load((platform / "manifests" / name).read_text(encoding="utf-8"))
         entries = document.get("repositories", {}) if isinstance(document, dict) else None
         if not isinstance(entries, dict):
-            raise ValueError(f"Invalid repository list in {name}")
+            raise ValueError(f"Invalid repository list in {name}")  # noqa: TRY004 - malformed input is a value error to callers
         for raw_path, entry in entries.items():
             if not isinstance(raw_path, str) or not REPOSITORY_PATH.fullmatch(raw_path):
                 raise ValueError(f"Invalid repository path in {name}: {raw_path}")
@@ -186,15 +186,28 @@ PX4_MSGS_SOURCE = Path("src/vendor/px4_msgs")
 PX4_MSGS_TREES = (PX4_MSGS_SOURCE, Path("build/px4_msgs"), Path("install/px4_msgs"))
 
 
+# AAA's Vicon-to-PX4 bridge runs on the ground station; an AAA replay builds it at that pin.
+VICON_BRIDGE_SOURCE = Path("src/px4_ros_bridge")
+VICON_BRIDGE_SOURCES = (PX4_MSGS_SOURCE, Path("src/vendor/px4_ros_com"), VICON_BRIDGE_SOURCE)
+
+
+def groundstation_pins(platform: Path, sources: tuple[Path, ...]) -> dict[Path, Pin]:
+    pins = manifest_pins(platform, ("groundstation.repos",))
+    missing = [str(source) for source in sources if source not in pins]
+    if missing:
+        raise ValueError("groundstation.repos must pin " + ", ".join(missing))
+    return {source: pins[source] for source in sources}
+
+
 def px4_msgs_pin(platform: Path) -> Pin:
-    pin = manifest_pins(platform, ("groundstation.repos",)).get(PX4_MSGS_SOURCE)
-    if pin is None:
-        raise ValueError(f"groundstation.repos must pin {PX4_MSGS_SOURCE}")
-    return pin
+    return groundstation_pins(platform, (PX4_MSGS_SOURCE,))[PX4_MSGS_SOURCE]
 
 
 def stage_dependencies(platform: Path, workspace: Path, mode: str, discovered: list | None = None) -> None:
-    """Clone the pinned repositories that mode needs: "aaa" for every manifest, "px4" for px4_msgs.
+    """Clone the pinned repositories that mode needs.
+
+    "aaa" stages every manifest, "px4" stages px4_msgs, and "vicon" stages
+    px4_msgs with AAA's Vicon-to-PX4 bridge for an AAA replay.
 
     discovered is an earlier ros_packages(workspace) result, to avoid another scan.
     """
@@ -203,16 +216,19 @@ def stage_dependencies(platform: Path, workspace: Path, mode: str, discovered: l
         pins = manifest_pins(platform)
     elif mode == "px4":
         pins = {PX4_MSGS_SOURCE: px4_msgs_pin(platform)}
+    elif mode == "vicon":
+        pins = groundstation_pins(platform, VICON_BRIDGE_SOURCES)
     else:
         raise ValueError(f"Unknown Athena dependency mode: {mode}")
     origin = git(workspace, "remote", "get-url", "origin", required=False)
     for path, pin in pins.items():
         target = workspace / path
-        if mode == "px4" and not target.exists():
+        if mode != "aaa" and not target.exists():
+            # Use the workspace's own checkout of the package; staging checks its pin.
             packages = ros_packages(workspace) if discovered is None else discovered
-            locations = [manifest.parent for manifest, package in packages if package.findtext("name") == "px4_msgs"]
+            locations = [manifest.parent for manifest, package in packages if package.findtext("name") == path.name]
             if len(locations) > 1:
-                raise ValueError("Multiple px4_msgs packages exist in the workspace")
+                raise ValueError(f"Multiple {path.name} packages exist in the workspace")
             if locations:
                 target = locations[0]
         if (

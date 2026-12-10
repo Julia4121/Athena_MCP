@@ -10,7 +10,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from simulation import config
-from simulation.runner import _require_application_in_source, _source_revision, ros_runtime_environment
+from simulation.runner import (
+    _require_application_in_source,
+    _source_revision,
+    ros_runtime_environment,
+)
 
 
 class SourceRevisionTests(unittest.TestCase):

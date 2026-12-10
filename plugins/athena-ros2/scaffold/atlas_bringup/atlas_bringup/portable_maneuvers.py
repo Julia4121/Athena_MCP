@@ -31,7 +31,7 @@ IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 def maneuver_digest(scenario: Mapping[str, Any]) -> str:
     """Bind the ordered commands and budgets to the shared implementation."""
     digest = hashlib.sha256()
-    for name in ("portable_maneuvers.py", "flight.py"):
+    for name in ("portable_maneuvers.py", "flight.py", "fence.py"):
         digest.update(Path(__file__).with_name(name).read_bytes())
     program = {
         "scenario_id": scenario["scenario_id"],
@@ -108,17 +108,7 @@ def maneuver_diagnostics(scenario: Mapping[str, Any]) -> list[str]:
                 prefix
                 + f"Flight height must be within (0, {FlightSession.MAX_UP_M:g}] m."
             )
-        if kind == "goto":
-            coordinates = (
-                (action["north_m"], action["east_m"])
-                if action.get("north_m") is not None
-                else (action["forward_m"], action["right_m"])
-            )
-            if math.hypot(*coordinates) > FlightSession.MAX_HORIZONTAL_M:
-                errors.append(
-                    prefix
-                    + f"Waypoint exceeds {FlightSession.MAX_HORIZONTAL_M:g} m from launch."
-                )
+        # AAA preparation and the flight session check waypoints against the saved fence.
         for key in ("tolerance_m", "height_tolerance_m", "maximum_drift_m"):
             if action.get(key) is not None and not 0 < action[key] <= 0.5:
                 errors.append(prefix + f"{key} must be within (0, 0.5] m.")
@@ -165,11 +155,20 @@ def _feature_flight_issues(
     else:
         issues.extend(
             region.issues(
-                max_horizontal_m=FlightSession.MAX_HORIZONTAL_M,
+                # AAA preparation and the flight session check the region against the saved fence.
+                max_horizontal_m=None,
                 max_up_m=FlightSession.MAX_UP_M,
             )
         )
     return issues
+
+
+def waypoint_north_east(action: Mapping[str, Any], launch_heading_rad: float) -> tuple[float, float]:
+    """Launch-relative north and east of a goto waypoint."""
+
+    if action.get("north_m") is not None:
+        return action["north_m"], action["east_m"]
+    return _rotate(action["forward_m"], action["right_m"], launch_heading_rad)
 
 
 def _rotate(forward: float, right: float, yaw: float) -> tuple[float, float]:
@@ -217,11 +216,7 @@ def execute_maneuver(
             timeout_seconds=remaining(),
         )
     if kind == "goto":
-        north, east = action.get("north_m"), action.get("east_m")
-        if north is None:
-            north, east = _rotate(
-                action["forward_m"], action["right_m"], flight.launch_heading_rad
-            )
+        north, east = waypoint_north_east(action, flight.launch_heading_rad)
         pose = Pose(north, east, action["altitude_up_m"])
         return flight.goto(
             pose,

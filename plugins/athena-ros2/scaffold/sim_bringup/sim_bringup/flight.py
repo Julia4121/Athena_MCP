@@ -325,18 +325,12 @@ class FlightSession:
         self._clock.observe(message)
         if self._mode in {"position", "altitude", "stabilized"}:
             expected = getattr(self._types["status"], self._mode_states[self._mode])
-            if (
-                message.nav_state != expected
-                or message.arming_state != self._types["status"].ARMING_STATE_ARMED
-                or message.failsafe
+            armed = message.arming_state == self._types["status"].ARMING_STATE_ARMED
+            lost = message.nav_state != expected or not armed or message.failsafe
+            if lost and not (
+                self._arming_stabilized and not armed and message.nav_state == expected and not message.failsafe
             ):
-                if not (
-                    self._arming_stabilized
-                    and message.arming_state != self._types["status"].ARMING_STATE_ARMED
-                    and message.nav_state == expected
-                    and not message.failsafe
-                ):
-                    self._neutral_manual()
+                self._neutral_manual()
 
     def _on_position(self, message: Any) -> None:
         self._position = message

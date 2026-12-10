@@ -21,6 +21,12 @@ if [ -z "$px4" ]; then
   exit 1
 fi
 
+# Mount drone_platform as Athena's development container does, so tests that
+# read its saved AAA fences and estimator settings run here too.
+platform=${ATHENA_PLATFORM_ROOT:-$HOME/drone_platform}
+platform_mount=()
+[ -d "$platform" ] && platform_mount=(-v "$platform:/opt/drone_platform:ro" -e ATHENA_PLATFORM_ROOT=/opt/drone_platform)
+
 mkdir -p "$cache/test-venv" "$cache_home/uv"
 [ $# -gt 0 ] || set -- tests scaffold/atlas_bringup/test
 
@@ -29,6 +35,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   -e UV_PROJECT_ENVIRONMENT=/venv -e UV_CACHE_DIR=/uvcache -e UV_LINK_MODE=copy \
   -v "$plugin:/opt/athena_ros2_plugin:ro" \
   -v "$px4:/px4cache:ro" \
+  "${platform_mount[@]}" \
   -v "$cache/test-venv:/venv" \
   -v "$cache_home/uv:/uvcache" \
   --workdir /opt/athena_ros2_plugin \

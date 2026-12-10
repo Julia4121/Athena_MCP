@@ -1,11 +1,20 @@
-"""Validate a portable maneuver plan and its simulation evidence."""
+"""Validate an Atlas scenario plan and the simulation pass that replayed it."""
 
+import hashlib
+import json
 import re
+from pathlib import Path
 
 from .flight import FEATURE_GATE_TOPICS
 from .portable_maneuvers import maneuver_diagnostics, maneuver_digest
 
-MANEUVER_PASS_NAME = "maneuver_pass.json"
+SCENARIO_PASS_NAME = "scenario_pass.json"
+# The Atlas code that flies a scenario, in the Gazebo replay and at AAA. A pass
+# counts only for the Atlas version that will fly it.
+ATLAS_FLIGHT_CODE = (
+    "config.py", "fence.py", "flight.py", "portable_maneuvers.py", "px4_topics.py",
+    "scenario_child.py", "scenario_context.py", "scenario_plan.py", "simulate_scenario.py",
+)
 PX4_CONTROL_TOPIC = re.compile(
     r"^/fmu/in/(offboard_control_mode|trajectory_setpoint|goto_setpoint"
     r"|vehicle_command(_mode_executor)?|manual_control_input"
@@ -40,16 +49,43 @@ def portable_digest(scenario: dict) -> str | None:
     return digest
 
 
-def verify_maneuver_pass(scenario: dict, evidence: dict) -> None:
+def atlas_flight_code_digest() -> str:
+    digest = hashlib.sha256()
+    for name in ATLAS_FLIGHT_CODE:
+        digest.update(name.encode() + b"\0" + Path(__file__).with_name(name).read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def scenario_digest(scenario: dict, module_source: str | None) -> str:
+    """Identify the manifest entry, a Python scenario's module source, and the Atlas flight code."""
+
+    portable_digest(scenario)  # Reject an invalid portable plan before it can pass.
+    text = json.dumps(scenario, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    digest = hashlib.sha256(atlas_flight_code_digest().encode() + b"\0" + text.encode())
+    if module_source is not None:
+        digest.update(b"\0" + module_source.strip().encode())
+    return digest.hexdigest()
+
+
+def scenario_pass(scenario: dict, module_source: str | None, fence_profile: str) -> dict:
+    return {
+        "status": "passed", "scenario_id": scenario["scenario_id"],
+        "scenario_digest": scenario_digest(scenario, module_source),
+        "feature_node": scenario.get("feature_node"), "fence_profile": fence_profile,
+        "completed_steps": sorted(step["step_id"] for step in scenario["steps"]),
+    }
+
+
+def verify_scenario_pass(scenario: dict, module_source: str | None, evidence: dict) -> None:
     if (
         not isinstance(evidence, dict)
         or evidence.get("status") != "passed"
         or evidence.get("scenario_id") != scenario["scenario_id"]
-        or evidence.get("maneuver_digest") != portable_digest(scenario)
+        or evidence.get("scenario_digest") != scenario_digest(scenario, module_source)
         or evidence.get("feature_node") != scenario.get("feature_node")
         or evidence.get("completed_steps") != sorted(step["step_id"] for step in scenario["steps"])
     ):
-        raise ValueError("No complete simulation pass for the staged portable maneuvers")
+        raise ValueError("No complete simulation pass for the staged Atlas scenario")
 
 
 def publisher_issue(graph, feature_node: str | None) -> str | None:

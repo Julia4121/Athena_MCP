@@ -11,7 +11,7 @@ import pytest
 pytest.importorskip("rclpy.node")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_bringup"))
 
-from sim_bringup import test_support  # noqa: E402
+from sim_bringup import test_support
 
 
 def test_px4_clock_uses_fresh_telemetry_and_rejects_stale_time(monkeypatch) -> None:

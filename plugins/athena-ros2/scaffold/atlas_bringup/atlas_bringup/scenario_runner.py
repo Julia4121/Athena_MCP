@@ -41,7 +41,12 @@ from px4_msgs.msg import (
 )
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.qos import (
+    DurabilityPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+    qos_profile_sensor_data,
+)
 from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
 
@@ -1049,10 +1054,11 @@ def _watch_flight(
                         )
                         active = None
                 offset = stream.tell()
-        if _speed_guard_enabled(node.monitor, airborne_seen, touchdown_confirmed):
-            if fault := _speed_guard_fault(node.monitor, now):
-                node.speed_guard_event = fault
-                return f"Velocity safety guard: {fault['reason']}"
+        if _speed_guard_enabled(node.monitor, airborne_seen, touchdown_confirmed) and (
+            fault := _speed_guard_fault(node.monitor, now)
+        ):
+            node.speed_guard_event = fault
+            return f"Velocity safety guard: {fault['reason']}"
         if not touchdown_confirmed and health_error:
             return health_error[0]
         error = (

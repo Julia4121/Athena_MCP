@@ -131,6 +131,29 @@ def test_stages_only_px4_for_simulation_and_reuses_an_existing_path(tmp_path) ->
     assert not (workspace / "src/unused").exists()
 
 
+def test_aaa_replay_stages_the_ground_station_vicon_bridge(tmp_path) -> None:
+    platform = tmp_path / "platform"
+    pins = {}
+    for path in ("src/vendor/px4_msgs", "src/vendor/px4_ros_com", "src/px4_ros_bridge"):
+        name = Path(path).name
+        upstream = tmp_path / "upstream" / name
+        pins[path] = _pin(upstream, _commit(upstream, "package.xml", f"<package><name>{name}</name></package>"))
+    _manifest(platform, "groundstation.repos", {path: pins[path] for path in list(pins)[:2]})
+    workspace = tmp_path / "task"
+    (workspace / "src").mkdir(parents=True)
+    with pytest.raises(ValueError, match="must pin src/px4_ros_bridge"):
+        stage_dependencies(platform, workspace, "vicon")
+    _manifest(platform, "groundstation.repos", {**pins, "src/unused": _pin(tmp_path / "missing", "a" * 40)})
+    # The workspace's own checkout of a pinned package is used where it is.
+    subprocess.run(["git", "clone", "--quiet", pins["src/px4_ros_bridge"]["url"], str(workspace / "src/bridge")], check=True)
+    stage_dependencies(platform, workspace, "vicon")
+    assert [git(workspace / path, "rev-parse", "HEAD") for path in list(pins)[:2]] == [
+        pins[path]["version"] for path in list(pins)[:2]
+    ]
+    assert not (workspace / "src/px4_ros_bridge").exists()
+    assert not (workspace / "src/unused").exists()
+
+
 def test_px4_msgs_build_is_cached_and_restored_with_its_timestamps(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     platform = tmp_path / "platform"

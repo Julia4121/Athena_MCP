@@ -2,9 +2,9 @@
 
 import anyio
 import pytest
+from mcp.server.mcpserver.exceptions import ToolError
 
 import server
-from mcp.server.mcpserver.exceptions import ToolError
 
 
 def _register(monkeypatch, calls):

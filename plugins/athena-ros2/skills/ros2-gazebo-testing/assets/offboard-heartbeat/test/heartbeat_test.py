@@ -9,7 +9,6 @@ import rclpy
 from px4_msgs.msg import OffboardControlMode, VehicleStatus
 from rclpy.node import Node
 from rclpy.qos import QoSProfile
-
 from sim_bringup.test_support import px4_subscription_qos, resolve_px4_topic
 
 

@@ -75,7 +75,7 @@ def _create_private_repository(name: str, token: str) -> str:
         {"name": name, "private": True, "auto_init": False},
     )
     if not isinstance(response, dict) or not isinstance(response.get("ssh_url"), str):
-        raise RuntimeError("GitHub did not return a repository SSH URL")
+        raise RuntimeError("GitHub did not return a repository SSH URL")  # noqa: TRY004 - an unexpected GitHub response, not a caller error
     return response["ssh_url"]
 
 

@@ -15,8 +15,17 @@ from pathlib import Path
 
 from simulation.config import PLUGIN_ROOT
 from workspace import (
-    git, needs_px4, platform_root, prepare_directories, px4_msgs_cache, resolve_workspace, restore_px4_msgs,
-    ros_packages, save_px4_msgs, stage_dependencies, workspace_lock,
+    git,
+    needs_px4,
+    platform_root,
+    prepare_directories,
+    px4_msgs_cache,
+    resolve_workspace,
+    restore_px4_msgs,
+    ros_packages,
+    save_px4_msgs,
+    stage_dependencies,
+    workspace_lock,
 )
 
 IDLE_SECONDS = 300
@@ -152,7 +161,7 @@ class DevelopmentContainer:
                     raise RuntimeError(f"Docker could not start {IMAGE}. Build the Athena development image first.")
                 info = subprocess.run(
                     ["docker", "inspect", "--format", "{{.State.Running}}", self.name],
-                    capture_output=True, text=True, timeout=5,
+                    capture_output=True, text=True, timeout=5, check=False,
                 )
                 if info.returncode == 0 and info.stdout.strip() == "true":
                     return
@@ -222,9 +231,11 @@ class DevelopmentContainer:
                 if dependencies is None and tool in {"build_packages", "run_simulation_test"}:
                     # One scan serves the dependency check, the cache restore, and staging.
                     discovered = list(ros_packages(self.workspace))
-                    if tool == "run_simulation_test" or needs_px4(self.workspace, arguments["packages"], discovered):
+                    if tool == "run_simulation_test" and arguments.get("aaa_scenario_id"):
+                        dependencies = "vicon"
+                    elif tool == "run_simulation_test" or needs_px4(self.workspace, arguments["packages"], discovered):
                         dependencies = "px4"
-                cache = self._px4_msgs_cache() if dependencies == "px4" else None
+                cache = self._px4_msgs_cache() if dependencies in {"px4", "vicon"} else None
                 if cache:
                     self._quietly(restore_px4_msgs, cache, discovered)
                 if dependencies:

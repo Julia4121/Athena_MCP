@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
+from .fence import FENCE_MARGIN_M, FenceArea
+
 FlightMode = Literal["offboard", "position", "altitude", "stabilized"]
 
 # A feature never writes PX4 control topics in a shared flight. Its launch
@@ -71,7 +73,9 @@ class FeatureRegion:
             center_east_m=float(value.get("center_east_m", 0.0)),
         )
 
-    def issues(self, *, max_horizontal_m: float, max_up_m: float) -> list[str]:
+    def issues(self, *, max_horizontal_m: float | None, max_up_m: float) -> list[str]:
+        """Check the region's own limits; None skips the launch circle where the saved fence applies."""
+
         values = (
             self.radius_m, self.min_up_m, self.max_up_m,
             self.center_north_m, self.center_east_m,
@@ -81,7 +85,9 @@ class FeatureRegion:
         issues = []
         if self.radius_m <= 0:
             issues.append("Feature region radius must be positive.")
-        if math.hypot(self.center_north_m, self.center_east_m) + self.radius_m > max_horizontal_m:
+        if max_horizontal_m is not None and (
+            math.hypot(self.center_north_m, self.center_east_m) + self.radius_m > max_horizontal_m
+        ):
             issues.append(
                 f"Feature region must stay within {max_horizontal_m:g} m of launch."
             )
@@ -168,8 +174,13 @@ def feature_position_violation(
     region: FeatureRegion,
     max_horizontal_m: float,
     max_up_m: float,
+    fence: FenceArea | None = None,
 ) -> str | None:
-    """Check the measured vehicle state while a feature has Offboard."""
+    """Check the measured vehicle state while a feature has Offboard.
+
+    With a saved fence, the braking-projected position must stay inside it;
+    otherwise it must stay within max_horizontal_m of launch.
+    """
 
     north = position.x - origin[0]
     east = position.y - origin[1]
@@ -191,8 +202,12 @@ def feature_position_violation(
     projected_north = north + position.vx * FEATURE_BRAKING_SECONDS
     projected_east = east + position.vy * FEATURE_BRAKING_SECONDS
     projected_up = up_m - position.vz * FEATURE_BRAKING_SECONDS
+    outside = (
+        fence.clearance_m(projected_north, projected_east) < 0 if fence is not None
+        else math.hypot(projected_north, projected_east) > max_horizontal_m
+    )
     if (
-        math.hypot(projected_north, projected_east) > max_horizontal_m
+        outside
         or projected_up > max_up_m
         or projected_up < FEATURE_MIN_UP_M / 2
     ):
@@ -297,7 +312,12 @@ class FlightSession:
     LAND_RETRY_SECONDS = 0.2
     MAX_SPEED_MPS = 1.0
     MAX_UP_M = 1.8  # Leave 0.2 m below AAA's 2 m vertical fence.
-    MAX_HORIZONTAL_M = 3.0  # An inscribed circle inside AAA's room polygon.
+    # Without a saved fence, targets stay inside a circle that fits the original
+    # AAA fence. With one, every target is checked against the actual polygon.
+    MAX_HORIZONTAL_M = 3.0
+    ARM_TIMEOUT_SECONDS = 8.0
+    # A manual stick pulse can keep drifting after neutral; reserve this much travel.
+    STICK_BRAKING_SECONDS = 1.0
     _MODE_PARAMS: ClassVar[dict[str, float]] = {
         "offboard": 6.0,
         "position": 3.0,
@@ -361,6 +381,7 @@ class FlightSession:
         self._verified_home_alt: float | None = None
         self._vicon_ground_up_m: float | None = None
         self._launch_alt_above_home_m: float | None = None
+        self.fence: FenceArea | None = None
         self._mode: str | None = None
         self._target: tuple[float, float, float, float] | None = None
         self._override: tuple[float, float, float, float] | None = None
@@ -512,6 +533,74 @@ class FlightSession:
             TimeoutError("PX4 did not select Atlas's neutral joystick stream")
         )
 
+    def px4_time_us(self) -> int | None:
+        """PX4's current time in microseconds, or None while its clock is stale."""
+
+        return self._now_us()
+
+    def arm_in_position(
+        self, before_arming: Callable[[], None] | None = None
+    ) -> tuple[Any, Any]:
+        """Arm on the ground in Position, as the AAA pilot does; simulation only.
+
+        At AAA the safety pilot arms and Atlas's runner confirms it. Athena's
+        scenario replay has no pilot, so it arms through this session: Atlas's
+        joystick stream, Position mode, PX4 pre-arm health, before_arming, a
+        fresh landed state, the arm command, and a valid Home. Returns PX4's
+        grounded local position and its Home.
+        """
+
+        if not self._simulation:
+            raise RuntimeError(
+                "Atlas arms PX4 only in simulation; at AAA the safety pilot arms"
+            )
+        self.wait_manual_ready()
+        deadline = self._deadline(5)
+        commands = self.types["command"]
+        self._command(
+            commands.VEHICLE_CMD_DO_SET_MODE,
+            (1.0, self._MODE_PARAMS["position"]),
+            deadline,
+        )
+        self._await(lambda: self._mode_confirmed("position"), 5, "PX4 Position mode")
+        self._await(
+            lambda: bool(getattr(self._sample("status", 3), "pre_flight_checks_pass", False)),
+            8,
+            "PX4 pre-arm health",
+        )
+        if before_arming is not None:
+            before_arming()
+        # Native takeoff needs fresh landed evidence, so arm only once PX4 reports it.
+        self._await(
+            lambda: getattr(self._sample("landed", 3), "landed", False) is True,
+            5,
+            "PX4 landed state",
+        )
+        ground = self._require_position()
+        # The pre-arm waits above have their own timeouts; arming gets a fresh deadline.
+        arm_deadline = self._deadline(self.ARM_TIMEOUT_SECONDS)
+        self._command(commands.VEHICLE_CMD_COMPONENT_ARM_DISARM, (1.0,), arm_deadline)
+        self._wait_armed(arm_deadline)
+        self._await(self._valid_home, 5, "PX4 Home")
+        return ground, self._sample("home")
+
+    def _valid_home(self) -> bool:
+        home = self._sample("home")
+        return bool(
+            home is not None
+            and home.valid_alt
+            and home.valid_hpos
+            and math.isfinite(home.alt)
+        )
+
+    def _await(self, condition: Callable[[], bool], seconds: float, description: str) -> None:
+        deadline = self._deadline(seconds)
+        while time.monotonic() < deadline:
+            if condition():
+                return
+            time.sleep(0.05)
+        raise TimeoutError(f"Timed out waiting for {description}")
+
     def _wait_manual_neutral(self, deadline: float) -> None:
         settled_at: float | None = None
         while time.monotonic() < deadline:
@@ -536,8 +625,12 @@ class FlightSession:
         *,
         vicon_ground_up_m: float,
         stabilized_hover_thrust_mpc: float | None = None,
+        fence: FenceArea | None = None,
     ) -> None:
-        """Begin flight actions only after the runner confirms SH-authorized arming."""
+        """Begin flight actions only after the runner confirms SH-authorized arming.
+
+        At AAA and in its simulated replay, `fence` is the saved fence around the launch point.
+        """
 
         self._wait_armed(self._deadline(5))
         if not self.manual_ready():
@@ -557,6 +650,7 @@ class FlightSession:
         self._verified_home_alt = home_alt_amsl_m
         self._vicon_ground_up_m = vicon_ground_up_m
         self._stabilized_hover_thrust_mpc = stabilized_hover_thrust_mpc
+        self.fence = fence
         position = self._require_position()
         self.launch_heading_rad = position.heading
         self._mode = "position"
@@ -989,7 +1083,10 @@ class FlightSession:
         max_up_m = self._max_up_from_launch()
         if pose.up_m < 0 or pose.up_m > max_up_m:
             raise ValueError(f"Target height must be within 0–{max_up_m:.2f} m")
-        if math.hypot(pose.north_m, pose.east_m) > self.MAX_HORIZONTAL_M:
+        if self.fence is not None:
+            if issue := self.fence.target_issue(pose.north_m, pose.east_m):
+                raise ValueError(issue)
+        elif math.hypot(pose.north_m, pose.east_m) > self.MAX_HORIZONTAL_M:
             raise ValueError(
                 f"Target must be within {self.MAX_HORIZONTAL_M} m of launch"
             )
@@ -1217,8 +1314,15 @@ class FlightSession:
         if return_mode not in {"position", "altitude"}:
             raise ValueError("Feature flight must return to Position or Altitude mode")
         issues = region.issues(
-            max_horizontal_m=self.MAX_HORIZONTAL_M, max_up_m=self._max_up_from_launch()
+            max_horizontal_m=None if self.fence is not None else self.MAX_HORIZONTAL_M,
+            max_up_m=self._max_up_from_launch(),
         )
+        # The farthest tolerated position, radius plus tracking margin, stays the fence margin inside.
+        if self.fence is not None and (issue := self.fence.target_issue(
+            region.center_north_m, region.center_east_m,
+            region.radius_m + FEATURE_TRACKING_MARGIN_M + FENCE_MARGIN_M,
+        )):
+            issues.append(f"The feature region does not fit: {issue}")
         if issues:
             raise ValueError(" ".join(issues))
         deadline = self._deadline(timeout_seconds)
@@ -1228,7 +1332,7 @@ class FlightSession:
         self._require_airborne()
         if outside := feature_position_violation(
             current, origin=self._origin, region=region,
-            max_horizontal_m=self.MAX_HORIZONTAL_M, max_up_m=self._max_up_from_launch(),
+            max_horizontal_m=self.MAX_HORIZONTAL_M, max_up_m=self._max_up_from_launch(), fence=self.fence,
         ):
             raise RuntimeError(f"Feature handover cannot start here: {outside}")
         self._wait_motion_ready(deadline)
@@ -1282,7 +1386,7 @@ class FlightSession:
                 if violation := feature_position_violation(
                     position, origin=self._origin, region=region,
                     max_horizontal_m=self.MAX_HORIZONTAL_M,
-                    max_up_m=self._max_up_from_launch(),
+                    max_up_m=self._max_up_from_launch(), fence=self.fence,
                 ):
                     self._take_over_feature(gate, violation)
                     raise RuntimeError(violation)
@@ -1752,6 +1856,14 @@ class FlightSession:
         self._wait_motion_ready(self._deadline(5))
         self._target = self._absolute(pose)
 
+    def _beyond_horizontal_boundary(self, x: float, y: float) -> bool:
+        """Whether a local position is outside the saved fence, or the launch circle without one."""
+
+        north, east = x - self._origin[0], y - self._origin[1]
+        if self.fence is not None:
+            return self.fence.clearance_m(north, east) < 0
+        return math.hypot(north, east) > self.MAX_HORIZONTAL_M
+
     def set_sticks(
         self, *, roll: float, pitch: float, yaw: float, throttle: float
     ) -> None:
@@ -1762,8 +1874,7 @@ class FlightSession:
         self._wait_motion_ready(self._deadline(5))
         if (
             self._origin[2] - current.z > self._max_up_from_launch()
-            or math.hypot(current.x - self._origin[0], current.y - self._origin[1])
-            > self.MAX_HORIZONTAL_M
+            or self._beyond_horizontal_boundary(current.x, current.y)
         ):
             raise RuntimeError("Stick input reached the Atlas flight boundary")
         axes = (roll, pitch, yaw, throttle)
@@ -1809,10 +1920,10 @@ class FlightSession:
                 # neutral, so reserve one second of travel for braking.
                 if (
                     displacement + speed > max_displacement_m
-                    or math.hypot(
-                        current.x - self._origin[0], current.y - self._origin[1]
+                    or self._beyond_horizontal_boundary(
+                        current.x + current.vx * self.STICK_BRAKING_SECONDS,
+                        current.y + current.vy * self.STICK_BRAKING_SECONDS,
                     )
-                    > self.MAX_HORIZONTAL_M
                     or self._origin[2] - current.z - min(current.vz, 0)
                     > self._max_up_from_launch()
                 ):

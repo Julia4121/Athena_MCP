@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
 
@@ -23,7 +23,13 @@ from atlas_stage import atlas_build_args
 from development_container import DevelopmentContainer
 from processes import stop_group, tail
 from simulation import config
-from simulation.runner import BUNDLED_SCAFFOLD, ApplicationLaunch, SpawnPose, ros_runtime_environment, run_test
+from simulation.runner import (
+    BUNDLED_SCAFFOLD,
+    ApplicationLaunch,
+    SpawnPose,
+    ros_runtime_environment,
+    run_test,
+)
 from simulation.world import ModelInclude, WorldObject, build_world_file
 from workspace import CONTAINER_WORKSPACE, colcon_sources, resolve_workspace
 
@@ -113,7 +119,7 @@ def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600,
         raise ValueError(f"cwd does not exist in the development container: {cwd}")
     logs = Path("/home/ws/agent/athena/commands")
     logs.mkdir(parents=True, exist_ok=True)
-    name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    name = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     log_path = logs / f"{name}.log"
     shell = (
         "source /opt/ros/jazzy/setup.bash && "
@@ -200,7 +206,6 @@ def run_simulation_test(
     drone_model: config.DroneModel = "x500",
     test_kind: config.TestKind = "flight",
     headed: bool = False,
-    rerun_after_pass_reason: str | None = None,
     project_dir: str | None = None,
     aaa_scenario_id: str | None = None,
 ) -> dict[str, object]:
@@ -222,10 +227,12 @@ def run_simulation_test(
 
     Set headed=True when the user wants to watch the run in a Gazebo window.
     For an AAA test, set aaa_scenario_id to check the installed Atlas runner
-    and the committed scenario before test_argv begins. Provide the clean
+    and the committed scenario before test_argv begins, and to publish the
+    Gazebo drone pose as Vicon on /vicon/tas/tas, which AAA's pinned
+    px4_ros_bridge feeds to PX4 to fuse with the AAA estimator settings
+    instead of GNSS. Provide the clean
     source_repository_path and application_launch with drone_model="dev_drone".
-    Repeating a passing ordinary flight with the same source and inputs requires
-    rerun_after_pass_reason naming a pending simulation requirement.
+    Replay the scenario with atlas_bringup.simulate_scenario as test_argv.
     """
 
     return run_test(
@@ -243,7 +250,6 @@ def run_simulation_test(
         drone_model=drone_model,
         test_kind=test_kind,
         headed=headed,
-        rerun_after_pass_reason=rerun_after_pass_reason,
         aaa_scenario_id=aaa_scenario_id,
     )
 

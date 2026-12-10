@@ -5,7 +5,7 @@ description: Develop or review nodes, packages, interfaces, launches, configurat
 
 # ROS 2 development
 
-Pass the absolute host folder Codex launched in as `project_dir` to every Athena tool. The container mounts the selected workspace at `/home/ws`. `ATHENA_WORKSPACE` can override the launch folder.
+Pass the host folder Codex launched in as `project_dir` to every Athena tool; it is mounted at `/home/ws`.
 
 Inspect relevant source, metadata, and ROS setup in one pass. Preserve specified interfaces, parameters, executables, language, and package layout. Check timestamps, clocks, frames, units, and QoS at changed connections. Align `package.xml`, build files, and install rules with actual dependencies. For new package or API design, use the [Henki ROS 2 guidance](references/henki-best-practices.md) within the task requirements and project conventions.
 
@@ -21,10 +21,10 @@ Hand off to [Gazebo testing](../ros2-gazebo-testing/SKILL.md#steps) only when th
 
 ## Implement the flight scenario
 
-Use the [agreed scenario](../athena-planning/SKILL.md). Keep ordered checkpoints, targets, criteria, route and layout variants, steering, and shared assertions in the feature repository chosen by the [flight workflow](../../docs/flight-workflow.md).
+Use the [agreed scenario](../athena-planning/SKILL.md). Keep ordered checkpoints, targets, criteria, route and layout variants, steering, and shared assertions in the feature's source repository. For a new feature package, run `python3 <plugin>/repositories.py feature --workspace <host-workspace> --package <ros_package_name>` with the host workspace path. It uses the workspace's Git layout to pick an existing repository for a monorepo, or creates a private repository named for the package when most first-party packages have their own checkout (this needs `GITHUB_TOKEN`; `ATHENA_GITHUB_OWNER` selects the owner). If the layout is mixed, it asks for an explicit choice, so ask the user.
 
 For Gazebo and AAA, use one installed application launch. Configure variants and environment inputs (layout, topics, frames, clock) through launch arguments or ROS parameters. Keep the application's flight behavior and its normal pilot interface independent of the test runner. At AAA, script the pilot actions in the Atlas scenario, including Position-mode travel and mode switches that trigger the application. The operator confirms the scenario and pulls SH when prompted. Script the matching pilot sequence in SITL. Use one steering source per phase.
 
 Before writing a PX4 node, read the [PX4/DDS reference](../ros2-gazebo-testing/references/px4-dds.md) and start from the [Offboard heartbeat example](../ros2-gazebo-testing/assets/offboard-heartbeat/README.md) for discovery, QoS, timestamps, and flags. Before flight, construct the node under `rclpy.init()` to catch startup errors and test its state machine with real `px4_msgs` and `rosgraph_msgs/Clock` messages (`Clock` has a nested `clock` field). Cover local-frame resets on takeoff, delayed or backward clock samples, stale telemetry, and pilot mode changes in each phase. For Offboard startup, feed disarmed → armed in Position → climbing → hovering and assert the application starts its stream.
 
-Add implementing code and assertion references to the agreed acceptance checklist before validation. For a Gazebo handoff, pass the checklist and the selected variant to [Gazebo testing](../ros2-gazebo-testing/SKILL.md). Revalidate changes after a pass. Continue to [AAA testing](../ros2-aaa-testing/SKILL.md) if planned, and use the [runbook](../../docs/flight-workflow.md#track-validation-through-completion) to track and resume validation.
+Add implementing code and assertion references to the agreed acceptance checklist before validation. For a Gazebo handoff, pass the checklist and the selected variant to [Gazebo testing](../ros2-gazebo-testing/SKILL.md). Revalidate changes after a pass. Continue to [AAA testing](../ros2-aaa-testing/SKILL.md) if planned, and [track and resume](../ros2-aaa-testing/SKILL.md#track-and-resume) validation there.

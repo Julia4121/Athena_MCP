@@ -16,8 +16,12 @@ from mcp_types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from aaa_workflow import (
-    Settings, ground_setup_evidence, onboard_preflight, preflight_deployment, read_job,
-    require_deployment_preflight, start_job,
+    Settings,
+    ground_setup_evidence,
+    preflight_deployment,
+    read_job,
+    require_deployment_preflight,
+    start_job,
 )
 
 mcp = MCPServer("athena-aaa")
@@ -41,15 +45,9 @@ def _ground_setup_prompt(operation: Literal["deployment", "bench check"]) -> Eli
     return Elicit(message, GroundSetupConfirmation)
 
 
-def _confirmed_ground_setup(
-    props_removed_confirmed: bool, protected_ground_setup_confirmed: bool, *, ground_setup_confirmed: bool = False,
-) -> dict[str, bool]:
+def _confirmed_ground_setup(ground_setup_confirmed: bool) -> dict[str, bool]:
     try:
-        return ground_setup_evidence({
-            "props_removed_confirmed": props_removed_confirmed,
-            "protected_ground_setup_confirmed": protected_ground_setup_confirmed,
-            "ground_setup_confirmed": ground_setup_confirmed,
-        })
+        return ground_setup_evidence({"ground_setup_confirmed": ground_setup_confirmed})
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
 
@@ -70,33 +68,24 @@ def confirm_ground_setup(
 
 @mcp.tool()
 def preflight_onboard(
-    repository_path: str, source_sha: str, project_dir: str | None = None,
-    package_name: str | None = None, platform_sha: str | None = None, simulation_result_path: str | None = None,
-    scenario_id: str | None = None, pi_launch_file: str | None = None, pi_launch_arguments: list[str] | None = None,
-    environment_launch_arguments: list[str] | None = None,
+    repository_path: str, package_name: str, source_sha: str, platform_sha: str, simulation_result_path: str,
+    project_dir: str | None = None, scenario_id: str | None = None, pi_launch_file: str | None = None,
+    pi_launch_arguments: list[str] | None = None, environment_launch_arguments: list[str] | None = None,
 ) -> dict[str, object]:
     """Validate a proposed deployment before asking for ground confirmation.
 
-    Pass package_name, platform_sha, and simulation_result_path together to
-    check the published commits, manifest pins, simulation evidence, and Pi
-    platform checkout. The result must identify the AAA scenario, passing
-    Atlas startup and application launch. Supply the planned scenario_id and
-    Pi launch, or use the defaults from the Gazebo result. List the names of
-    agreed environment-specific arguments in environment_launch_arguments
-    when their Pi values differ. On success keep preflight_id, ask for fresh
-    ground confirmation, and pass the ID and the same inputs to deploy_onboard.
-    With only repository_path and source_sha, check connectivity.
-    Both modes leave the Pi on its current network.
+    Checks the published commits, manifest pins, simulation evidence, Pi
+    connectivity, and Pi platform checkout. The simulation result must
+    identify the AAA scenario, passing Atlas startup and application launch.
+    Supply the planned scenario_id and Pi launch, or use the defaults from the
+    Gazebo result. List the names of agreed environment-specific arguments in
+    environment_launch_arguments when their Pi values differ. On success keep
+    preflight_id, ask for fresh ground confirmation, and pass the ID and the
+    same inputs to deploy_onboard. The check leaves the Pi on its current
+    network.
     """
     try:
-        settings = Settings.from_env(project_dir)
-        fields = (package_name, platform_sha, simulation_result_path)
-        plan = (scenario_id, pi_launch_file, pi_launch_arguments, environment_launch_arguments)
-        if all(value is None for value in (*fields, *plan)):
-            return onboard_preflight(settings, repository_path, source_sha)
-        if any(value is None for value in fields):
-            raise ValueError("Pass package_name, platform_sha, and simulation_result_path together")
-        return preflight_deployment(settings, {
+        return preflight_deployment(Settings.from_env(project_dir), {
             "repository_path": repository_path, "package_name": package_name, "source_sha": source_sha,
             "platform_sha": platform_sha, "simulation_result_path": simulation_result_path,
             "scenario_id": scenario_id, "pi_launch_file": pi_launch_file, "pi_launch_arguments": pi_launch_arguments,
@@ -113,11 +102,9 @@ def deploy_onboard(
     source_sha: str,
     platform_sha: str,
     simulation_result_path: str,
-    props_removed_confirmed: bool = False,
-    project_dir: str | None = None,
-    protected_ground_setup_confirmed: bool = False,
+    preflight_id: str,
     ground_setup_confirmed: bool = False,
-    preflight_id: str | None = None,
+    project_dir: str | None = None,
     scenario_id: str | None = None,
     pi_launch_file: str | None = None,
     pi_launch_arguments: list[str] | None = None,
@@ -125,26 +112,14 @@ def deploy_onboard(
 ) -> dict[str, str]:
     """Deploy a published ROS source commit to the disarmed Pi.
 
-    repository_path is the feature repository's manifest path, such as
-    "src/new_sensor"; the development and onboard manifests must pin it at
-    source_sha. source_sha and platform_sha must be the published main commits
-    of the feature repository and drone_platform. simulation_result_path is the
-    result.json of a passing run_simulation_test flight with
-    drone_model="dev_drone" on that same clean commit. Use confirm_ground_setup
-    for the operator card. Ask the operator to confirm PX4 disarm and that the
-    aircraft is grounded with either all propellers removed or everyone behind
-    the AAA-approved barrier at the required clearance with access to the
-    aircraft side controlled. Set ground_setup_confirmed only after explicit
-    confirmation. Either setup qualifies without identifying which is in place.
-    The setup-specific flags are also accepted. Pass preflight_id from the
-    complete preflight_onboard check with the same scenario and launch
-    inputs. The worker reuses the manifest and simulation validation after
-    checking their commit and digest, then refreshes live network and disarm.
+    Pass the same inputs as the successful preflight_onboard call and its
+    preflight_id. Set ground_setup_confirmed only after confirm_ground_setup
+    returns a positive answer for this deployment. The job re-checks the
+    simulation digest, clean checkouts, live network, and disarm, installs on
+    the Pi, and verifies both Pi commits.
     """
 
-    ground_setup = _confirmed_ground_setup(
-        props_removed_confirmed, protected_ground_setup_confirmed, ground_setup_confirmed=ground_setup_confirmed,
-    )
+    ground_setup = _confirmed_ground_setup(ground_setup_confirmed)
     request = {
         "repository_path": repository_path,
         "package_name": package_name,
@@ -156,55 +131,37 @@ def deploy_onboard(
         "pi_launch_arguments": pi_launch_arguments,
         "environment_launch_arguments": environment_launch_arguments,
     }
-    if preflight_id is None:
-        checked = preflight_onboard(project_dir=project_dir, **request)
-        preflight_id = checked.get("preflight_id")
-    else:
-        try:
-            require_deployment_preflight(Settings.from_env(project_dir), preflight_id, request)
-        except (OSError, ValueError) as exc:
-            raise ToolError(str(exc)) from exc
+    try:
+        require_deployment_preflight(Settings.from_env(project_dir), preflight_id, request)
+    except (OSError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
     return start_job("deploy", {**request, **ground_setup, "preflight_id": preflight_id}, project_dir)
 
 
 @mcp.tool()
 def check_onboard(
     deploy_job_id: str,
-    pi_launch_file: str | None = None,
-    props_removed_confirmed: bool = False,
-    pi_launch_arguments: list[str] | None = None,
-    expected_topics: list[str] | None = None,
-    duration_seconds: int = 10,
-    project_dir: str | None = None,
-    protected_ground_setup_confirmed: bool = False,
     ground_setup_confirmed: bool = False,
+    expected_topics: list[str] | None = None,
     expected_publishers: dict[str, str] | None = None,
+    duration_seconds: int = 10,
     observe_seconds: int = 1,
+    project_dir: str | None = None,
 ) -> dict[str, str]:
     """Briefly run the deployed launch on a grounded, disarmed vehicle.
 
-    Use confirm_ground_setup for the operator card. Ask the operator to confirm
-    that PX4 is disarmed and the aircraft is grounded with either all propellers
-    removed or everyone behind the AAA-approved barrier at the required clearance
-    with access to the aircraft side controlled. Set ground_setup_confirmed after explicit
-    confirmation. Either setup qualifies without identifying which is in place.
-    Keep clear of the aircraft and maintain the approved ground setup until
-    shutdown and PX4 disarm are verified. The setup-specific flags are also accepted.
-    Defaults to the verified deployment launch and arguments. Supplied launch
-    inputs must match. Waits up to duration_seconds (5 to 60) for new publishers
-    on expected_topics. Map topics to fully qualified node names in
-    expected_publishers for node-specific evidence. Readiness must persist for
-    observe_seconds before shutdown. Checks disarm before stopping the launch
-    and after shutdown. run_aaa_test reuses this launch file and its arguments.
+    Set ground_setup_confirmed only after a fresh positive confirm_ground_setup
+    answer for the bench check. Uses the verified deployment launch and
+    arguments. Waits up to duration_seconds (5 to 60) for new publishers on
+    expected_topics, or from the fully qualified nodes in expected_publishers
+    (topic to node). Readiness must persist for observe_seconds before
+    shutdown. Checks disarm before launch, before stopping it, and after
+    shutdown. run_aaa_test reuses this launch.
     """
 
     return start_job("check", {
         "deploy_job_id": deploy_job_id,
-        "pi_launch_file": pi_launch_file,
-        **_confirmed_ground_setup(
-            props_removed_confirmed, protected_ground_setup_confirmed, ground_setup_confirmed=ground_setup_confirmed,
-        ),
-        "pi_launch_arguments": pi_launch_arguments,
+        **_confirmed_ground_setup(ground_setup_confirmed),
         "expected_topics": expected_topics,
         "expected_publishers": expected_publishers,
         "duration_seconds": duration_seconds,
@@ -225,8 +182,7 @@ def prepare_aaa(
     deployed feature commit, builds atlas_bringup with them, and connects the
     dashboard at http://127.0.0.1:8081 before asking the operator for placement.
     Select the fence profile used in the simulation plan. Atlas checks takeoff
-    at that fence's Home, facing Vicon
-    +X for original or +Y for alternative.
+    at that fence's Home, facing Vicon +X for original or +Y for alternative.
     """
 
     return start_job("prepare", {
@@ -235,34 +191,15 @@ def prepare_aaa(
 
 
 @mcp.tool()
-def run_aaa_test(
-    deploy_job_id: str,
-    check_job_id: str,
-    prepare_job_id: str,
-    scenario_id: str,
-    pi_package: str | None = None,
-    pi_launch_file: str | None = None,
-    pi_launch_arguments: list[str] | None = None,
-    project_dir: str | None = None,
-) -> dict[str, str]:
-    """Fly a prepared Atlas scenario with the Pi launch from check_onboard.
+def run_aaa_test(prepare_job_id: str, check_job_id: str, project_dir: str | None = None) -> dict[str, str]:
+    """Fly the prepared Atlas scenario with the Pi launch from check_onboard.
 
-    The operator confirms the scenario in the dashboard and pulls SH when
-    prompted to authorize arming. Script the pilot actions in the Atlas
-    scenario, including takeoff, positioning, mode switches, and landing.
-    Pi launch inputs are optional and must match the check_onboard job when
-    supplied.
+    The preparation job fixes the deployment and scenario; the bench check must
+    belong to the same deployment. The operator confirms the scenario in the
+    dashboard and pulls SH when prompted to authorize arming.
     """
 
-    return start_job("flight", {
-        "deploy_job_id": deploy_job_id,
-        "check_job_id": check_job_id,
-        "prepare_job_id": prepare_job_id,
-        "scenario_id": scenario_id,
-        "pi_package": pi_package,
-        "pi_launch_file": pi_launch_file,
-        "pi_launch_arguments": pi_launch_arguments,
-    }, project_dir)
+    return start_job("flight", {"prepare_job_id": prepare_job_id, "check_job_id": check_job_id}, project_dir)
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
