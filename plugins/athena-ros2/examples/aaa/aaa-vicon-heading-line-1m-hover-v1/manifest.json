@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "summary": "One supervised AAA flight: take off to 1.0 m, hover 2 s, then fly +2 m, -4 m, and +2 m along the takeoff heading with a 2 s hold at each end. Atlas's flight session flies in Offboard and checks PX4 position; the scenario checks each hold independently in Vicon. Start at the selected fence's Home facing Vicon +X (original) or +Y (alternative). The runner lands after the scenario returns. A spotter verifies the physical corridor; the fence is not evidence of obstacle clearance.",
+  "scenarios": [
+    {
+      "scenario_id": "aaa-vicon-heading-line-1m-hover-v1",
+      "feature_package": "example_feature",
+      "name": "AAA 1 m heading-line out-and-back",
+      "objective": "Fly a 1.0 m out-and-back line on the takeoff heading and confirm every hold in both PX4 and Vicon.",
+      "monitor_flight_health": true,
+      "scenario_deadline_seconds": 210,
+      "steps": [
+        {
+          "step_id": "preflight-route",
+          "label": "Vicon baseline",
+          "time_budget_seconds": 20,
+          "action": "On the ground after arming, record the Vicon ground pose and takeoff heading as the route baseline."
+        },
+        {
+          "step_id": "takeoff-hover",
+          "label": "Take off and hover",
+          "time_budget_seconds": 30,
+          "action": "Native takeoff to 1.0 m, switch to Atlas-owned Offboard, settle over the takeoff point, and hold 2 s within 0.15 m in PX4 and Vicon."
+        },
+        {
+          "step_id": "forward-2m-hover",
+          "label": "+2 m",
+          "time_budget_seconds": 20,
+          "action": "Fly 2 m forward along the takeoff heading at 0.5 m/s and hold 2 s within 0.15 m in PX4. Vicon confirms the flown line is within 10 degrees of its takeoff yaw and the hold is within 0.15 m of 2 m along it."
+        },
+        {
+          "step_id": "backward-4m-hover",
+          "label": "-4 m",
+          "time_budget_seconds": 30,
+          "action": "Fly 4 m backward to 2 m behind the takeoff point without turning and hold 2 s within the same tolerances."
+        },
+        {
+          "step_id": "return-2m-hover",
+          "label": "Return",
+          "time_budget_seconds": 20,
+          "action": "Return to the takeoff point and hold 2 s within the same tolerances; the runner then lands."
+        }
+      ],
+      "success_criteria": [
+        "Every hold lasts 2 continuous seconds within 0.15 m of its point on the takeoff-heading line at 1.0 m in PX4 local position.",
+        "In Vicon, the first leg's direction is within 10 degrees of the takeoff yaw, and at the end of every hold the along-line, cross-line, and height errors are within 0.15 m and yaw is within 10 degrees of takeoff yaw.",
+        "The runner confirms landing and disarm, and the attempt finishes within 210 s."
+      ],
+      "failure_criteria": [
+        "Vicon or PX4 position is stale or invalid, PX4 reports a failsafe or leaves Offboard, or a hold misses its tolerance.",
+        "Any step exceeds its time budget, or the runner does not confirm landing and disarm."
+      ]
+    }
+  ],
+  "recording_topics": [
+    {
+      "topic": "/vicon/tas/tas",
+      "message_type": "geometry_msgs/msg/PoseStamped"
+    },
+    {
+      "topic": "/fmu/out/vehicle_local_position",
+      "message_type": "px4_msgs/msg/VehicleLocalPosition"
+    },
+    {
+      "topic": "/fmu/out/estimator_status_flags",
+      "message_type": "px4_msgs/msg/EstimatorStatusFlags"
+    },
+    {
+      "topic": "/fmu/out/vehicle_status",
+      "message_type": "px4_msgs/msg/VehicleStatus"
+    },
+    {
+      "topic": "/fmu/out/vehicle_control_mode",
+      "message_type": "px4_msgs/msg/VehicleControlMode"
+    },
+    {
+      "topic": "/fmu/out/failsafe_flags",
+      "message_type": "px4_msgs/msg/FailsafeFlags"
+    },
+    {
+      "topic": "/fmu/in/vehicle_command",
+      "message_type": "px4_msgs/msg/VehicleCommand"
+    },
+    {
+      "topic": "/fmu/in/offboard_control_mode",
+      "message_type": "px4_msgs/msg/OffboardControlMode"
+    },
+    {
+      "topic": "/fmu/in/trajectory_setpoint",
+      "message_type": "px4_msgs/msg/TrajectorySetpoint"
+    },
+    {
+      "topic": "/fmu/out/vehicle_command_ack",
+      "message_type": "px4_msgs/msg/VehicleCommandAck"
+    },
+    {
+      "topic": "/atlas/dashboard/scenario_progress",
+      "message_type": "std_msgs/msg/String"
+    },
+    {
+      "topic": "/rosout",
+      "message_type": "rcl_interfaces/msg/Log"
+    }
+  ]
+}

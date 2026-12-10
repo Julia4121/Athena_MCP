@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "summary": "One supervised AAA flight at the original fence's Home: native takeoff to 0.75 m, hold 3 s in Position, and land.",
+  "scenarios": [
+    {
+      "scenario_id": "aaa_vicon_origin_hover_land_v1",
+      "feature_package": "example_feature",
+      "name": "AAA 0.75 m origin hover",
+      "objective": "Take off at the Vicon origin, hold 3 s within 0.15 m, land, and disarm.",
+      "scenario_deadline_seconds": 120,
+      "steps": [
+        {
+          "step_id": "takeoff",
+          "label": "Take off",
+          "time_budget_seconds": 30,
+          "maneuver": {
+            "kind": "takeoff",
+            "altitude_up_m": 0.75,
+            "mode": "position"
+          }
+        },
+        {
+          "step_id": "hover",
+          "label": "Hover 3 s",
+          "time_budget_seconds": 12,
+          "maneuver": {
+            "kind": "hover",
+            "mode": "position",
+            "duration_seconds": 3,
+            "maximum_drift_m": 0.15,
+            "height_tolerance_m": 0.15
+          }
+        },
+        {
+          "step_id": "land",
+          "label": "Land",
+          "time_budget_seconds": 60,
+          "maneuver": {
+            "kind": "land"
+          }
+        }
+      ],
+      "success_criteria": [
+        "Atlas holds 3 continuous seconds within 0.15 m of the takeoff point at 0.75 m, then confirms touchdown and disarm."
+      ],
+      "failure_criteria": [
+        "PX4 or Vicon telemetry is stale or invalid, PX4 reports a failsafe, or a step exceeds its budget."
+      ]
+    }
+  ],
+  "recording_topics": [
+    {
+      "topic": "/vicon/tas/tas",
+      "message_type": "geometry_msgs/msg/PoseStamped"
+    },
+    {
+      "topic": "/fmu/out/vehicle_local_position",
+      "message_type": "px4_msgs/msg/VehicleLocalPosition"
+    },
+    {
+      "topic": "/fmu/out/vehicle_status",
+      "message_type": "px4_msgs/msg/VehicleStatus"
+    },
+    {
+      "topic": "/fmu/out/vehicle_control_mode",
+      "message_type": "px4_msgs/msg/VehicleControlMode"
+    },
+    {
+      "topic": "/fmu/out/failsafe_flags",
+      "message_type": "px4_msgs/msg/FailsafeFlags"
+    },
+    {
+      "topic": "/fmu/out/vehicle_land_detected",
+      "message_type": "px4_msgs/msg/VehicleLandDetected"
+    },
+    {
+      "topic": "/atlas/dashboard/scenario_progress",
+      "message_type": "std_msgs/msg/String"
+    }
+  ]
+}

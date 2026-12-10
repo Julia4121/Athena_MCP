@@ -5,11 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import re
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
+
+from sim_bringup.topics import preferred_topic, topic_versions
 
 
 @dataclass(frozen=True)
@@ -73,21 +74,11 @@ def longest_stable_hold(
     }
 
 
-def _topic(topics: dict[str, str], base: str) -> str | None:
-    if base in topics:
-        return base
-    versions = [
-        name for name in topics
-        if re.fullmatch(re.escape(base) + r"_v\d+", name)
-    ]
-    return max(versions, key=lambda name: int(name.rsplit("_v", 1)[1])) if versions else None
+def _run_result(run_dir: Path) -> dict[str, Any]:
+    """The run's result.json, for standalone use after the runner has finished."""
 
-
-def _topics_for_base(topics: dict[str, str], base: str) -> list[str]:
-    return sorted(
-        name for name in topics
-        if name == base or re.fullmatch(re.escape(base) + r"_v\d+", name)
-    )
+    path = run_dir / "result.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
 def _enum_names(message_type: type, prefix: str) -> dict[int, str]:
@@ -98,6 +89,14 @@ def _enum_names(message_type: type, prefix: str) -> dict[int, str]:
         and name != f"{prefix}MAX"
         and isinstance((value := getattr(message_type, name)), int)
     }
+
+
+def _json_scalar(value: Any) -> Any:
+    """JSON has no NaN or infinity, so a non-finite float becomes None."""
+
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return value
 
 
 def _simple_fields(message: Any, *, booleans_only: bool = False) -> dict[str, Any]:
@@ -112,26 +111,27 @@ def _simple_fields(message: Any, *, booleans_only: bool = False) -> dict[str, An
         if isinstance(value, bool):
             if booleans_only:
                 values[name] = value
-        elif isinstance(value, (int, float, str)) and not booleans_only:
-            values[name] = (
-                float(value) if isinstance(value, float) and math.isfinite(value) else
-                None if isinstance(value, float) else value
-            )
-        elif not booleans_only and isinstance(value, (list, tuple)) and all(
+        elif booleans_only:
+            continue
+        elif isinstance(value, (int, float, str)):
+            values[name] = _json_scalar(value)
+        elif isinstance(value, (list, tuple)) and all(
             isinstance(item, (bool, int, float, str)) for item in value
         ):
-            values[name] = [
-                float(item) if isinstance(item, float) and math.isfinite(item) else
-                None if isinstance(item, float) else item
-                for item in value
-            ]
+            values[name] = [_json_scalar(item) for item in value]
     return values
 
 
 def read_bag(
     run_dir: Path,
+    spawn_yaw_rad: float | None = None,
 ) -> tuple[list[PositionSample], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Read flight states and observations from all topics present in the bag."""
+    """Read flight states and observations from all topics present in the bag.
+
+    Positions are forward/right of the spawn heading. spawn_yaw_rad is the
+    Gazebo spawn yaw; it defaults to the run's result.json, then to PX4's first
+    heading.
+    """
 
     from rclpy.serialization import deserialize_message
     from rosbag2_py import ConverterOptions, SequentialReader, StorageOptions
@@ -147,7 +147,7 @@ def read_bag(
     )
     topics = {item.name: item.type for item in reader.get_all_topics_and_types()}
     names = {
-        purpose: _topic(topics, base)
+        purpose: preferred_topic(topics, base)
         for purpose, base in {
             "position": "/fmu/out/vehicle_local_position",
             "status": "/fmu/out/vehicle_status",
@@ -157,15 +157,15 @@ def read_bag(
     if names["position"] is None:
         raise ValueError("The bag has no PX4 local position topic.")
     topic_groups = {
-        "failsafe_flags": _topics_for_base(topics, "/fmu/out/failsafe_flags"),
-        "battery": _topics_for_base(topics, "/fmu/out/battery_status"),
+        "failsafe_flags": topic_versions(topics, "/fmu/out/failsafe_flags"),
+        "battery": topic_versions(topics, "/fmu/out/battery_status"),
         "manual_control": sorted({
             name
             for base in (
                 "/fmu/in/manual_control_input",
                 "/fmu/out/manual_control_setpoint",
             )
-            for name in _topics_for_base(topics, base)
+            for name in topic_versions(topics, base)
         }),
     }
     selected_names = {
@@ -230,10 +230,13 @@ def read_bag(
     if not raw_positions:
         raise ValueError("The bag has no valid PX4 local position samples.")
     first = raw_positions[0][1]
-    result_path = run_dir / "result.json"
-    result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else {}
-    spawn_yaw = result.get("inputs", {}).get("spawn_pose", {}).get("yaw_rad")
-    heading = (math.pi / 2 - float(spawn_yaw)) % (2 * math.pi) if spawn_yaw is not None else float(first.heading)
+    if spawn_yaw_rad is None:
+        spawn_yaw_rad = _run_result(run_dir).get("inputs", {}).get("spawn_pose", {}).get("yaw_rad")
+    # Gazebo yaw is counterclockwise from east; PX4 heading is clockwise from north.
+    heading = (
+        (math.pi / 2 - float(spawn_yaw_rad)) % (2 * math.pi)
+        if spawn_yaw_rad is not None else float(first.heading)
+    )
     if not math.isfinite(heading):
         raise ValueError("The first PX4 local position has no finite heading.")
     x0, y0, z0 = float(first.x), float(first.y), float(first.z)
@@ -401,23 +404,11 @@ def _manual_after_failsafe(
     statuses: list[dict[str, Any]],
     samples: dict[str, list[dict[str, Any]]],
 ) -> dict[str, Any]:
-    activation_times = [
-        item["wall_time_ns"] for item in statuses if item.get("failsafe")
-    ]
-    activated_ns = min(activation_times) if activation_times else None
-    after = {
-        topic: {
-            "sample_count": sum(
-                activated_ns is not None and item["wall_time_ns"] >= activated_ns
-                for item in items
-            ),
-            "samples": [
-                item for item in items
-                if activated_ns is not None and item["wall_time_ns"] >= activated_ns
-            ],
-        }
-        for topic, items in samples.items()
-    }
+    activated_ns = min((item["wall_time_ns"] for item in statuses if item.get("failsafe")), default=None)
+    after = {}
+    for topic, items in samples.items():
+        selected = [] if activated_ns is None else [item for item in items if item["wall_time_ns"] >= activated_ns]
+        after[topic] = {"sample_count": len(selected), "samples": selected}
     return {
         "failsafe_activation_wall_time_ns": activated_ns,
         "topics": after,
@@ -432,7 +423,15 @@ def build_report(
     checkpoints: list[dict[str, Any]],
     events: list[dict[str, Any]],
     observations: dict[str, Any] | None = None,
+    *,
+    run_id: str | None = None,
+    last_phase: str | None = None,
 ) -> dict[str, Any]:
+    """Report the run's states, contacts, and checkpoint holds.
+
+    run_id and last_phase default to the run's result.json, when present.
+    """
+
     if not positions:
         raise ValueError("At least one position sample is required.")
     completion_times = {
@@ -483,8 +482,10 @@ def build_report(
             "window_end_wall_time_ns": end_ns,
             **hold,
         })
-    result_path = run_dir / "result.json"
-    run_result = json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else {}
+    if run_id is None:
+        run_result = _run_result(run_dir)
+        run_id = run_result.get("run_id", run_dir.name)
+        last_phase = last_phase or run_result.get("last_phase")
     contacts_path = run_dir / "contacts.jsonl"
     contacts = _read_jsonl(contacts_path)
     observations = observations or {}
@@ -499,9 +500,22 @@ def build_report(
     bag_start_ns = min(recorded_starts) if recorded_starts else min(
         sample.wall_time_ns for sample in positions
     )
+    last_airborne_ns = max(
+        (sample["wall_time_ns"] for sample in land_states if not sample["landed"]),
+        default=None,
+    )
+    ended_landed_and_disarmed = bool(
+        last_airborne_ns is not None
+        and any(sample["arming_state_name"] == "armed" for sample in statuses)
+        and land_states[-1]["landed"]
+        and land_states[-1]["wall_time_ns"] > last_airborne_ns
+        and statuses
+        and statuses[-1]["arming_state_name"] == "disarmed"
+        and statuses[-1]["wall_time_ns"] > last_airborne_ns
+    )
     return {
-        "run_id": run_result.get("run_id", run_dir.name),
-        "last_phase": run_result.get("last_phase"),
+        "run_id": run_id,
+        "last_phase": last_phase,
         "position_samples": len(positions),
         "status_samples": len(statuses),
         "land_state_samples": len(land_states),
@@ -513,6 +527,8 @@ def build_report(
         "final_nav_state": statuses[-1]["nav_state"] if statuses else None,
         "final_arming_state": statuses[-1]["arming_state"] if statuses else None,
         "final_landed": land_states[-1]["landed"] if land_states else None,
+        "airborne_observed": last_airborne_ns is not None,
+        "ended_landed_and_disarmed": ended_landed_and_disarmed,
         "topic_sample_gaps": observations.get("topic_sample_gaps", {}),
         "battery": _battery_report(battery_samples),
         "manual_control_after_failsafe": _manual_after_failsafe(statuses, manual_samples),
@@ -528,14 +544,19 @@ def main() -> None:
     parser.add_argument("--checkpoints", type=Path, help="JSON file with a checkpoints list")
     parser.add_argument("--events", type=Path, help="Optional scenario_events.jsonl for ordered step windows")
     parser.add_argument("--output", type=Path, help="Write the JSON report here; otherwise print it")
+    parser.add_argument("--spawn-yaw", type=float, help="Gazebo spawn yaw in radians; defaults to result.json")
+    parser.add_argument("--run-id", help="Defaults to result.json, then the run folder name")
+    parser.add_argument("--last-phase", help="The runner's last phase; defaults to result.json")
     args = parser.parse_args()
     plan = json.loads(args.checkpoints.read_text(encoding="utf-8")) if args.checkpoints else {}
-    positions, statuses, land_states, observations = read_bag(args.run_dir)
+    positions, statuses, land_states, observations = read_bag(args.run_dir, args.spawn_yaw)
     report = build_report(
         args.run_dir, positions, statuses, land_states,
         plan.get("checkpoints", []),
         _read_jsonl(args.events) if args.events else [],
         observations,
+        run_id=args.run_id,
+        last_phase=args.last_phase,
     )
     rendered = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output:

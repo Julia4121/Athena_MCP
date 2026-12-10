@@ -6,7 +6,6 @@ import copy
 import json
 import math
 import os
-import re
 import struct
 import threading
 import time
@@ -20,6 +19,8 @@ from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
+from sim_bringup.topics import preferred_topic, topic_versions
+
 
 def px4_subscription_qos() -> QoSProfile:
     """Match PX4's best-effort, transient-local telemetry publishers."""
@@ -32,17 +33,25 @@ def px4_subscription_qos() -> QoSProfile:
 
 
 def resolve_px4_topic(node: Node, base: str, timeout_seconds: float = 10) -> str:
-    """Find an exact PX4 topic or its highest available _vN variant."""
+    """Find the PX4 topic, exact or highest _vN variant, that has a publisher.
+
+    A test's own subscription to an unpublished name (for example the
+    unversioned topic when PX4 publishes ``_v1``) also appears in the graph, so
+    names without a publisher are used only if none has one by the deadline.
+    """
 
     deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        names = {name for name, _ in node.get_topic_names_and_types()}
-        if base in names:
-            return base
-        variants = [name for name in names if re.fullmatch(re.escape(base) + r"_v\d+", name)]
-        if variants:
-            return max(variants, key=lambda name: int(name.rsplit("_v", 1)[1]))
+    candidates: list[str] = []
+    while True:
+        candidates = topic_versions((name for name, _ in node.get_topic_names_and_types()), base)
+        published = [name for name in candidates if node.count_publishers(name) > 0]
+        if published:
+            return preferred_topic(published, base)
+        if time.monotonic() >= deadline:
+            break
         rclpy.spin_once(node, timeout_sec=min(0.2, max(0.0, deadline - time.monotonic())))
+    if candidates:
+        return preferred_topic(candidates, base)
     raise TimeoutError(f"PX4 topic {base} was not discovered within {timeout_seconds:g} seconds.")
 
 
@@ -98,6 +107,23 @@ class Px4Time:
         return self._timestamp_us + age_ns // 1000
 
 
+def vehicle_command(message_type: type, command: int, parameters: Sequence[float] = ()) -> Any:
+    """Build a VehicleCommand from this ground station to PX4; set its timestamp just before publishing."""
+
+    if len(parameters) > 7 or any(not math.isfinite(float(value)) for value in parameters):
+        raise ValueError("VehicleCommand needs at most seven finite parameters.")
+    message = message_type()
+    message.command = command
+    for index, value in enumerate(parameters, start=1):
+        setattr(message, f"param{index}", float(value))
+    message.target_system = 1
+    message.target_component = 1
+    message.source_system = 1
+    message.source_component = 1
+    message.from_external = True
+    return message
+
+
 def send_vehicle_command(
     node: Node,
     command: int,
@@ -110,8 +136,7 @@ def send_vehicle_command(
 
     from px4_msgs.msg import VehicleCommand, VehicleCommandAck
 
-    if len(parameters) > 7 or any(not math.isfinite(float(value)) for value in parameters):
-        raise ValueError("VehicleCommand needs at most seven finite parameters.")
+    message = vehicle_command(VehicleCommand, command, parameters)
     ack_topic = resolve_px4_topic(node, "/fmu/out/vehicle_command_ack", timeout_seconds)
     acknowledgements: list[Any] = []
     accepting = False
@@ -128,16 +153,7 @@ def send_vehicle_command(
             rclpy.spin_once(node, timeout_sec=0.1)
         if publisher.get_subscription_count() == 0:
             raise TimeoutError("PX4 did not subscribe to /fmu/in/vehicle_command.")
-        message = VehicleCommand()
         message.timestamp = timestamp_source()
-        message.command = command
-        for index, value in enumerate(parameters, start=1):
-            setattr(message, f"param{index}", float(value))
-        message.target_system = 1
-        message.target_component = 1
-        message.source_system = 1
-        message.source_component = 1
-        message.from_external = True
         accepting = True
         publisher.publish(message)
         while time.monotonic() < deadline:
@@ -355,8 +371,7 @@ def write_step_event(
         path = Path(run_dir) / "scenario_events.jsonl"
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    event = {"event": "step_completed", "step": step, "step_id": step,
-             "wall_time_ns": time.time_ns(),
+    event = {"event": "step_completed", "step": step, "wall_time_ns": time.time_ns(),
              "result": {**(result or {}), "nav_state": state}}
     with destination.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(event, sort_keys=True) + "\n")

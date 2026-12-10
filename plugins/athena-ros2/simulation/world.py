@@ -1,4 +1,4 @@
-"""Create a test scene by adding known objects to a known empty room SDF."""
+"""Create test scenes by adding objects and model includes to world SDFs."""
 
 from __future__ import annotations
 
@@ -11,9 +11,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, FiniteFloat, field_validator
 
 from simulation import config
+from simulation.sdf import gazebo_model_paths, write_sdf
 
 
 class WorldObject(BaseModel):
@@ -35,6 +36,19 @@ class WorldObject(BaseModel):
         if value is not None and not math.isfinite(value):
             raise ValueError("coordinates and yaw must be finite")
         return value
+
+
+class ModelInclude(BaseModel):
+    """One named Gazebo model placed at a world pose in metres and radians."""
+
+    uri: str = Field(pattern=r"\S")
+    name: str = Field(pattern=r"\S")
+    x_m: FiniteFloat
+    y_m: FiniteFloat
+    z_m: FiniteFloat
+    roll_rad: FiniteFloat = 0.0
+    pitch_rad: FiniteFloat = 0.0
+    yaw_rad: FiniteFloat = 0.0
 
 
 def _room_bounds(world: ET.Element) -> tuple[float, float, float, float, float, float]:
@@ -127,12 +141,19 @@ def _pose(parent: ET.Element, values: tuple[float, ...]) -> None:
     ET.SubElement(parent, "pose").text = " ".join(f"{value:.12g}" for value in values)
 
 
+def _add_include(world: ET.Element, name: str, uri: str, pose: tuple[float, ...]) -> None:
+    include = ET.SubElement(world, "include")
+    ET.SubElement(include, "name").text = name
+    ET.SubElement(include, "uri").text = uri
+    _pose(include, pose)
+
+
 def _add_object(world: ET.Element, item: WorldObject, name: str, floor_z: float, ceiling_z: float) -> float:
     if item.type != "pillar":
-        include = ET.SubElement(world, "include")
-        ET.SubElement(include, "name").text = name
-        ET.SubElement(include, "uri").text = f"model://{config.FURNITURE_MODELS[item.type]}"
-        _pose(include, (item.x_m, item.y_m, floor_z, 0.0, 0.0, item.yaw_rad))
+        _add_include(
+            world, name, f"model://{config.FURNITURE_MODELS[item.type]}",
+            (item.x_m, item.y_m, floor_z, 0.0, 0.0, item.yaw_rad),
+        )
         return floor_z
     model = ET.SubElement(world, "model", {"name": name})
     ET.SubElement(model, "static").text = "true"
@@ -153,31 +174,8 @@ def _add_object(world: ET.Element, item: WorldObject, name: str, floor_z: float,
     return center_z
 
 
-def build_world_file(
-    workspace_path: str,
-    base_world_sdf: str,
-    output_world_sdf: str,
-    objects: list[WorldObject],
-) -> dict[str, object]:
-    """Write a validated scene while leaving the user's base room untouched."""
-
-    workspace = Path(workspace_path).expanduser().resolve()
-    base = Path(base_world_sdf).expanduser().resolve()
-    output = Path(output_world_sdf).expanduser().resolve(strict=False)
-    if not workspace.is_dir() or not base.is_file():
-        raise ValueError("workspace_path must be a directory and base_world_sdf must be a file.")
-    if base == output:
-        raise ValueError("output_world_sdf must differ from the supplied room SDF.")
-    try:
-        output.relative_to(workspace)
-    except ValueError as exc:
-        raise ValueError("output_world_sdf must be inside the ROS workspace.") from exc
-    try:
-        tree = ET.parse(base)
-    except ET.ParseError as exc:
-        raise ValueError(f"Unable to parse room SDF: {exc}") from exc
-    world = tree.getroot().find("world")
-    if world is None or world.get("name") != "environment":
+def _place_room_objects(world: ET.Element, objects: list[WorldObject]) -> list[dict[str, object]]:
+    if world.get("name") != "environment":
         raise ValueError("The supplied room SDF needs a world named 'environment'.")
     if len(world.findall("model")) != 1 or world.find("include") is not None:
         raise ValueError("The supplied room SDF must be empty apart from its room model.")
@@ -204,21 +202,62 @@ def build_world_file(
         placed.append(candidate)
         z_m = _add_object(world, item, name, z_min, z_max)
         result_objects.append({"name": name, "type": item.type, "x_m": item.x_m, "y_m": item.y_m, "z_m": z_m, "yaw_rad": item.yaw_rad})
-    ET.indent(tree, space="  ")
+    return result_objects
+
+
+def build_world_file(
+    workspace_path: str | Path,
+    base_world_sdf: str,
+    output_world_sdf: str,
+    objects: list[WorldObject] | None = None,
+    model_includes: list[ModelInclude] | None = None,
+) -> dict[str, object]:
+    """Write a validated scene while leaving the user's base world untouched."""
+
+    workspace = Path(workspace_path).expanduser().resolve()
+    base = Path(base_world_sdf).expanduser().resolve()
+    output = Path(output_world_sdf).expanduser().resolve()
+    if not workspace.is_dir() or not base.is_file():
+        raise ValueError("base_world_sdf must be an existing file in the workspace container.")
+    if base == output:
+        raise ValueError("output_world_sdf must differ from the supplied world SDF.")
+    if not output.is_relative_to(workspace):
+        raise ValueError("output_world_sdf must be inside the ROS workspace.")
+    try:
+        tree = ET.parse(base)
+    except ET.ParseError as exc:
+        raise ValueError(f"Unable to parse world SDF: {exc}") from exc
+    worlds = tree.getroot().findall("world")
+    if len(worlds) != 1 or not (world_name := worlds[0].get("name")):
+        raise ValueError("base_world_sdf must contain one named world.")
+    world = worlds[0]
+    result_objects = _place_room_objects(world, objects) if objects else []
+    names = {child.get("name") for child in world if child.tag != "plugin"}
+    names.update(include.findtext("name") for include in world.findall("include"))
+    for item in model_includes or []:
+        if item.name in names:
+            raise ValueError(f"Object name {item.name!r} must be unique within the world.")
+        names.add(item.name)
+        _add_include(
+            world, item.name, item.uri,
+            (item.x_m, item.y_m, item.z_m, item.roll_rad, item.pitch_rad, item.yaw_rad),
+        )
+        result_objects.append({"type": "model_include", **item.model_dump()})
+
     output.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{output.stem}.", suffix=".sdf", dir=output.parent)
     os.close(descriptor)
     temporary = Path(temporary_name)
     try:
-        tree.write(temporary, encoding="utf-8", xml_declaration=True)
-        with temporary.open("ab") as stream:
-            stream.write(b"\n")
+        write_sdf(tree, temporary)
         env = os.environ.copy()
-        env["SDF_PATH"] = os.pathsep.join((str(config.ENVIRONMENT_MODELS), str(base.parent), env.get("SDF_PATH", "")))
-        check = subprocess.run(["gz", "sdf", "-k", str(temporary)], capture_output=True, text=True, timeout=20, env=env)
+        gazebo_model_paths(env, workspace, output.parent)
+        check = subprocess.run(
+            ["gz", "sdf", "-k", str(temporary)], capture_output=True, text=True, timeout=20, env=env, check=False,
+        )
         if check.returncode:
             raise ValueError("Gazebo rejected the generated world SDF: " + (check.stderr or check.stdout).strip()[-1600:])
         os.replace(temporary, output)
     finally:
         temporary.unlink(missing_ok=True)
-    return {"world_sdf_path": str(output), "world_name": "environment", "objects": result_objects}
+    return {"world_sdf_path": str(output), "world_name": world_name, "objects": result_objects}

@@ -9,7 +9,6 @@ import rclpy
 from px4_msgs.msg import OffboardControlMode, VehicleStatus
 from rclpy.node import Node
 from rclpy.qos import QoSProfile
-
 from sim_bringup.test_support import px4_subscription_qos, resolve_px4_topic
 
 
@@ -25,8 +24,10 @@ def main() -> int:
             lambda message: latest_status.append(int(message.timestamp)),
             px4_subscription_qos(),
         )
+        # The runner remaps the application's PX4 inputs to /atlas/feature/*;
+        # a FlightSession forwards them to PX4 during a feature phase.
         node.create_subscription(
-            OffboardControlMode, "/fmu/in/offboard_control_mode",
+            OffboardControlMode, "/atlas/feature/offboard_control_mode",
             lambda message: heartbeats.append(int(message.timestamp)),
             QoSProfile(depth=10),
         )

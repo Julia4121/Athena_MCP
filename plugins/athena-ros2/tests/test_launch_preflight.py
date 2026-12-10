@@ -40,10 +40,9 @@ class LaunchPreflightTests(unittest.TestCase):
                     _validate_application_launch(
                         ApplicationLaunch(package="demo", file="demo.launch.py"), workspace, {}
                     )
-            with self.assertRaisesRegex(ValueError, "filename"):
-                _validate_application_launch(
-                    ApplicationLaunch(package="demo", file="launch/demo.launch.py"), workspace, {}
-                )
+            for filename in ("launch/demo.launch.py", "..", "--debug"):
+                with self.subTest(filename=filename), self.assertRaisesRegex(ValueError, "filename"):
+                    _validate_application_launch(ApplicationLaunch(package="demo", file=filename), workspace, {})
 
     def test_package_from_another_underlay_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

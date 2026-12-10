@@ -15,6 +15,7 @@ import pytest
 
 @pytest.fixture
 def support(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_bringup"))
     qos = SimpleNamespace(BEST_EFFORT=1, TRANSIENT_LOCAL=1)
     monkeypatch.setitem(sys.modules, "rclpy", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "rclpy.clock", SimpleNamespace(Clock=object, ClockType=object))

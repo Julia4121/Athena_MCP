@@ -18,6 +18,7 @@ setup(
     entry_points={"console_scripts": [
         "startup = sim_bringup.startup:main",
         "contact_monitor = sim_bringup.contact_monitor:main",
+        "vicon_relay = sim_bringup.vicon_relay:main",
         "flight_report = sim_bringup.flight_report:main",
     ]},
 )

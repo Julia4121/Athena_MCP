@@ -3,10 +3,19 @@
 from __future__ import annotations
 
 import rclpy
-from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleLocalPosition, VehicleStatus
+from px4_msgs.msg import (
+    OffboardControlMode,
+    TrajectorySetpoint,
+    VehicleLocalPosition,
+    VehicleStatus,
+)
 from rclpy.node import Node
-
-from sim_bringup.test_support import ControlStream, Px4Time, px4_subscription_qos, resolve_px4_topic
+from sim_bringup.test_support import (
+    ControlStream,
+    Px4Time,
+    px4_subscription_qos,
+    resolve_px4_topic,
+)
 
 
 class Heartbeat(Node):

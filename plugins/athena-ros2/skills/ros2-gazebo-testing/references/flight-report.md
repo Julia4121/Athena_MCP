@@ -9,13 +9,19 @@ intervals with nearby position and vehicle state, and any recorded battery and
 post-failsafe manual-control samples. It reports observations and does not
 decide whether a scenario passed.
 The runner's compact summary includes the maximum first-contact speed measured
-for a landing-rail-to-floor interval when that telemetry is available.
+for a landing-gear-to-floor interval when that telemetry is available.
 That number is diagnostic; compare the first near-ground contact with the
 scenario's speed limit and landed/disarmed evidence before deciding to rerun.
-For the standard simulation collision check, a landing-rail contact at or
-below 1 m/s is bounded when near-ground and landed/disarmed evidence is present.
-The default 0.7 m/s Auto Land touchdown needs no speed-only rerun unless the
-scenario requests a tighter limit.
+
+Touchdown speed follows one rule:
+
+- A flight that ends in `FlightSession.land()` keeps PX4's default landing
+  parameters. A near-ground gear contact at or below 1 m/s with
+  landed/disarmed evidence is a bounded touchdown, so PX4's default 0.7 m/s
+  Auto Land needs no speed-only rerun unless the scenario sets a tighter limit.
+- When PX4 itself lands the vehicle (a failsafe, geofence, or battery
+  response), request `MPC_LAND_SPEED=0.3` and `MPC_LAND_CRWL=0.1` in
+  `px4_parameters`; see [fault testing](fault-testing.md).
 
 For hover measurements, write a small JSON checkpoint file based on the
 requested scenario. Coordinates are launch-facing forward, right, and
@@ -50,15 +56,18 @@ Use `sim_bringup.test_support.write_step_event(step, vehicle_status)` for a
 normal checkpoint. It writes the required event name, timestamp, and observed
 integer navigation state to the current simulation run directory.
 
-    source /opt/ros/jazzy/setup.bash
-    if [ -f /opt/sim-eval-px4-msgs/install/setup.bash ]; then
-      source /opt/sim-eval-px4-msgs/install/setup.bash
-    fi
-    source /workspace/install/setup.bash
-    ros2 run sim_bringup flight_report /workspace/agent/athena/simulation/RUN_ID \
-      --checkpoints /workspace/checkpoints.json \
-      --events /workspace/scenario_events.jsonl \
-      --output /workspace/agent/athena/simulation/RUN_ID/flight_report.json
+Run it with `dev_exec`, which already sources ROS and the workspace and makes
+`sim_bringup` importable. Write to a new file so the runner's automatic
+`flight_report.json` stays intact:
+
+    run=/home/ws/agent/athena/simulation/RUN_ID
+    python3 -m sim_bringup.flight_report "$run" \
+      --checkpoints /home/ws/agent/athena/fixtures/SCENARIO_ID/checkpoints.json \
+      --events "$run/scenario_events.jsonl" \
+      --output "$run/checkpoint_report.json"
+
+The command reads the spawn yaw, run ID, and last phase from the run's
+`result.json`; `--spawn-yaw`, `--run-id`, and `--last-phase` override them.
 
 The report's longest_stable_seconds uses bag reception timestamps and breaks a
 hold when the drone leaves the supplied position or speed limits, or when
@@ -66,9 +75,9 @@ position telemetry has a gap of more than 0.5 seconds. It records the measured
 duration and requested minimum separately; the scenario test owns the
 assertion. Keep timed holds slightly longer than the requested minimum so bag
 sample boundaries do not shorten a measured five-second hold to 4.99 seconds.
-After manual takeoff, allow the vehicle to settle inside the position and speed
-limits before counting the required first hover duration. Stabilized mode can
-need about two extra seconds before that measured hold begins.
+Time a required hover from arrival, and exempt only a short arrival grace from
+the position and speed limits, as `sim_bringup.checks.HoldMonitor` does. Do not
+wait for the vehicle to settle before starting the timer.
 Topic summaries include sample count, first and last timestamps,
 and the largest observed gaps. Failsafe flag and navigation/arming changes
 include their timestamps. Contact intervals include their time from bag start,

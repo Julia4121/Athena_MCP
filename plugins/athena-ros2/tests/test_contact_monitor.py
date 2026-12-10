@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_bringup"))
 
-from sim_bringup import contact_monitor  # noqa: E402
+from sim_bringup import contact_monitor
 
 
 def test_contact_pair_starts_new_interval_after_quiet_gap(monkeypatch) -> None:

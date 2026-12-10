@@ -1,4 +1,4 @@
-"""Repository placement checks for bringup and new feature packages."""
+"""Repository placement checks for new feature packages."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from repositories import prepare_bringup, prepare_feature, repository_layout
+from repositories import prepare_feature, repository_layout
 
 
 def _repo(path: Path, *packages: str) -> None:
@@ -26,27 +26,6 @@ class RepositoryPlacementTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.workspace = Path(self.temporary.name)
         (self.workspace / "src").mkdir()
-        self.template = self.workspace / "template"
-        self.template.mkdir()
-        (self.template / "package.xml").write_text("<package><name>sim_bringup</name></package>\n")
-
-    def test_reuses_existing_athena_repository_and_seeds_sim_bringup(self) -> None:
-        root = self.workspace / "src/athena_01"
-        _repo(root, "atlas_bringup")
-        result = prepare_bringup(self.workspace, "Julia4121", self.template)
-        self.assertFalse(result["created_repository"])
-        self.assertTrue(result["atlas_bringup_present"])
-        self.assertTrue((root / "sim_bringup/package.xml").is_file())
-
-    def test_creates_athena_repository_when_missing(self) -> None:
-        with patch("repositories._token_for_owner", return_value="test-token"), patch(
-            "repositories._create_private_repository", return_value="git@github.com:Julia4121/athena_01.git"
-        ) as create:
-            result = prepare_bringup(self.workspace, "Julia4121", self.template)
-        create.assert_called_once_with("athena_01", "Julia4121", "test-token")
-        self.assertTrue(result["created_repository"])
-        self.assertFalse(result["atlas_bringup_present"])
-        self.assertTrue((self.workspace / "src/athena_01/sim_bringup/package.xml").is_file())
 
     def test_adds_feature_to_single_repository_workspace(self) -> None:
         root = self.workspace / "src/drone_workspace"
@@ -67,6 +46,13 @@ class RepositoryPlacementTests(unittest.TestCase):
         self.assertEqual(result["package_path"], str(self.workspace / "src/new_sensor"))
         self.assertFalse(result["created_repository"])
 
+    def test_first_feature_uses_the_workspace_checkout(self) -> None:
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.workspace)], check=True)
+        result = prepare_feature(self.workspace, "new_sensor", "Julia4121")
+        self.assertEqual(result["repository"], str(self.workspace))
+        self.assertEqual(result["package_path"], str(self.workspace / "src/new_sensor"))
+        self.assertFalse(result["created_repository"])
+
     def test_creates_named_repo_in_separate_repository_workspace(self) -> None:
         for name in ("drone_bringup", "px4_ros_bridge", "offboard_trajectory"):
             _repo(self.workspace / "src" / name, name)
@@ -74,7 +60,7 @@ class RepositoryPlacementTests(unittest.TestCase):
             "repositories._create_private_repository", return_value="git@github.com:Julia4121/new_sensor.git"
         ) as create:
             result = prepare_feature(self.workspace, "new_sensor", "Julia4121")
-        create.assert_called_once_with("new_sensor", "Julia4121", "test-token")
+        create.assert_called_once_with("new_sensor", "test-token")
         self.assertEqual(result["repository"], str(self.workspace / "src/new_sensor"))
         self.assertEqual(result["package_path"], str(self.workspace / "src/new_sensor"))
         self.assertTrue(result["created_repository"])

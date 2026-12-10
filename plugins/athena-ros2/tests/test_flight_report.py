@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_bringup"))
 
 from sim_bringup.flight_report import (
@@ -19,6 +21,25 @@ from sim_bringup.flight_report import (
 
 def _sample(seconds: float, x: float, speed: float = 0.0) -> PositionSample:
     return PositionSample(int(seconds * 1e9), x, 0.0, 2.0, speed)
+
+
+@pytest.mark.parametrize(("airborne", "final_status_time", "expected"), [
+    (False, 4, False),
+    (True, 1, False),
+    (True, 4, True),
+])
+def test_touchdown_evidence_requires_flight_and_post_airborne_disarm(
+    tmp_path: Path, airborne: bool, final_status_time: int, expected: bool,
+) -> None:
+    statuses = [
+        {"wall_time_ns": 0, "nav_state": 14, "arming_state": 2, "arming_state_name": "armed", "failsafe": False},
+        {"wall_time_ns": final_status_time, "nav_state": 18, "arming_state": 1,
+         "arming_state_name": "disarmed", "failsafe": False},
+    ]
+    land_states = [{"wall_time_ns": 2, "landed": not airborne}, {"wall_time_ns": 3, "landed": True}]
+    report = build_report(tmp_path, [_sample(0, 0)], statuses, land_states, [], [])
+    assert report["airborne_observed"] is airborne
+    assert report["ended_landed_and_disarmed"] is expected
 
 
 def test_hold_breaks_on_motion_and_missing_telemetry() -> None:
@@ -158,3 +179,22 @@ def test_topic_gap_summary_reports_largest_receive_time_gaps() -> None:
             {"start_wall_time_ns": 500_000_000, "end_wall_time_ns": 600_000_000, "duration_seconds": 0.1},
         ],
     }
+
+
+def test_px4_topic_versions_prefer_the_unversioned_name_then_the_newest() -> None:
+    from sim_bringup.topics import preferred_topic, topic_versions
+
+    names = ["/fmu/out/vehicle_status_v2", "/fmu/out/vehicle_status_v10", "/fmu/out/vehicle_status_v1x", "/other"]
+    assert topic_versions(names, "/fmu/out/vehicle_status") == [
+        "/fmu/out/vehicle_status_v2", "/fmu/out/vehicle_status_v10",
+    ]
+    assert preferred_topic(names, "/fmu/out/vehicle_status") == "/fmu/out/vehicle_status_v10"
+    assert preferred_topic([*names, "/fmu/out/vehicle_status"], "/fmu/out/vehicle_status") == "/fmu/out/vehicle_status"
+    assert preferred_topic(names, "/fmu/out/battery_status") is None
+
+
+def test_report_takes_run_identity_from_arguments_before_result_json(tmp_path: Path) -> None:
+    (tmp_path / "result.json").write_text(json.dumps({"run_id": "from-file", "last_phase": "test"}))
+    assert build_report(tmp_path, [_sample(0, 0)], [], [], [], [])["run_id"] == "from-file"
+    report = build_report(tmp_path, [_sample(0, 0)], [], [], [], [], run_id="given", last_phase="test_finished")
+    assert (report["run_id"], report["last_phase"]) == ("given", "test_finished")

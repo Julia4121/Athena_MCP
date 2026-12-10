@@ -1,23 +1,115 @@
 """Local MCP server for Athena ROS 2 tools."""
 
+import argparse
+import inspect
+import json
 import os
-import signal
+import re
+import shlex
 import subprocess
+import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from functools import wraps
 from pathlib import Path
 
+from anyio import to_thread
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import validate_call
+from pydantic_core import to_jsonable_python
+
+from atlas_stage import atlas_build_args
+from development_container import DevelopmentContainer
+from processes import stop_group, tail
 from simulation import config
-from simulation.runner import ApplicationLaunch, SpawnPose, ros_runtime_environment, run_test
-from simulation.world import WorldObject, build_world_file
+from simulation.runner import (
+    BUNDLED_SCAFFOLD,
+    ApplicationLaunch,
+    SpawnPose,
+    ros_runtime_environment,
+    run_test,
+)
+from simulation.world import ModelInclude, WorldObject, build_world_file
+from workspace import CONTAINER_WORKSPACE, colcon_sources, resolve_workspace
 
 mcp = MCPServer("athena-ros2")
+runtimes: dict[Path, DevelopmentContainer] = {}
+WORKER_TOOLS = {}
 
 
-@mcp.tool()
-def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600) -> dict[str, object]:
-    """Run an arbitrary development command inside drone-development."""
+def local_runtime() -> bool:
+    """Run tools in this process when the server already runs inside a ROS/Gazebo/PX4 image."""
+    return os.environ.get("ATHENA_LOCAL_RUNTIME") == "1"
+
+
+def development_tool(function):
+    signature = inspect.signature(function)
+    WORKER_TOOLS[function.__name__] = validate_call(function)
+
+    @wraps(function)
+    async def call_in_container(*args, **kwargs):
+        # The MCP SDK replaces any other exception's text with a bare "Error
+        # executing tool", which leaves the agent guessing at a bad argument
+        # or missing input. Report Athena's own message instead.
+        try:
+            return await run_tool(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+    async def run_tool(*args, **kwargs):
+        arguments = signature.bind(*args, **kwargs).arguments
+        workspace = resolve_workspace(arguments.pop("project_dir", None))
+        if local_runtime():
+            # No development container or px4_msgs staging: the caller's image
+            # provides the ROS underlay and mounts the workspace at /home/ws.
+            if workspace != CONTAINER_WORKSPACE:
+                raise ValueError(f"ATHENA_LOCAL_RUNTIME needs the workspace at {CONTAINER_WORKSPACE}; got {workspace}.")
+            worker = WORKER_TOOLS[function.__name__]
+            arguments = to_jsonable_python(arguments)
+            return await to_thread.run_sync(lambda: worker(**arguments))
+        if workspace not in runtimes:
+            runtimes[workspace] = DevelopmentContainer(workspace=workspace)
+        runtime = runtimes[workspace]
+        arguments = to_jsonable_python(arguments)
+        return await to_thread.run_sync(runtime.call, function.__name__, arguments)
+
+    mcp.add_tool(call_in_container)
+    return function
+
+
+def dev_exec_environment() -> dict[str, str]:
+    """ROS environment with the bundled sim_bringup helpers and Atlas's FlightSession importable.
+
+    The paths are appended before the shell sources ROS and the workspace, so
+    packages built in the workspace still take precedence.
+    """
+
+    environment = ros_runtime_environment(CONTAINER_WORKSPACE)
+    atlas = BUNDLED_SCAFFOLD.parent / "atlas_bringup"
+    environment["PYTHONPATH"] = os.pathsep.join(
+        part for part in (environment.get("PYTHONPATH", ""), str(BUNDLED_SCAFFOLD), str(atlas)) if part
+    )
+    return environment
+
+
+OUTPUT_TAIL_BYTES = 32000
+
+
+@development_tool
+def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600,
+             project_dir: str | None = None) -> dict[str, object]:
+    """Run a bash command in the session's ROS 2 Jazzy container.
+
+    The workspace is mounted at /home/ws. ROS and, once built, the workspace's
+    install/setup.bash are already sourced, and sim_bringup and atlas_bringup are importable. The
+    full output goes to log_path under /home/ws/agent/athena/commands;
+    output_tail holds its last 32 KB. After timeout_seconds (1 to 3600) the
+    command's process group is stopped and timed_out is true. Pass the Codex
+    launch folder as project_dir.
+    """
 
     if not command.strip():
         raise ValueError("command must not be empty")
@@ -25,10 +117,10 @@ def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600) ->
         raise ValueError("timeout_seconds must be between 1 and 3600")
     directory = Path(cwd).resolve()
     if not directory.is_dir():
-        raise ValueError(f"cwd does not exist in drone-development: {cwd}")
+        raise ValueError(f"cwd does not exist in the development container: {cwd}")
     logs = Path("/home/ws/agent/athena/commands")
     logs.mkdir(parents=True, exist_ok=True)
-    name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    name = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     log_path = logs / f"{name}.log"
     shell = (
         "source /opt/ros/jazzy/setup.bash && "
@@ -39,65 +131,113 @@ def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600) ->
         process = subprocess.Popen(
             ["bash", "-lc", shell], cwd=directory, stdout=log,
             stderr=subprocess.STDOUT, start_new_session=True,
-            env=ros_runtime_environment(),
+            env=dev_exec_environment(),
         )
         timed_out = False
         try:
             exit_code = process.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                exit_code = process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                exit_code = process.wait()
-    with log_path.open("rb") as log:
-        log.seek(max(0, log_path.stat().st_size - 32000))
-        output_tail = log.read().decode(errors="replace")
+            exit_code = stop_group(process)
     return {
         "exit_code": exit_code,
         "timed_out": timed_out,
         "log_path": str(log_path),
-        "output_tail": output_tail,
+        "output_tail": tail(log_path, OUTPUT_TAIL_BYTES),
     }
 
 
-@mcp.tool()
+@development_tool
+def build_packages(packages: list[str], project_dir: str | None = None) -> dict[str, object]:
+    """Build named ROS packages and their workspace dependencies with colcon.
+
+    Stages the pinned px4_msgs first when a package depends on it. Returns the
+    same fields as dev_exec. Pass the Codex launch folder as project_dir.
+    """
+    if not packages or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", package) for package in packages):
+        raise ValueError("Provide at least one valid ROS package name.")
+    command = ["colcon", "build", *colcon_sources(CONTAINER_WORKSPACE), "--packages-up-to", *packages]
+    return dev_exec(shlex.join(command))
+
+
+def build_atlas(scaffold: str, install: str, targets: list[str]) -> dict[str, object]:
+    dependencies = ["colcon", "build", *colcon_sources(CONTAINER_WORKSPACE), "--packages-up-to", *targets]
+    return dev_exec(
+        shlex.join(dependencies) + " && source /home/ws/install/setup.bash && " + shlex.join(atlas_build_args(scaffold, install)),
+        timeout_seconds=1200,
+    )
+
+
+WORKER_TOOLS["build_atlas"] = validate_call(build_atlas)
+
+
+@development_tool
 def build_world(
-    workspace_path: str,
     base_world_sdf: str,
     output_world_sdf: str,
-    objects: list[WorldObject],
+    objects: list[WorldObject] | None = None,
+    project_dir: str | None = None,
+    model_includes: list[ModelInclude] | None = None,
 ) -> dict[str, object]:
-    """Add pillars, tables, chairs, and boxes to a copy of an empty supported room SDF."""
+    """Add objects to an SDF world copy and validate it with Gazebo.
 
-    return build_world_file(workspace_path, base_world_sdf, output_world_sdf, objects)
+    objects places pillars, tables, chairs, and boxes on the floor of a
+    supported empty room. model_includes places arbitrary Gazebo models by URI
+    and instance name in any single named world, including populated scenes.
+    Poses use world ENU metres and roll, pitch, yaw in radians. Put local models
+    under /home/ws/models/<name>/ and use model://<name>. For a bundled AprilTag
+    use model://apriltag_36h11_0. Output must be a different path under /home/ws.
+    """
+
+    return build_world_file(CONTAINER_WORKSPACE, base_world_sdf, output_world_sdf, objects, model_includes)
 
 
-@mcp.tool()
+@development_tool
 def run_simulation_test(
-    workspace_path: str,
     world_sdf: str,
     spawn_pose: SpawnPose,
+    test_argv: list[str],
     drone_sdf: str | None = None,
     application_launch: ApplicationLaunch | None = None,
-    test_argv: list[str] | None = None,
     timeout_seconds: int = config.TEST_TIMEOUT_SECONDS,
     record_topics: list[str] | None = None,
     px4_parameters: dict[str, int | float] | None = None,
     source_repository_path: str | None = None,
     disable_rendering_sensors: bool = False,
     drone_model: config.DroneModel = "x500",
+    test_kind: config.TestKind = "flight",
+    headed: bool = False,
+    project_dir: str | None = None,
+    aaa_scenario_id: str | None = None,
 ) -> dict[str, object]:
-    """Run a Gazebo, PX4, and ROS test and return observed evidence.
+    """Start Gazebo, PX4 SITL, and a rosbag, run test_argv, and return the observed evidence.
 
-    Supply drone_sdf for the default X500-compatible model, or select
-    drone_model="dev_drone" to use the bundled Dev model.
+    test_argv is the scenario command, run from /home/ws, for example
+    ["python3", "/home/ws/agent/athena/tests/hover.py"]. Paths are container
+    paths under /home/ws. spawn_pose is in Gazebo world coordinates (ENU,
+    metres, radians); put z_m on the floor surface, plus 0.058 m for the Dev
+    drone. application_launch starts an installed ROS launch file before the
+    test.
+
+    drone_model="dev_drone" uses the bundled Dev SDF and its PX4 parameters;
+    drone_sdf replaces that SDF. The default "x500" model needs drone_sdf.
+
+    test_kind: "flight" must take off, touch down, and disarm, with no
+    unplanned failsafe and no contact other than landing gear on the floor.
+    "failsafe" tests a planned PX4 response. "diagnostic" is ground-only.
+
+    Set headed=True when the user wants to watch the run in a Gazebo window.
+    For an AAA test, set aaa_scenario_id to check the installed Atlas runner
+    and the committed scenario before test_argv begins, and to publish the
+    Gazebo drone pose as Vicon on /vicon/tas/tas, which AAA's pinned
+    px4_ros_bridge feeds to PX4 to fuse with the AAA estimator settings
+    instead of GNSS. Provide the clean
+    source_repository_path and application_launch with drone_model="dev_drone".
+    Replay the scenario with atlas_bringup.simulate_scenario as test_argv.
     """
 
     return run_test(
-        workspace_path,
+        CONTAINER_WORKSPACE,
         drone_sdf,
         world_sdf,
         spawn_pose,
@@ -109,8 +249,26 @@ def run_simulation_test(
         source_repository_path,
         disable_rendering_sensors,
         drone_model=drone_model,
+        test_kind=test_kind,
+        headed=headed,
+        aaa_scenario_id=aaa_scenario_id,
     )
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", choices=WORKER_TOOLS)
+    args = parser.parse_args()
+    if args.worker:
+        result = WORKER_TOOLS[args.worker](**json.load(sys.stdin))
+        json.dump(result, sys.stdout)
+    else:
+        try:
+            mcp.run()
+        finally:
+            for runtime in runtimes.values():
+                runtime.close()
+
+
 if __name__ == "__main__":
-    mcp.run()
+    main()

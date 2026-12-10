@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+
 from scaffold.sim_bringup.sim_bringup.startup import _sensor_bridges
 from simulation import runner
 from simulation.config import DEV_DRONE_SDF, MODEL_ROOT
@@ -23,6 +24,9 @@ DRONE_SDF = """<sdf version="1.6"><model name="drone"><link name="base">
 </link><plugin filename="gz-sim-sensors-system"/></model></sdf>"""
 WORLD_SDF = """<sdf version="1.6"><world name="environment">
 <plugin filename="gz-sim-sensors-system"/><plugin filename="gz-sim-physics-system"/>
+<plugin filename="gz-sim-imu-system"/><plugin filename="gz-sim-magnetometer-system"/>
+<plugin filename="gz-sim-air-pressure-system"/><plugin filename="gz-sim-navsat-system"/>
+<spherical_coordinates><latitude_deg>47.4</latitude_deg><longitude_deg>8.5</longitude_deg></spherical_coordinates>
 <model name="room"><link name="floor"><collision name="floor">
 <geometry><box><size>10 10 1</size></box></geometry>
 </collision><sensor name="room_camera" type="camera"/></link></model></world></sdf>"""
@@ -83,7 +87,7 @@ def test_bundled_dev_assets_resolve_after_nonvisual_preparation(tmp_path: Path) 
     install = tmp_path / "install"
     install.mkdir()
     (install / "setup.bash").touch()
-    runner._preflight(tmp_path, DEV_DRONE_SDF, world, 10)
+    runner._preflight(DEV_DRONE_SDF, world, 10)
 
     prepared, _ = runner._nonvisual_sdfs(DEV_DRONE_SDF, world, tmp_path)
     original = ET.parse(DEV_DRONE_SDF).getroot()
@@ -106,29 +110,23 @@ def test_bundled_dev_assets_resolve_after_nonvisual_preparation(tmp_path: Path) 
     assert camera_bridges.isdisjoint(_sensor_bridges(prepared))
 
 
-@pytest.mark.parametrize(("drone_model", "drone_sdf", "message"), [
-    ("x500", None, "drone_sdf is required"),
-    ("dev_drone", "custom.sdf", "Omit drone_sdf"),
-    ("unknown", None, "Unsupported drone_model"),
-])
-def test_model_selection_errors_are_preflight_diagnostics(
-    tmp_path: Path, drone_model: str, drone_sdf: str | None, message: str,
-) -> None:
+def test_model_selection_errors_are_preflight_diagnostics(tmp_path: Path) -> None:
     result = runner.run_test(
-        str(tmp_path), drone_sdf, str(tmp_path / "world.sdf"),
+        str(tmp_path), None, str(tmp_path / "world.sdf"),
         runner.SpawnPose(x_m=0, y_m=0, z_m=0), None, ["true"],
-        drone_model=drone_model,
+        drone_model="x500",
     )
     assert result["last_phase"] == "preflight"
-    assert message in result["failure_summary"]["reason"]
+    assert "drone_sdf is required" in result["failure_summary"]["reason"]
     assert not result["process_exit_codes"]
+    assert (tmp_path / "agent/athena/simulation" / result["run_id"] / "result.json").is_file()
 
 
-@pytest.mark.parametrize(("separate_application", "use_dev_drone"), [
-    (False, False), (True, False), (False, True),
+@pytest.mark.parametrize(("separate_application", "use_dev_drone", "custom_drone"), [
+    (False, False, True), (True, False, True), (False, True, False), (False, True, True),
 ])
 def test_runner_can_use_test_owned_or_separate_application(
-    monkeypatch, tmp_path: Path, separate_application: bool, use_dev_drone: bool,
+    monkeypatch, tmp_path: Path, separate_application: bool, use_dev_drone: bool, custom_drone: bool,
 ) -> None:
     drone, world = _assets(tmp_path)
     workspace = tmp_path / "workspace"
@@ -137,16 +135,25 @@ def test_runner_can_use_test_owned_or_separate_application(
     monkeypatch.setattr(runner, "SIMULATION_LOCK_PATH", lock)
     monkeypatch.setattr(runner, "_preflight", lambda *_args: None)
     monkeypatch.setattr(runner, "_source_revision", lambda *_args: None)
-    monkeypatch.setattr(runner, "_source_env", lambda *_args: {})
-    monkeypatch.setattr(runner, "_sim_bringup_source", lambda *_args: workspace / "src/sim_bringup")
+    source_env = Mock(side_effect=lambda *_args: {})
+    monkeypatch.setattr(runner, "_source_env", source_env)
     monkeypatch.setattr(runner, "_read_status", lambda *_args: {"phase": "ready"})
     monkeypatch.setattr(runner, "_cleanup_bringup_children", lambda *_args: {})
     monkeypatch.setattr(runner, "list_topics_with_status", lambda *_args: ["/fmu/out/vehicle_status"])
     monkeypatch.setattr(runner, "contact_topics", lambda *_args: [])
     monkeypatch.setattr(runner, "select_topics", lambda *_args: (["/fmu/out/vehicle_status"], []))
     monkeypatch.setattr(runner, "wait_for_recording", lambda *_args: True)
-    monkeypatch.setattr(runner, "_stop", lambda *_args: 0)
-    monkeypatch.setattr(runner, "_generate_flight_report", lambda *_args: None)
+    monkeypatch.setattr(runner, "stop_group", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(runner, "_observe_flight_end", lambda *_args, **_kwargs: {
+        "landed": True, "disarmed": True, "recovery_attempted": False,
+    })
+
+    def report(_run_dir, _run_env, result):
+        result["flight_report"] = {"summary": {
+            "airborne_observed": True, "ended_landed_and_disarmed": True,
+        }}
+
+    monkeypatch.setattr(runner, "_generate_flight_report", report)
     monkeypatch.setattr(runner.time, "sleep", lambda *_args: None)
     validate_application = Mock()
     monkeypatch.setattr(runner, "_validate_application_launch", validate_application)
@@ -154,6 +161,8 @@ def test_runner_can_use_test_owned_or_separate_application(
     commands: list[list[str]] = []
 
     def run_command(command, **_kwargs):
+        application_build = "--packages-up-to" in command
+        assert source_env.call_count == (2 if separate_application and not application_build else 1)
         commands.append(command)
         return subprocess.CompletedProcess(command, 0, stdout="/tmp/px4_msgs", stderr="")
 
@@ -188,7 +197,7 @@ def test_runner_can_use_test_owned_or_separate_application(
     )
 
     result = runner.run_test(
-        str(workspace), None if use_dev_drone else str(drone), str(world),
+        str(workspace), str(drone) if custom_drone else None, str(world),
         runner.SpawnPose(x_m=0, y_m=0, z_m=0), launch,
         ["python3", "mission.py"], disable_rendering_sensors=True, **model_inputs,
     )
@@ -196,6 +205,9 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert result["test_exit_code"] == (0 if separate_application else 1)
     if not separate_application:
         assert result["failure_summary"]["reason"] == "Test exited 1"
+    else:
+        assert result["diagnostics"] == []
+    assert result["flight_completion"]["recorded_landing_and_disarm"] is True
     assert result["preparation"]["disable_rendering_sensors"] is True
     assert Path(result["artifacts"]["effective_world_sdf"]).is_file()
     assert result["phase_seconds"]["test"] >= 0
@@ -206,8 +218,9 @@ def test_runner_can_use_test_owned_or_separate_application(
     assert result["inputs"]["px4_parameters"] == launch_parameters
     if use_dev_drone:
         assert result["inputs"]["drone_model"] == "dev_drone"
-        assert result["inputs"]["drone_sdf"] == str(DEV_DRONE_SDF)
-        assert result["inputs"]["drone_sha256"] == runner._sha256(DEV_DRONE_SDF)
+        selected_sdf = drone if custom_drone else DEV_DRONE_SDF
+        assert result["inputs"]["drone_sdf"] == str(selected_sdf)
+        assert result["inputs"]["drone_sha256"] == runner._sha256(selected_sdf)
         assert launch_parameters["CA_ROTOR0_PY"] == 0.126569
         assert launch_parameters["SIM_GZ_EC_MAX4"] == 2105
         assert launch_parameters["MPC_THR_HOVER"] == 0.35
@@ -216,7 +229,81 @@ def test_runner_can_use_test_owned_or_separate_application(
         assert result["inputs"]["drone_sdf"] == str(drone)
         assert launch_parameters == {}
     assert any(command[0] == "python3" for command in started)
-    assert any(command[:3] == ["ros2", "launch", "demo"] for command in started) == separate_application
+    # The app's PX4 control topics run through the test's FlightSession guard.
+    wrapped = [command for command in started if command[:4] == ["ros2", "launch", "sim_bringup", "feature_application.launch.py"]]
+    assert bool(wrapped) == separate_application
+    if separate_application:
+        assert "application_package:=demo" in wrapped[0]
     assert any("--packages-up-to" in command for command in commands) == separate_application
+    assert source_env.call_count == (3 if separate_application else 2)
     assert validate_application.called == separate_application
     assert ("application_launch" in result["phase_seconds"]) == separate_application
+
+
+def test_test_command_must_be_executable(tmp_path: Path) -> None:
+    script = tmp_path / "scenario.py"
+    script.write_text("print('ok')\n")
+    with pytest.raises(ValueError, match="not executable"):
+        runner._require_executable("./scenario.py", tmp_path)
+    runner._require_executable("python3", tmp_path)
+    script.chmod(0o755)
+    runner._require_executable(str(script), tmp_path)
+
+
+def test_preflight_names_missing_flight_sensor_systems(tmp_path: Path) -> None:
+    _, world = _assets(tmp_path)
+    world.write_text(
+        WORLD_SDF.replace('<plugin filename="gz-sim-imu-system"/>', '').replace(
+            '<plugin filename="gz-sim-navsat-system"/>', ''
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as error:
+        runner._preflight(DEV_DRONE_SDF, world, 10)
+    message = str(error.value)
+    assert '<plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>' in message
+    assert '<plugin filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>' in message
+    assert "magnetometer" not in message
+
+
+@pytest.mark.parametrize("navsat", [True, False])
+def test_preflight_requires_spherical_coordinates_for_simulated_sensors(tmp_path: Path, navsat: bool) -> None:
+    _, world = _assets(tmp_path)
+    drone = DEV_DRONE_SDF
+    text = WORLD_SDF
+    if not navsat:
+        model = ET.parse(DEV_DRONE_SDF)
+        link = model.find("./model/link[@name='base_link']")
+        link.remove(link.find("sensor[@type='navsat']"))
+        drone = tmp_path / "no_gps.sdf"
+        model.write(drone, encoding="utf-8")
+        text = text.replace('<plugin filename="gz-sim-navsat-system"/>', '')
+
+    world.write_text(text, encoding="utf-8")
+    runner._preflight(drone, world, 10)
+
+    start = text.index("<spherical_coordinates>")
+    end = text.index("</spherical_coordinates>") + len("</spherical_coordinates>")
+    world.write_text(text[:start] + text[end:], encoding="utf-8")
+    with pytest.raises(ValueError, match="spherical_coordinates") as error:
+        runner._preflight(drone, world, 10)
+    assert "magnetometer" in str(error.value)
+    assert ("navsat" in str(error.value)) == navsat
+
+
+def test_aaa_replay_rejects_px4_parameters_that_change_the_vicon_estimator(monkeypatch, tmp_path):
+    monkeypatch.setattr(runner, "_require_executable", lambda *_args: None)
+    monkeypatch.setattr(runner, "_resolve_drone_sdf", lambda *_args: tmp_path / "drone.sdf")
+    monkeypatch.setattr(runner, "_preflight", lambda *_args: None)
+    monkeypatch.setattr(runner, "aaa_vision_parameters", lambda: {"EKF2_EV_CTRL": 15, "EKF2_GPS_CTRL": 0})
+
+    def check(parameters, aaa=True):
+        return runner._check_inputs(
+            tmp_path, "dev_drone", None, tmp_path / "world.sdf", ["python3"], 60, None, parameters, False, aaa,
+        )[1]
+
+    with pytest.raises(ValueError, match="must not change EKF2_GPS_CTRL"):
+        check({"EKF2_GPS_CTRL": 7, "MPC_XY_VEL_MAX": 1.0})
+    # Restating the AAA value, tuning other parameters, or a non-AAA run are all allowed.
+    assert check({"EKF2_EV_CTRL": 15, "MPC_XY_VEL_MAX": 1.0})["EKF2_GPS_CTRL"] == 0
+    assert check({"EKF2_GPS_CTRL": 7}, aaa=False)["EKF2_GPS_CTRL"] == 7

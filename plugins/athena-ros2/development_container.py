@@ -1,0 +1,291 @@
+"""Own one on-demand, isolated development container per MCP server."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import nullcontext
+from pathlib import Path
+
+from simulation.config import PLUGIN_ROOT
+from workspace import (
+    git,
+    needs_px4,
+    platform_root,
+    prepare_directories,
+    px4_msgs_cache,
+    resolve_workspace,
+    restore_px4_msgs,
+    ros_packages,
+    save_px4_msgs,
+    stage_dependencies,
+    workspace_lock,
+)
+
+IDLE_SECONDS = 300
+IMAGE = "drone-development-jazzy:latest"
+CONTAINER_PLUGIN = "/opt/athena_ros2_plugin"
+X11_SOCKETS = Path("/tmp/.X11-unix")
+CONTAINER_XAUTHORITY = "/run/athena-xauthority"
+
+
+def _desktop_display() -> tuple[str, str] | None:
+    """Find the local X11 or XWayland display, even from a background Codex process."""
+
+    display = os.environ.get("DISPLAY", "")
+    authority = os.environ.get("XAUTHORITY", "")
+    if not display:
+        manager_env = os.environ.copy()
+        manager_env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        try:
+            result = subprocess.run(
+                ["systemctl", "--user", "show-environment"],
+                env=manager_env, capture_output=True, text=True, check=True, timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        desktop = dict(line.split("=", 1) for line in result.stdout.splitlines()
+                       if line.startswith(("DISPLAY=", "XAUTHORITY=")))
+        display = desktop.get("DISPLAY", "")
+        authority = desktop.get("XAUTHORITY", "")
+    match = re.fullmatch(r"(?:unix)?:([0-9]+)(?:\.[0-9]+)?", display)
+    if not match or not (X11_SOCKETS / f"X{match[1]}").is_socket():
+        return None
+    return display, authority or str(Path.home() / ".Xauthority")
+
+
+class DevelopmentContainer:
+    def __init__(self, *, platform: Path | None = None, workspace: Path | None = None,
+                 idle_seconds: float = IDLE_SECONDS) -> None:
+        self.platform = (platform or platform_root()).resolve()
+        self.workspace = (workspace or resolve_workspace()).resolve()
+        self.name = f"athena-dev-{uuid.uuid4().hex[:12]}"
+        self.idle_seconds = idle_seconds
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen | None = None
+        self._timer: threading.Timer | None = None
+        self._idle_deadline: float | None = None
+        self._active = 0
+        self._closed = False
+        self._px4_cache: Path | bool | None = None
+        self._x11_auth: tempfile.TemporaryDirectory | None = None
+
+    def _display_options(self) -> list[str]:
+        desktop = _desktop_display()
+        if desktop is None:
+            return []
+        display, authority = desktop
+        options = ["--env", f"DISPLAY={display}", "--volume", f"{X11_SOCKETS}:{X11_SOCKETS}:ro"]
+        try:
+            entries = subprocess.run(
+                ["xauth", "-f", authority, "nlist", display],
+                capture_output=True, check=True, timeout=3,
+            ).stdout.splitlines()
+            if not entries:
+                return options
+            self._x11_auth = tempfile.TemporaryDirectory(prefix="athena-x11-")
+            cookie = Path(self._x11_auth.name) / "Xauthority"
+            cookie.touch(mode=0o600)
+            # FamilyWild lets the selected display cookie match inside Docker's hostname.
+            subprocess.run(
+                ["xauth", "-f", str(cookie), "nmerge", "-"],
+                input=b"".join(b"ffff" + entry[4:] + b"\n" for entry in entries),
+                capture_output=True, check=True, timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            self._clear_display_auth()
+            return options
+        return [*options, "--env", f"XAUTHORITY={CONTAINER_XAUTHORITY}",
+                "--volume", f"{cookie}:{CONTAINER_XAUTHORITY}:ro"]
+
+    def _clear_display_auth(self) -> None:
+        if self._x11_auth is not None:
+            self._x11_auth.cleanup()
+            self._x11_auth = None
+
+    def _start(self) -> None:
+        if self._process is not None and self._process.poll() is None:
+            return
+        if self._process is not None:
+            self._stop()
+        if not (self.platform / "containers/development/dev_shell.sh").is_file():
+            raise ValueError(f"Set ATHENA_PLATFORM_ROOT to the drone_platform checkout. Checked {self.platform}.")
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        command = [
+            "docker", "run", "--rm", "--interactive", "--init", "--pull=never",
+            "--name", self.name, "--label", "io.athena.role=development",
+            "--network", "bridge", "--ipc", "private",
+            "--env", "ROS_DOMAIN_ID=145", "--env", "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST",
+            "--env", "TZ=" + os.environ.get("TZ", "Europe/Zurich"),
+            "--volume", f"{self.platform}:/opt/drone_platform:ro",
+            "--volume", f"{self.workspace}:/home/ws:rw",
+            "--volume", f"{PLUGIN_ROOT}:{CONTAINER_PLUGIN}:ro",
+        ]
+        # Linked worktrees point outside their checkout for Git's index and refs.
+        if (self.workspace / ".git").is_file():
+            for directory in sorted({
+                git(self.workspace, "rev-parse", "--absolute-git-dir"),
+                git(self.workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+            }):
+                if not Path(directory).is_relative_to(self.workspace):
+                    command.extend(["--volume", f"{directory}:{directory}:ro"])
+        if Path("/dev/dri").is_dir():
+            command.extend(["--device", "/dev/dri"])
+        if (socket := os.environ.get("SSH_AUTH_SOCK")) and Path(socket).is_socket():
+            command.extend(["--env", "SSH_AUTH_SOCK=/ssh-agent", "--volume", f"{socket}:/ssh-agent"])
+        known_hosts = Path.home() / ".ssh/known_hosts"
+        if known_hosts.is_file():
+            command.extend(["--volume", f"{known_hosts}:/etc/ssh/ssh_known_hosts:ro"])
+        if data := os.environ.get("DATA_DIR"):
+            data_path = Path(data).expanduser().resolve()
+            data_path.mkdir(parents=True, exist_ok=True)
+            command.extend(["--volume", f"{data_path}:/data:rw"])
+
+        # The attached stdin pipe keeps cat alive. Closing it or losing this
+        # server makes the container exit and lets Docker remove it.
+        try:
+            command.extend(self._display_options())
+            self._process = subprocess.Popen(
+                [*command, IMAGE, "sh", "-c", "exec cat >/dev/null"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if self._process.poll() is not None:
+                    raise RuntimeError(f"Docker could not start {IMAGE}. Build the Athena development image first.")
+                info = subprocess.run(
+                    ["docker", "inspect", "--format", "{{.State.Running}}", self.name],
+                    capture_output=True, text=True, timeout=5, check=False,
+                )
+                if info.returncode == 0 and info.stdout.strip() == "true":
+                    return
+                time.sleep(0.1)
+            raise TimeoutError(f"Docker did not start {self.name} in time.")
+        except BaseException:
+            self._stop()
+            raise
+
+    def _stop(self) -> None:
+        process = self._process
+        if process is None:
+            self._clear_display_auth()
+            return
+        self._process = None
+        process.stdin.close()
+        try:
+            process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            try:
+                subprocess.run(["docker", "stop", "--timeout", "3", self.name],
+                               stdout=subprocess.DEVNULL, timeout=8, check=False)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        finally:
+            self._clear_display_auth()
+
+    def _expire(self, deadline: float) -> None:
+        with self._lock:
+            if self._active == 0 and self._idle_deadline == deadline:
+                self._timer = None
+                self._idle_deadline = None
+                self._stop()
+
+    def _cancel_idle_timer(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self._idle_deadline = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._cancel_idle_timer()
+            if self._active == 0:
+                self._stop()
+
+    def call(
+        self, tool: str, arguments: dict, *, dependencies: str | None = None, workspace_locked: bool = False,
+    ) -> dict:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("The Athena session is closed.")
+            self._cancel_idle_timer()
+            self._active += 1
+        try:
+            # Keep general debugging commands usable while a build or simulation owns the workspace.
+            writes_build = tool in {"build_packages", "build_atlas", "run_simulation_test"} or (
+                tool == "dev_exec" and re.search(r"\bcolcon\b", arguments.get("command", "")) is not None
+            )
+            guard = workspace_lock(self.workspace) if not workspace_locked and (writes_build or dependencies) else nullcontext()
+            with guard:
+                prepare_directories(self.workspace)
+                discovered = None
+                if dependencies is None and tool in {"build_packages", "run_simulation_test"}:
+                    # One scan serves the dependency check, the cache restore, and staging.
+                    discovered = list(ros_packages(self.workspace))
+                    if tool == "run_simulation_test" and arguments.get("aaa_scenario_id"):
+                        dependencies = "vicon"
+                    elif tool == "run_simulation_test" or needs_px4(self.workspace, arguments["packages"], discovered):
+                        dependencies = "px4"
+                cache = self._px4_msgs_cache() if dependencies in {"px4", "vicon"} else None
+                if cache:
+                    self._quietly(restore_px4_msgs, cache, discovered)
+                if dependencies:
+                    stage_dependencies(self.platform, self.workspace, dependencies, discovered)
+                with self._lock:
+                    self._start()
+                result = self._call_worker(tool, arguments)
+                if cache and tool == "build_packages" and result.get("exit_code") == 0:
+                    self._quietly(save_px4_msgs, cache)
+                return result
+        finally:
+            with self._lock:
+                self._active -= 1
+                if self._active == 0:
+                    if self._closed:
+                        self._stop()
+                    else:
+                        self._idle_deadline = time.monotonic() + self.idle_seconds
+                        self._timer = threading.Timer(self.idle_seconds, self._expire, args=(self._idle_deadline,))
+                        self._timer.daemon = True
+                        self._timer.start()
+
+    def _px4_msgs_cache(self) -> Path | None:
+        if self._px4_cache is None:
+            try:
+                image = subprocess.run(
+                    ["docker", "image", "inspect", "--format", "{{.Id}}", IMAGE],
+                    capture_output=True, text=True, timeout=10, check=True,
+                ).stdout.strip()
+                self._px4_cache = px4_msgs_cache(self.platform, image) if image else False
+            except (OSError, subprocess.SubprocessError, ValueError):
+                self._px4_cache = False
+        return self._px4_cache or None
+
+    def _quietly(self, action, *arguments) -> None:
+        # The cache only saves time; a failure falls back to cloning and building.
+        try:
+            action(self.workspace, *arguments)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    def _call_worker(self, tool: str, arguments: dict) -> dict:
+        result = subprocess.run([
+            "docker", "exec", "--interactive", "--user", f"{os.getuid()}:{os.getgid()}",
+            "--workdir", CONTAINER_PLUGIN,
+            "--env", "UV_PROJECT_ENVIRONMENT=/home/ws/.athena-mcp-venv",
+            "--env", "UV_CACHE_DIR=/home/ws/.athena-uv-cache",
+            self.name, "uv", "run", "--project", CONTAINER_PLUGIN, "--locked", "python",
+            f"{CONTAINER_PLUGIN}/server.py", "--worker", tool,
+        ], input=json.dumps(arguments), capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise RuntimeError((result.stderr or result.stdout).strip()[-3000:] or f"Athena worker exited {result.returncode}.")
+        return json.loads(result.stdout)
