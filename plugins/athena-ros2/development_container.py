@@ -15,6 +15,8 @@ from pathlib import Path
 
 from simulation.config import PLUGIN_ROOT
 from workspace import (
+    CACHE,
+    CONTAINER_WORKSPACE,
     git,
     needs_px4,
     platform_root,
@@ -124,7 +126,7 @@ class DevelopmentContainer:
             "--env", "ROS_DOMAIN_ID=145", "--env", "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST",
             "--env", "TZ=" + os.environ.get("TZ", "Europe/Zurich"),
             "--volume", f"{self.platform}:/opt/drone_platform:ro",
-            "--volume", f"{self.workspace}:/home/ws:rw",
+            "--volume", f"{self.workspace}:{CONTAINER_WORKSPACE}:rw",
             "--volume", f"{PLUGIN_ROOT}:{CONTAINER_PLUGIN}:ro",
         ]
         # Linked worktrees point outside their checkout for Git's index and refs.
@@ -281,8 +283,8 @@ class DevelopmentContainer:
         result = subprocess.run([
             "docker", "exec", "--interactive", "--user", f"{os.getuid()}:{os.getgid()}",
             "--workdir", CONTAINER_PLUGIN,
-            "--env", "UV_PROJECT_ENVIRONMENT=/home/ws/.athena-mcp-venv",
-            "--env", "UV_CACHE_DIR=/home/ws/.athena-uv-cache",
+            "--env", f"UV_PROJECT_ENVIRONMENT={CONTAINER_WORKSPACE / CACHE}/venv",
+            "--env", f"UV_CACHE_DIR={CONTAINER_WORKSPACE / CACHE}/uv",
             self.name, "uv", "run", "--project", CONTAINER_PLUGIN, "--locked", "python",
             f"{CONTAINER_PLUGIN}/server.py", "--worker", tool,
         ], input=json.dumps(arguments), capture_output=True, text=True, check=False)

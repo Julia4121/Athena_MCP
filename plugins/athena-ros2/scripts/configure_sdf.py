@@ -1,13 +1,51 @@
-"""Generate Athena simulation inputs or inspect the sensors in a drone SDF."""
+"""Request, resolve, or generate Athena simulation inputs and inspect drone sensors."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from uuid import uuid4
+
+CONFIGURATOR_PAGES = {
+    "drone": "drone_configurator/drone.html",
+    "environment": "env_configurator/environment.html",
+}
+EXPORT_ID = re.compile(r"[a-f0-9]{32}")
+
+
+def resolve_export(root: Path, kind: str, request_id: str) -> Path:
+    receipt = root / ".sdf-exports" / "requests" / request_id / f"{kind}.json"
+    try:
+        record = json.loads(receipt.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise FileNotFoundError(f"No {kind} export for this request yet. Generate it from the original Codex link.") from None
+    if (
+        not isinstance(record, dict)
+        or record.get("kind") != kind
+        or record.get("request_id") != request_id
+        or not isinstance(record.get("path"), str)
+    ):
+        raise ValueError("Invalid SDF export receipt.")
+
+    relative_path = Path(record["path"])
+    parts = relative_path.parts
+    filenames = ("drone.sdf", "dev_drone.sdf") if kind == "drone" else ("environment.sdf",)
+    # A receipt must point to a uniquely saved file of the requested kind inside this checkout.
+    if len(parts) != 3 or parts[0] != ".sdf-exports" or not EXPORT_ID.fullmatch(parts[1]) or parts[2] not in filenames:
+        raise ValueError("The receipt does not point to a configurator export of the requested kind.")
+    path = root / relative_path
+    if path.resolve(strict=True) != path:
+        raise ValueError("The saved SDF path must point directly to the configurator export.")
+    sdf = ET.parse(path).getroot()
+    element = "model" if kind == "drone" else "world"
+    if sdf.tag != "sdf" or sdf.find(element) is None:
+        raise ValueError(f"The saved SDF must contain a top-level {element}.")
+    return path
 
 
 def sensor_inventory(tree: ET.ElementTree) -> dict[str, list]:
@@ -37,6 +75,11 @@ def sensor_inventory(tree: ET.ElementTree) -> dict[str, list]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    request = commands.add_parser("request-sdf", help="print a configurator link with a fresh request ID")
+    request.add_argument("kind", choices=CONFIGURATOR_PAGES)
+    resolve = commands.add_parser("resolve-sdf", help="print the validated export path for a request")
+    resolve.add_argument("kind", choices=CONFIGURATOR_PAGES)
+    resolve.add_argument("request_id", help="request_id from the configurator link")
     inspect = commands.add_parser("inspect-drone", help="print the declared sensors as JSON")
     inspect.add_argument("input", help="drone SDF path or - for stdin")
     for kind in ("drone", "environment"):
@@ -47,9 +90,21 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        if args.command == "request-sdf":
+            print(f"http://127.0.0.1:5173/{CONFIGURATOR_PAGES[args.kind]}?request_id={uuid4().hex}")
+            return 0
+
         if args.command == "inspect-drone":
             source = sys.stdin if args.input == "-" else Path(args.input).expanduser()
             print(json.dumps(sensor_inventory(ET.parse(source)), indent=2))
+            return 0
+
+        default_root = Path.home() / "Projects/agentic.worktrees/sim_gap_reduction"
+        root = Path(os.environ.get("ATHENA_CONFIGURATOR_ROOT", default_root)).expanduser().resolve()
+        if args.command == "resolve-sdf":
+            if not EXPORT_ID.fullmatch(args.request_id):
+                raise ValueError("The request ID must be 32 lowercase hexadecimal characters.")
+            print(resolve_export(root, args.kind, args.request_id))
             return 0
 
         manifest = json.load(sys.stdin)
@@ -59,8 +114,6 @@ def main() -> int:
         if output is not None and output.exists():
             raise FileExistsError(f"Choose a new output path. The file already exists: {output}")
 
-        default_root = Path.home() / "Projects/agentic.worktrees/sim_gap_reduction"
-        root = Path(os.environ.get("ATHENA_CONFIGURATOR_ROOT", default_root)).expanduser().resolve()
         if not (root / "models" / f"{args.command}_sdf.py").is_file():
             raise FileNotFoundError(f"Configurator checkout unavailable at {root}. Set ATHENA_CONFIGURATOR_ROOT.")
         sys.path.insert(0, str(root))

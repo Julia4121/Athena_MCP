@@ -29,6 +29,8 @@ from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
 from simulation.config import FEATURE_SUPERVISOR
 from workspace import Pin, git, platform_root
 
+PI_TEST_LOG = f"{aaa.PI_TEST_RUNS}/run-1-123456abcdef/new_sensor.log"
+
 
 class GroundSetupCardTests(unittest.IsolatedAsyncioTestCase):
     async def test_stdio_card_requires_an_explicit_confirmation(self) -> None:
@@ -583,13 +585,16 @@ class AAAWorkflowTests(unittest.TestCase):
         return 0
 
     def test_pi_launch_runs_the_feature_under_athena_supervisor_in_the_run_folder(self) -> None:
-        supervisor = "/home/pi/drone-platform/test-runs/run-1/feature_supervisor.py"
+        run_folders = set()
         for launch_file in ("demo.launch.py", "demo.launch.xml", "demo.launch.yaml"):
             with self.subTest(launch_file=launch_file), patch.object(aaa, "_ssh", return_value="123") as ssh:
-                pid, _ = aaa._start_pi_launch(
+                pid, log = aaa._start_pi_launch(
                     "run-1", "new_sensor", launch_file, ["label:=flight demo"], arm_watch=aaa.ARM_WATCH_WITHOUT_ATLAS,
                 )
                 self.assertEqual(pid, 123)
+                self.assertRegex(log, r"^/home/pi/drone-platform/test-runs/run-1-[0-9a-f]{12}/new_sensor\.log$")
+                run_folders.add(Path(log).parent)
+                supervisor = str(Path(log).with_name("feature_supervisor.py"))
                 remote_command = shlex.split(ssh.call_args.args[1])
                 ros_command = shlex.split(remote_command[remote_command.index("-lc") + 1])
                 # The feature's own launch, without remaps, under the supervisor, which kills it on
@@ -602,16 +607,43 @@ class AAAWorkflowTests(unittest.TestCase):
                 encoded = remote_command[remote_command.index("echo") + 1]
                 self.assertEqual(base64.b64decode(encoded), FEATURE_SUPERVISOR.read_bytes())
                 self.assertEqual(remote_command[remote_command.index("base64") + 2], f">{supervisor}")
+        self.assertEqual(len(run_folders), 3)
 
     def test_the_grounded_check_launch_kills_the_feature_if_px4_arms(self) -> None:
         with patch.object(aaa, "_ssh", return_value="123") as ssh:
-            aaa._start_pi_launch("run-1", "new_sensor", "demo.launch.py", [], arm_watch=aaa.ARM_WATCH_ALWAYS)
+            _, log = aaa._start_pi_launch("run-1", "new_sensor", "demo.launch.py", [], arm_watch=aaa.ARM_WATCH_ALWAYS)
         remote_command = shlex.split(ssh.call_args.args[1])
         ros_command = shlex.split(remote_command[remote_command.index("-lc") + 1])
         self.assertEqual(ros_command[ros_command.index("exec") + 1:], [
-            "python3", "/home/pi/drone-platform/test-runs/run-1/feature_supervisor.py", "--kill-on-arm", "--",
+            "python3", str(Path(log).with_name("feature_supervisor.py")), "--kill-on-arm", "--",
             "ros2", "launch", "new_sensor", "demo.launch.py",
         ])
+
+    def test_pi_stop_requires_a_successful_process_check_over_ssh(self) -> None:
+        with patch.object(aaa, "_ssh", side_effect=["123\n456", "", RuntimeError("SSH unavailable")]):
+            with self.assertRaisesRegex(RuntimeError, "SSH unavailable"):
+                aaa._stop_pi_launch(123)
+        with patch.object(aaa, "_ssh", side_effect=["123\n456", "", "456"]) as ssh:
+            aaa._stop_pi_launch(123)
+        self.assertEqual(ssh.call_args_list, [
+            call(aaa.AAA_PI, "ps -eo pgid=", timeout=5),
+            call(aaa.AAA_PI, "kill -INT -- -123"),
+            call(aaa.AAA_PI, "ps -eo pgid=", timeout=5),
+        ])
+
+    def test_pi_run_cleanup_rejects_paths_outside_the_run_directory(self) -> None:
+        for remote_log in ("/tmp/test.log", f"{aaa.PI_TEST_RUNS}/../repo/feature.log", f"{aaa.PI_TEST_RUNS}/feature.log"):
+            with self.subTest(remote_log=remote_log), patch.object(aaa, "_ssh") as ssh:
+                removed, error = aaa._cleanup_pi_run(remote_log, stopped=True, disarmed=True, log_copied=True)
+                self.assertFalse(removed)
+                self.assertIn("Unexpected Pi test run directory", error)
+                ssh.assert_not_called()
+
+    def test_pi_run_cleanup_reports_a_pi_error(self) -> None:
+        with patch.object(aaa, "_ssh", side_effect=RuntimeError("permission denied")):
+            removed, error = aaa._cleanup_pi_run(PI_TEST_LOG, stopped=True, disarmed=True, log_copied=True)
+        self.assertFalse(removed)
+        self.assertIn("permission denied", error)
 
     def test_feature_supervisor_needs_only_python_rclpy_and_std_msgs(self) -> None:
         tree = ast.parse(FEATURE_SUPERVISOR.read_text(encoding="utf-8"))
@@ -732,14 +764,19 @@ class AAAWorkflowTests(unittest.TestCase):
         baseline = {"/new_sensor/status": {"old": "/new_sensor"}}
         readiness = {"ready": True, "publishers": {"/new_sensor/status": ["/new_sensor"]}, "missing": []}
         steps = Mock()
+
+        def copy_log(remote: str, local: Path) -> None:
+            steps.copy(remote, local)
+            local.write_text("feature output\n")
+
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
-            aaa, "_ssh", side_effect=["a" * 40, "123"],
+            aaa, "_ssh", side_effect=["a" * 40, "123", ""],
         ) as ssh, patch.object(aaa, "_pi_disarmed", steps.disarmed), patch.object(
             aaa, "_stop_pi_launch", steps.stop,
         ), patch.object(
             aaa, "_pi_publisher_probe", side_effect=[baseline, readiness],
         ) as probe, patch.object(
-            aaa, "_copy_pi_log",
+            aaa, "_copy_pi_log", side_effect=copy_log,
         ):
             result = aaa.check_onboard(self.settings, job_dir, request)
         self.assertEqual(probe.call_args_list, [
@@ -754,14 +791,19 @@ class AAAWorkflowTests(unittest.TestCase):
         # Without Atlas, the supervisor kills the feature if PX4 arms.
         self.assertIn("--kill-on-arm", ssh.call_args_list[1].args[1])
         self.assertFalse(result["armed_during_check"])
-        # The feature stops first, then PX4's disarm is confirmed.
+        self.assertTrue(result["pi_run_removed"])
+        self.assertIsNone(result["pi_run_cleanup_error"])
+        remote_log = result["pi_launch_log"]
+        self.assertEqual(ssh.call_args, call(aaa.AAA_PI, f"rm -rf -- {Path(remote_log).parent}"))
+        # The feature stops first, then PX4's disarm is confirmed and the log is copied.
         self.assertEqual(steps.mock_calls, [
             call.disarmed(self.settings, aaa.AAA_PI),
             call.stop(123),
             call.disarmed(self.settings, aaa.AAA_PI),
+            call.copy(remote_log, job_dir / "pi_check.log"),
         ])
 
-    def _failing_check(self, *, disarmed, stop=None, log_text=None) -> tuple[Mock, dict]:
+    def _failing_check(self, *, disarmed, stop=None, log_text=None, copy_error=None) -> tuple[Mock, dict]:
         """Run check_onboard with the given cleanup results; return the stop mock and the outcome."""
 
         request = {"deploy_job_id": "d" * 32, "expected_topics": [], "duration_seconds": 5, "ground_setup_confirmed": True}
@@ -769,11 +811,13 @@ class AAAWorkflowTests(unittest.TestCase):
         def copy_log(_remote, local) -> None:
             if log_text is not None:
                 local.write_text(log_text)
+            if copy_error is not None:
+                raise copy_error
 
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
             aaa, "_ssh", return_value="a" * 40,
         ), patch.object(aaa, "_pi_disarmed", side_effect=disarmed), patch.object(
-            aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log"),
+            aaa, "_start_pi_launch", return_value=(123, PI_TEST_LOG),
         ), patch.object(aaa, "_stop_pi_launch", side_effect=stop) as stop_launch, patch.object(
             aaa, "_pi_publisher_probe", return_value={"ready": True, "publishers": {}},
         ), patch.object(aaa, "_copy_pi_log", side_effect=copy_log):
@@ -782,11 +826,12 @@ class AAAWorkflowTests(unittest.TestCase):
         return stop_launch, json.loads((self.workspace / "outcome.json").read_text())
 
     def test_pi_check_stops_the_feature_even_if_disarm_is_uncertain(self) -> None:
-        stop, outcome = self._failing_check(disarmed=[None, RuntimeError("status unavailable")])
+        stop, outcome = self._failing_check(disarmed=[None, RuntimeError("status unavailable")], log_text="feature output\n")
         # No Atlas runs during the check, so a running feature could command PX4 unsupervised.
         stop.assert_called_once_with(123)
         self.assertTrue(outcome["pi_launch_stopped"])
         self.assertFalse(outcome["disarmed_confirmed"])
+        self.assertFalse(outcome["pi_run_removed"])
         self.assertIn("PX4 disarm is not confirmed after shutdown", outcome["error"])
         self.assertEqual(outcome["ground_setup"], {"ground_setup_confirmed": True})
 
@@ -797,13 +842,25 @@ class AAAWorkflowTests(unittest.TestCase):
         stop.assert_called_once_with(123)
         self.assertFalse(outcome["pi_launch_stopped"])
         self.assertTrue(outcome["disarmed_confirmed"])
+        self.assertFalse(outcome["pi_run_removed"])
         self.assertIn("Pi launch stop failed", outcome["error"])
         self.assertTrue((self.workspace / "pi_check.log").is_file())
+
+    def test_pi_check_keeps_the_run_directory_if_log_copy_fails(self) -> None:
+        _stop, outcome = self._failing_check(
+            disarmed=[None, None], log_text="partial log", copy_error=RuntimeError("copy interrupted"),
+        )
+        self.assertTrue(outcome["pi_launch_stopped"])
+        self.assertTrue(outcome["disarmed_confirmed"])
+        self.assertFalse(outcome["pi_run_removed"])
+        self.assertIsNone(outcome["pi_launch_log_copy"])
+        self.assertIn("Pi log copy failed", outcome["error"])
 
     def test_pi_check_reports_a_feature_that_armed_the_drone(self) -> None:
         log = f"feature output\n{aaa.KILL_LOG_PREFIX}{aaa.ARMED_REASON}\n"
         _stop, outcome = self._failing_check(disarmed=[None, None], log_text=log)
         self.assertTrue(outcome["armed_during_check"])
+        self.assertTrue(outcome["pi_run_removed"])
         self.assertTrue(outcome["error"].startswith(f"The feature supervisor killed the feature: {aaa.ARMED_REASON}"))
 
     def test_protected_bench_check_does_not_launch_without_live_disarm(self) -> None:
@@ -821,18 +878,32 @@ class AAAWorkflowTests(unittest.TestCase):
 
     def test_flight_reuses_checked_launch_and_stops_after_disarm(self) -> None:
         job_dir, request = self._flight_inputs()
+        steps = Mock()
+
+        def copy_log(remote: str, local: Path) -> None:
+            steps.copy(remote, local)
+            local.write_text("feature output\n")
+
+        def ssh(address: str, command: str) -> str:
+            if command.startswith("rm "):
+                steps.remove(address, command)
+            return "a" * 40
+
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
             aaa, "_run", return_value=""
-        ), patch.object(aaa, "_require_clean_commit"), patch.object(aaa, "_ssh", return_value="a" * 40), patch.object(
-            aaa, "_pi_disarmed"
-        ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")) as start, patch.object(
-            aaa, "_stop_pi_launch"
-        ) as stop, patch.object(aaa, "_docker_ros", return_value=["runner"]), patch.object(
+        ), patch.object(aaa, "_require_clean_commit"), patch.object(aaa, "_ssh", side_effect=ssh), patch.object(
+            aaa, "_pi_disarmed", steps.disarmed,
+        ), patch.object(aaa, "_start_pi_launch", return_value=(123, PI_TEST_LOG)) as start, patch.object(
+            aaa, "_stop_pi_launch", steps.stop,
+        ), patch.object(aaa, "_copy_pi_log", side_effect=copy_log), patch.object(
+            aaa, "_docker_ros", return_value=["runner"],
+        ), patch.object(
             aaa, "_run_logged", side_effect=self._mock_runner
         ):
             result = aaa.flight(self.settings, job_dir, request)
         self.assertTrue(result["disarmed_confirmed"])
         self.assertTrue(result["pi_launch_stopped"])
+        self.assertTrue(result["pi_run_removed"])
         self.assertEqual(result["fence_profile"], "alternative")
         self.assertEqual(result["deploy_job_id"], "d" * 32)
         for field in ("check_job_id", "prepare_job_id"):
@@ -840,7 +911,12 @@ class AAAWorkflowTests(unittest.TestCase):
         start.assert_called_once_with(
             "run-1", "new_sensor", "test.launch.py", ["scenario:=aaa"], arm_watch=aaa.ARM_WATCH_WITHOUT_ATLAS,
         )
-        stop.assert_called_once_with(123)
+        self.assertEqual(steps.mock_calls[-4:], [
+            call.stop(123),
+            call.disarmed(self.settings, aaa.AAA_PI),
+            call.copy(PI_TEST_LOG, job_dir / "pi_launch.log"),
+            call.remove(aaa.AAA_PI, f"rm -rf -- {Path(PI_TEST_LOG).parent}"),
+        ])
         self.assertIsNone(result["supervisor_kill"])
 
     def test_flight_fails_when_the_feature_armed_without_atlas(self) -> None:
@@ -862,6 +938,32 @@ class AAAWorkflowTests(unittest.TestCase):
                 aaa.flight(self.settings, job_dir, request)
         outcome = json.loads((job_dir / "outcome.json").read_text())
         self.assertEqual(outcome["supervisor_kill"], aaa.ARMED_REASON)
+
+    def test_flight_keeps_run_directory_if_disarm_after_shutdown_is_uncertain(self) -> None:
+        job_dir, request = self._flight_inputs()
+
+        def copy_log(_remote: str, local: Path) -> None:
+            local.write_text("feature output\n")
+
+        with (
+            patch.object(aaa, "read_job", side_effect=self._mock_jobs),
+            patch.object(aaa, "_require_pi_source", return_value="a" * 40),
+            patch.object(aaa, "_ssh", return_value="") as ssh,
+            patch.object(aaa, "_pi_disarmed", side_effect=[None, None, None, RuntimeError("status unavailable")]),
+            patch.object(aaa, "_start_pi_launch", return_value=(123, PI_TEST_LOG)),
+            patch.object(aaa, "_stop_pi_launch"),
+            patch.object(aaa, "_copy_pi_log", side_effect=copy_log),
+            patch.object(aaa, "_docker_ros", return_value=["runner"]),
+            patch.object(aaa, "_run_logged", side_effect=self._mock_runner),
+            self.assertRaisesRegex(RuntimeError, "PX4 disarm is not confirmed after shutdown"),
+        ):
+            aaa.flight(self.settings, job_dir, request)
+        outcome = json.loads((job_dir / "outcome.json").read_text())
+        self.assertTrue(outcome["pi_launch_stopped"])
+        self.assertFalse(outcome["disarmed_confirmed"])
+        self.assertTrue((job_dir / "pi_launch.log").is_file())
+        self.assertFalse(outcome["pi_run_removed"])
+        ssh.assert_called_once_with(aaa.AAA_PI, "kill -0 -- -123")
 
     def test_flight_rejects_a_changed_pi_platform_commit_before_starting_the_launch(self) -> None:
         job_dir, request = self._flight_inputs()
@@ -925,8 +1027,10 @@ class AAAWorkflowTests(unittest.TestCase):
         def build(_tool, arguments, *, dependencies, workspace_locked):
             self.assertEqual(dependencies, "aaa")
             self.assertTrue(workspace_locked)
-            self.assertEqual(arguments["scaffold"], f"/home/ws/{job.relative_to(self.workspace)}/atlas_bringup")
-            install = job / "atlas_install"
+            cache = Path("/home/ws/agent/athena/cache/atlas_aaa")
+            self.assertEqual(Path(arguments["scaffold"]).parent.parent, cache)
+            self.assertEqual(Path(arguments["install"]), Path(arguments["scaffold"]).with_name("atlas_install"))
+            install = self.workspace / Path(arguments["install"]).relative_to("/home/ws")
             install.mkdir()
             (install / "setup.bash").touch()
             return {"exit_code": 0, "timed_out": False, "log_path": "/home/ws/agent/athena/build.log"}
@@ -952,11 +1056,14 @@ class AAAWorkflowTests(unittest.TestCase):
         ) as snapshot:
             runtime.return_value.call.side_effect = build
             result = aaa.prepare(self.settings, job, "p" * 32, request)
-        package = job / "atlas_bringup"
+        package = Path(result["manifest"]).parent.parent
+        self.assertEqual(package.parent.parent, self.workspace / "agent/athena/cache/atlas_aaa")
+        self.assertEqual(list(job.glob("atlas*")), [], "Atlas is staged and built outside the job folder")
+        self.assertEqual(list(package.parent.parent.glob(".stage-*")), [])
         arguments = launcher.call_args.args[0]
         self.assertEqual(arguments[arguments.index("--fence-profile") + 1], "alternative")
         self.assertEqual(result["vicon"], self.vicon)
-        bridge.assert_called_once_with(self.settings, job, job / "atlas_install/setup.bash", self.vicon["pose_topic"])
+        bridge.assert_called_once_with(self.settings, job, package.with_name("atlas_install") / "setup.bash", self.vicon["pose_topic"])
         self.assertEqual([json.loads(call.args[0].data)["host"] for call in connect.call_args_list], ["localhost", "127.0.0.1"])
         snapshot.assert_called_once_with(aaa.DASHBOARD_URL + "/api/atlas/snapshot")
         self.assertEqual(result["fence_profile"], "alternative")
@@ -975,41 +1082,62 @@ class AAAWorkflowTests(unittest.TestCase):
                 aaa.prepare(self.settings, self.workspace, "p" * 32, request)
         stage.assert_not_called()
 
-    def test_retry_reuses_verified_atlas_install_and_rebuilds_changed_underlay(self) -> None:
-        self.settings.jobs.mkdir(parents=True)
+    def test_jobs_share_one_atlas_build_and_rebuild_only_changed_dependencies(self) -> None:
         underlay = self.workspace / "install"
         underlay.mkdir()
         underlay_setup = underlay / "setup.bash"
         underlay_setup.write_text("original underlay")
-        job = self.settings.jobs / ("a" * 32)
-        retry = self.settings.jobs / ("b" * 32)
-        for directory in (job, retry):
-            (directory / "atlas_bringup").mkdir(parents=True)
+
+        def stage(name: str, scenario: str = "hover") -> Path:
+            package = self.workspace / "staging" / name / "atlas_bringup"
+            package.mkdir(parents=True)
+            (package / "scenario.txt").write_text(scenario)
+            return package
 
         def build(_tool, arguments, **_kwargs):
-            install = self.workspace / Path(arguments["install"]).relative_to("/home/ws")
-            install.mkdir()
-            (install / "setup.bash").write_text("original overlay")
+            if arguments["install"] is not None:
+                install = self.workspace / Path(arguments["install"]).relative_to("/home/ws")
+                install.mkdir()
+                (install / "setup.bash").write_text("overlay")
             return {"exit_code": 0, "timed_out": False, "log_path": "/home/ws/agent/athena/build.log"}
 
         with (
             patch.object(aaa, "_run", return_value="test-image"),
             patch.object(aaa, "DevelopmentContainer") as runtime,
             patch.object(aaa, "stage_dependencies") as validate_pins,
+            aaa.workspace_lock(self.workspace),
         ):
             runtime.return_value.call.side_effect = build
-            digest = aaa._bringup_digest(job / "atlas_bringup")
-            with aaa.workspace_lock(self.workspace):
-                original = aaa._prepare_atlas_install(self.settings, job, job / "atlas_bringup", digest)
-                reused = aaa._prepare_atlas_install(self.settings, retry, retry / "atlas_bringup", digest)
-                self.assertEqual(reused, (*original[:3], True))
-                runtime.return_value.call.assert_called_once()
-                validate_pins.assert_called_once_with(self.settings.platform, self.workspace, "aaa")
-                underlay_setup.write_text("changed underlay")
-                rebuilt = aaa._prepare_atlas_install(self.settings, retry, retry / "atlas_bringup", digest)
-                self.assertFalse(rebuilt[3])
-                self.assertEqual(rebuilt[0], retry / "atlas_install/setup.bash")
-                self.assertEqual(runtime.return_value.call.call_count, 2)
+            first = stage("first")
+            digest = aaa._bringup_digest(first)
+            original = aaa._prepare_atlas_install(self.settings, first, digest)
+            package, setup, *_, reused = original
+            self.assertFalse(reused)
+            self.assertFalse(first.exists(), "a new build moves the staged package into the cache")
+            self.assertEqual(package.parent.parent, self.workspace / "agent/athena/cache/atlas_aaa")
+            self.assertTrue((self.workspace / "agent/athena/cache/COLCON_IGNORE").is_file())
+            self.assertEqual(setup, package.with_name("atlas_install") / "setup.bash")
+
+            # Another job staging the same files reuses the build without starting the container.
+            retry = stage("retry")
+            self.assertEqual(aaa._prepare_atlas_install(self.settings, retry, digest), (*original[:4], True))
+            runtime.return_value.call.assert_called_once()
+            validate_pins.assert_called_once_with(self.settings.platform, self.workspace, "aaa")
+
+            # A changed underlay rebuilds only the platform dependencies; the Atlas build stays.
+            underlay_setup.write_text("changed underlay")
+            self.assertEqual(aaa._prepare_atlas_install(self.settings, retry, digest), (*original[:4], True))
+            self.assertEqual(runtime.return_value.call.call_count, 2)
+            dependencies_only = runtime.return_value.call.call_args.args[1]
+            self.assertIsNone(dependencies_only["scaffold"])
+            self.assertIsNone(dependencies_only["install"])
+
+            # A different scenario gets its own build next to the first.
+            other = stage("other", scenario="figure-eight")
+            changed = aaa._prepare_atlas_install(self.settings, other, aaa._bringup_digest(other))
+            self.assertFalse(changed[4])
+            self.assertNotEqual(changed[0], package)
+            self.assertTrue(setup.is_file())
 
     def test_bridge_retry_stops_previous_owner_and_waits_for_new_identity(self) -> None:
         self.hardware_state.mkdir()

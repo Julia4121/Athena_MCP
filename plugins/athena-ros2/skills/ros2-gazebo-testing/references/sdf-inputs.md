@@ -1,17 +1,26 @@
 # Gazebo SDF inputs
 
-Users can open the Drone or Environment Configurator from the Mission Chat task form in the configurator checkout and provide the resulting SDF paths. They can also provide either configurator's JSON manifest for Athena to generate the file. Preserve supplied files and use their contents as the starting point for simulation setup.
+Users can generate a drone or environment SDF from a Codex request link and return to Codex with **done**. They can also supply an existing SDF path or either configurator's JSON manifest. Preserve supplied files and use their contents as the starting point for simulation setup.
 
 ## Let the user configure an input
 
-The Mission Chat frontend in `~/Projects/agentic.worktrees/sim_gap_reduction` serves both configurators. Use `ATHENA_CONFIGURATOR_ROOT` if the checkout is elsewhere. Check that the applicable page is reachable and link it in the conversation.
+The Mission Chat frontend in `~/Projects/agentic.worktrees/sim_gap_reduction` serves both configurators. Use `ATHENA_CONFIGURATOR_ROOT` if the checkout is elsewhere. Resolve exports against the same checkout that runs the frontend. Reuse the running frontend. If it is down, start `npm run dev` from that checkout's `mission-chat` directory when a persistent local process is available. If the user needs to start it, give them that command and the directory.
 
-- [Drone Configurator](http://127.0.0.1:5173/drone_configurator/drone.html). Choose the airframe and sensors, then click **Generate SDF**.
-- [Environment Configurator](http://127.0.0.1:5173/env_configurator/environment.html). Choose the room and objects, then click **Generate environment.sdf**.
+Set `sdf_tool` to the absolute path of [configure_sdf.py](../../../scripts/configure_sdf.py). For each requested input, run the corresponding command to create a fresh link. Check that its page is reachable and share the full URL, including `request_id`. Keep each link in the conversation so you can recover the ID when the user returns.
 
-Reuse the running Mission Chat frontend. If it is down, start `npm run dev` from the checkout's `mission-chat` directory when a persistent local process is available. If the user needs to start it, give them that command and the directory. The configurators use the Vite server and its local Python generators.
+```bash
+python3 "$sdf_tool" request-sdf drone
+python3 "$sdf_tool" request-sdf environment
+```
 
-Ask the user to return to the same conversation with the saved SDF path for each selected configurator. Resolve paths shown as relative to the configurator checkout. Wait for their reply, then verify the requested files are readable SDFs and continue with the selected inputs. The configurators reuse their output paths, so an existing file by itself cannot confirm that the user generated the new configuration. For a configured drone, confirm which airframe the generated file uses so the runner applies the correct PX4 setup.
+Ask the user to choose the airframe and sensors or the room and objects, click **Generate SDF** or **Generate environment.sdf**, then say **done** in the same conversation. On their reply, use the `request_id` from each matching link and run the applicable commands:
+
+```bash
+python3 "$sdf_tool" resolve-sdf drone "$drone_request_id"
+python3 "$sdf_tool" resolve-sdf environment "$environment_request_id"
+```
+
+Each command prints the absolute path of the latest successful SDF for that request after checking the XML and whether it contains the expected model or world. Use those exact paths in the plan. If a requested export is pending, keep any already resolved paths and ask the user to generate the missing input from its original link. When they explicitly supply an SDF path, validate and use it. For a configured drone, confirm its airframe so the runner applies the correct PX4 setup.
 
 ## Generate and inspect
 

@@ -12,9 +12,11 @@ import os
 import re
 import runpy
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -22,12 +24,13 @@ from collections.abc import Sequence
 from contextlib import closing, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.request import Request, urlopen
 
 from atlas_stage import read_scenario, stage_atlas
 from development_container import IMAGE, DevelopmentContainer
 from processes import stop_group, tail
+from runs import SHORT_ID, folder_name, update_index
 from scaffold.atlas_bringup.atlas_bringup.config import (
     DEFAULT_FENCE_PROFILE,
     FENCE_CONFIG_NAME,
@@ -63,6 +66,7 @@ from workspace import (
     REPOSITORY_PATH,
     SHA,
     VICON_BRIDGE_SOURCE,
+    cache_dir,
     feature_checkout,
     git,
     git_root,
@@ -86,6 +90,7 @@ DASHBOARD_URL = "http://127.0.0.1:8081"
 BRIDGE_URL = "http://127.0.0.1:8765"
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=5")
 PI_WORKSPACE = "~/drone-platform/workspace"
+PI_TEST_RUNS = PurePosixPath("/home/pi/drone-platform/test-runs")
 PI_ROS_SETUP = "source /opt/ros/jazzy/setup.bash && source $HOME/drone-platform/workspace/install/setup.bash"
 CONTAINER_ROS_SETUP = "source /opt/ros/jazzy/setup.bash && source /home/ws/install/setup.bash"
 # Job kinds and the result each must hold before a later job may use it.
@@ -1098,60 +1103,84 @@ def _prepare_platform(
     return log, job_dir / "atlas_bringup.log", vicon
 
 
+# Shared AAA Atlas builds, one per staged package, under the workspace cache.
+ATLAS_CACHE = "atlas_aaa"
+ATLAS_DEPENDENCIES = ("px4_ros_bridge", "vicon_receiver", "vicon_velocity_estimator", "drone_bringup")
+
+
+def _read_record(path: Path) -> dict | None:
+    with suppress(OSError, ValueError):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        return record if isinstance(record, dict) else None
+    return None
+
+
 def _prepare_atlas_install(
-    settings: Settings, job_dir: Path, package: Path, bringup_digest: str,
-) -> tuple[Path, Path, str, bool]:
-    cache_path = settings.jobs.parent / "atlas_build.json"
+    settings: Settings, staged: Path, bringup_digest: str,
+) -> tuple[Path, Path, Path, str, bool]:
+    """Build each staged Atlas package once and share its install between AAA jobs.
+
+    The cache entry is named after the staged files and the container image.
+    A complete entry is never changed, and flight checks both digests again
+    before it uses one. Returns the cached package, its setup.bash, the Atlas
+    build log, the install digest, and whether an earlier Atlas build was reused.
+    """
+
+    cache = cache_dir(settings.workspace, ATLAS_CACHE)
     image = _run(["docker", "image", "inspect", "--format", "{{.Id}}", IMAGE])
+    root = cache / hashlib.sha256(f"{image}\0{bringup_digest}".encode()).hexdigest()[:16]
+    package, install = root / "atlas_bringup", root / "atlas_install"
+    setup = install / "setup.bash"
+    complete = _read_record(root / "complete.json")
+    atlas_built = (
+        complete is not None and setup.is_file() and _bringup_digest(package) == bringup_digest
+        and _bringup_digest(install) == complete.get("install_digest")
+    )
+    # The platform packages Atlas runs with are built into the workspace itself.
     install_root = settings.workspace / "install"
-    platform_inputs = {
+    dependency_inputs = {
         "platform": str(settings.platform),
         "manifests": _bringup_digest(settings.platform / "manifests"),
         "image": image,
-        "bringup": bringup_digest,
     }
-    cached = None
-    with suppress(OSError, ValueError):
-        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+    dependencies_path = cache / "dependencies.json"
+    dependencies = _read_record(dependencies_path)
     if (
-        isinstance(cached, dict) and cached.get("inputs") == platform_inputs
-        and isinstance(cached.get("job_id"), str) and re.fullmatch(r"[0-9a-f]{32}", cached["job_id"])
+        atlas_built and dependencies is not None and dependencies.get("inputs") == dependency_inputs
+        and _bringup_digest(install_root) == dependencies.get("underlay_digest")
+        and _bringup_digest(settings.workspace / "src") == dependencies.get("source_digest")
     ):
-        previous = settings.jobs / cached["job_id"]
-        install = previous / "atlas_install"
-        setup = install / "setup.bash"
-        if (
-            setup.is_file() and _bringup_digest(install) == cached.get("install_digest")
-            and _bringup_digest(install_root) == cached.get("underlay_digest")
-            and _bringup_digest(settings.workspace / "src") == cached.get("source_digest")
-        ):
-            stage_dependencies(settings.platform, settings.workspace, "aaa")
-            return setup, Path(cached["build_log"]), cached["install_digest"], True
+        stage_dependencies(settings.platform, settings.workspace, "aaa")
+        return package, setup, Path(complete["build_log"]), complete["install_digest"], True
 
-    install = job_dir / "atlas_install"
-    setup = install / "setup.bash"
-    targets = ("px4_ros_bridge", "vicon_receiver", "vicon_velocity_estimator", "drone_bringup")
+    if not atlas_built:
+        shutil.rmtree(root, ignore_errors=True)
+        root.mkdir()
+        staged.rename(package)
     with closing(DevelopmentContainer(platform=settings.platform, workspace=settings.workspace)) as development:
         build = development.call("build_atlas", {
-            "scaffold": _container_path(settings, package),
-            "install": _container_path(settings, install),
-            "targets": targets,
+            "targets": ATLAS_DEPENDENCIES,
+            "scaffold": None if atlas_built else _container_path(settings, package),
+            "install": None if atlas_built else _container_path(settings, install),
         }, dependencies="aaa", workspace_locked=True)
     build_log = settings.workspace / Path(build["log_path"]).relative_to(CONTAINER_WORKSPACE)
     if build["timed_out"] or build["exit_code"] != 0 or not setup.is_file():
-        raise RuntimeError(f"atlas_bringup build failed; inspect {build_log}: {tail(build_log)}")
-    if _bringup_digest(package) != bringup_digest:
-        raise ValueError("Staged AAA bringup or scenario changed during the build; prepare AAA again")
-    install_digest = _bringup_digest(install)
-    # Colcon setup files retain their install prefix. Keep the completed
-    # overlay in its original job, even if live preparation then fails.
-    _write_json(cache_path, {
-        "job_id": job_dir.name, "inputs": platform_inputs,
-        "build_log": str(build_log), "install_digest": install_digest,
+        target = "Atlas dependency" if atlas_built else "atlas_bringup"
+        raise RuntimeError(f"{target} build failed; inspect {build_log}: {tail(build_log)}")
+    if atlas_built:
+        build_log, install_digest = Path(complete["build_log"]), complete["install_digest"]
+    else:
+        if _bringup_digest(package) != bringup_digest:
+            raise ValueError("Staged AAA bringup or scenario changed during the build; prepare AAA again")
+        install_digest = _bringup_digest(install)
+        # Colcon setup files keep their install prefix, so the entry stays where it was built.
+        _write_json(root / "complete.json", {"build_log": str(build_log), "install_digest": install_digest})
+    _write_json(dependencies_path, {
+        "inputs": dependency_inputs,
         "underlay_digest": _bringup_digest(install_root),
         "source_digest": _bringup_digest(settings.workspace / "src"),
     })
-    return setup, build_log, install_digest, False
+    return package, setup, build_log, install_digest, atlas_built
 
 
 def _heading_drift_m(maneuver: dict) -> float:
@@ -1176,37 +1205,40 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
     if scenario_id != simulation.scenario_id:
         raise ValueError("AAA preparation scenario differs from the verified simulation")
     # Staging reads the scenario from the deployed commit, not the working tree.
-    package, manifest = stage_atlas(job_dir, checkout, deployed["source_sha"], scenario_id, deployed["package_name"])
-    scenario = read_scenario(manifest, scenario_id, deployed["package_name"])
-    portable = portable_digest(scenario) is not None
-    # Check planned waypoints and feature regions against the saved fence. The
-    # flight session checks every target again from the measured launch point.
-    fence = _fence_configuration(settings, profile)
-    takeoff_heading = takeoff_heading_rad(fence)
-    regions = []
-    for step in scenario["steps"] if portable else ():
-        maneuver = step["maneuver"]
-        if maneuver["kind"] == "goto":
-            regions.append((*waypoint_north_east(maneuver, takeoff_heading),
-                            FENCE_TOLERANCE_M + ORIGIN_HORIZONTAL_TOLERANCE_M + _heading_drift_m(maneuver)))
-        if maneuver["kind"] == "feature_phase":
-            # No polygon means the whole room: the session keeps the feature
-            # inside the fence tolerance itself.
-            polygon = FeatureRegion.from_mapping(maneuver.get("region")).polygon or ()
-            regions.extend(
-                (north, east, FENCE_TOLERANCE_M + ORIGIN_HORIZONTAL_TOLERANCE_M)
-                for north, east in polygon
-            )
-    check_targets(fence, regions)
-    module = package / "atlas_bringup/scenarios" / f"{scenario_id}.py"
-    module_source = None if portable else module.read_text(encoding="utf-8")
-    _write_json(
-        manifest.with_name(SCENARIO_PASS_NAME), _scenario_pass(settings, scenario, module_source, simulation.path, fence),
-    )
-    _write_json(manifest.with_name(FENCE_CONFIG_NAME), fence)
-    bringup_digest = _bringup_digest(package)
-    with workspace_lock(settings.workspace):
-        atlas_setup, build_log, install_digest, reused = _prepare_atlas_install(settings, job_dir, package, bringup_digest)
+    # Stage beside the shared Atlas builds so a new build moves in without a copy.
+    with tempfile.TemporaryDirectory(prefix=".stage-", dir=cache_dir(settings.workspace, ATLAS_CACHE)) as staging_dir:
+        package, manifest = stage_atlas(Path(staging_dir), checkout, deployed["source_sha"], scenario_id, deployed["package_name"])
+        scenario = read_scenario(manifest, scenario_id, deployed["package_name"])
+        portable = portable_digest(scenario) is not None
+        # Check planned waypoints and feature regions against the saved fence. The
+        # flight session checks every target again from the measured launch point.
+        fence = _fence_configuration(settings, profile)
+        takeoff_heading = takeoff_heading_rad(fence)
+        regions = []
+        for step in scenario["steps"] if portable else ():
+            maneuver = step["maneuver"]
+            if maneuver["kind"] == "goto":
+                regions.append((*waypoint_north_east(maneuver, takeoff_heading),
+                                FENCE_TOLERANCE_M + ORIGIN_HORIZONTAL_TOLERANCE_M + _heading_drift_m(maneuver)))
+            if maneuver["kind"] == "feature_phase":
+                # No polygon means the whole room: the session keeps the feature
+                # inside the fence tolerance itself.
+                polygon = FeatureRegion.from_mapping(maneuver.get("region")).polygon or ()
+                regions.extend(
+                    (north, east, FENCE_TOLERANCE_M + ORIGIN_HORIZONTAL_TOLERANCE_M)
+                    for north, east in polygon
+                )
+        check_targets(fence, regions)
+        module = package / "atlas_bringup/scenarios" / f"{scenario_id}.py"
+        module_source = None if portable else module.read_text(encoding="utf-8")
+        _write_json(
+            manifest.with_name(SCENARIO_PASS_NAME), _scenario_pass(settings, scenario, module_source, simulation.path, fence),
+        )
+        _write_json(manifest.with_name(FENCE_CONFIG_NAME), fence)
+        bringup_digest = _bringup_digest(package)
+        with workspace_lock(settings.workspace):
+            package, atlas_setup, build_log, install_digest, reused = _prepare_atlas_install(settings, package, bringup_digest)
+    manifest = package / "config" / manifest.name
     _set_job_phase(job_dir, "live_preflight")
     log, bridge_log, vicon = _prepare_platform(settings, job_dir, run_id, fence, atlas_setup)
     return {
@@ -1236,7 +1268,9 @@ def _start_pi_launch(
         raise ValueError("pi_package and pi_launch_file must name a ROS package and launch file")
     if any(not isinstance(item, str) or not item for item in arguments):
         raise ValueError("pi_launch_arguments must be nonempty strings")
-    remote_dir = f"/home/pi/drone-platform/test-runs/{run_id}"
+    _require_identifier(run_id, "Pi run ID")
+    # A battery-change retry can reuse the Atlas run ID. Keep the previous log if its copy failed.
+    remote_dir = PI_TEST_RUNS / f"{run_id}-{uuid.uuid4().hex[:12]}"
     remote_log = f"{remote_dir}/{package}.log"
     # The feature publishes to PX4 directly. Athena's supervisor, which lives
     # only in this run's folder, kills it when Atlas takes over or falls silent,
@@ -1251,7 +1285,7 @@ def _start_pi_launch(
         "ros2", "launch", package, launch_file, *arguments,
     ])
     command = (
-        f"mkdir -p {remote_dir} || exit; "
+        f"mkdir -p {PI_TEST_RUNS} && mkdir {remote_dir} || exit; "
         f"echo {content} | base64 -d >{supervisor} || exit; "
         f"setsid bash -lc {shlex.quote(ros)} </dev/null >{remote_log} 2>&1 & echo $!"
     )
@@ -1261,18 +1295,34 @@ def _start_pi_launch(
 
 
 def _stop_pi_launch(pid: int) -> None:
-    try:
-        _ssh(AAA_PI, f"kill -0 -- -{pid}")
-    except RuntimeError:
+    def running() -> bool:
+        # A failed SSH probe cannot confirm the process group went away.
+        return str(pid) in _ssh(AAA_PI, "ps -eo pgid=", timeout=5).split()
+
+    if not running():
         return
     _ssh(AAA_PI, f"kill -INT -- -{pid}")
     for _ in range(20):
-        try:
-            _ssh(AAA_PI, f"kill -0 -- -{pid}", timeout=5)
-        except RuntimeError:
+        if not running():
             return
         time.sleep(0.5)
     raise RuntimeError(f"Pi test launch process group {pid} did not stop after SIGINT")
+
+
+def _cleanup_pi_run(
+    remote_log: str | None, *, stopped: bool, disarmed: bool, log_copied: bool,
+) -> tuple[bool, str | None]:
+    if remote_log is None or not (stopped and disarmed and log_copied):
+        return False, None
+    directory = PurePosixPath(remote_log).parent
+    run_id, _, suffix = directory.name.rpartition("-")
+    if directory.parent != PI_TEST_RUNS or not IDENTIFIER.fullmatch(run_id) or not re.fullmatch(r"[0-9a-f]{12}", suffix):
+        return False, f"Unexpected Pi test run directory: {directory}"
+    try:
+        _ssh(AAA_PI, shlex.join(["rm", "-rf", "--", str(directory)]))
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        return False, f"Pi test directory cleanup failed: {exc}"
+    return True, None
 
 
 def _supervisor_kill(log: Path) -> str | None:
@@ -1340,6 +1390,7 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     disarmed = False
     stopped = False
     local_log = job_dir / "pi_check.log"
+    log_copied = False
     try:
         _set_job_phase(job_dir, "checking_ros_topics")
         readiness = _pi_publisher_probe(
@@ -1369,10 +1420,15 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
         _copy_pi_log(remote_log, local_log)
     except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
         error = (error + "; " if error else "") + f"Pi log copy failed: {exc}"
-    supervisor_kill = _supervisor_kill(local_log)
+    else:
+        log_copied = local_log.is_file()
+    supervisor_kill = _supervisor_kill(local_log) if log_copied else None
     if supervisor_kill is not None:
         # The probe fails too once the supervisor exits; lead with the cause.
         error = f"The feature supervisor killed the feature: {supervisor_kill}" + (f"; {error}" if error else "")
+    pi_run_removed, pi_run_cleanup_error = _cleanup_pi_run(
+        remote_log, stopped=stopped, disarmed=disarmed, log_copied=log_copied,
+    )
     outcome = {
         "deploy_job_id": request["deploy_job_id"],
         "ground_setup": ground_setup,
@@ -1382,7 +1438,9 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
         "source_sha": pi_sha,
         "pi_launch_pid": pid,
         "pi_launch_log": remote_log,
-        "pi_launch_log_copy": str(local_log) if local_log.is_file() else None,
+        "pi_launch_log_copy": str(local_log) if log_copied else None,
+        "pi_run_removed": pi_run_removed,
+        "pi_run_cleanup_error": pi_run_cleanup_error,
         "observed_topics": sorted(topic for topic, names in publishers.items() if names),
         "expected_topics": expected_topics,
         "observed_publishers": publishers,
@@ -1510,10 +1568,16 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
             runner_error = (runner_error + "; " if runner_error else "") + f"Pi test launch cleanup failed: {exc}"
         if launch_stopped and remote_log is not None:
+            try:
+                _pi_disarmed(settings, AAA_PI)
+            except Exception as exc:  # noqa: BLE001 - keep the run folder if disarm cannot be verified after shutdown
+                disarmed = False
+                runner_error = (runner_error + "; " if runner_error else "") + f"PX4 disarm is not confirmed after shutdown: {exc}"
             local_path = job_dir / "pi_launch.log"
             try:
                 _copy_pi_log(remote_log, local_path)
-                local_pi_log = str(local_path)
+                if local_path.is_file():
+                    local_pi_log = str(local_path)
             except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
                 pi_log_copy_error = str(exc)
     supervisor_kill = _supervisor_kill(Path(local_pi_log)) if local_pi_log else None
@@ -1522,6 +1586,9 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         runner_error = (runner_error + "; " if runner_error else "") + (
             "The feature supervisor killed the feature: " + supervisor_kill
         )
+    pi_run_removed, pi_run_cleanup_error = _cleanup_pi_run(
+        remote_log, stopped=launch_stopped, disarmed=disarmed, log_copied=local_pi_log is not None,
+    )
     outcome = {
         "run_id": run_id,
         "deploy_job_id": deploy_job_id,
@@ -1536,6 +1603,8 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         "pi_launch_log": remote_log,
         "pi_launch_log_copy": local_pi_log,
         "pi_log_copy_error": pi_log_copy_error,
+        "pi_run_removed": pi_run_removed,
+        "pi_run_cleanup_error": pi_run_cleanup_error,
         "pi_launch_stopped": launch_stopped,
         "supervisor_kill": supervisor_kill,
         "disarmed_confirmed": disarmed,
@@ -1635,6 +1704,34 @@ def _flight_with_battery_recovery(settings: Settings, job_dir: Path, request: di
         _set_job_phase(job_dir, "starting_flight", started_at=time.time())
 
 
+def _job_dir(settings: Settings, job_id: str) -> Path:
+    """The folder of an AAA job: readable names end with the ID's first characters."""
+
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise ValueError("job_id must be a 32-character hex ID")
+    # Jobs started before readable folder names use the bare ID.
+    if (settings.jobs / job_id).is_dir():
+        return settings.jobs / job_id
+    for folder in settings.jobs.glob(f"*_{job_id[:SHORT_ID]}"):
+        with suppress(OSError, ValueError):
+            if json.loads((folder / "request.json").read_text(encoding="utf-8")).get("job_id") == job_id:
+                return folder
+    raise ValueError(f"Unknown AAA job: {job_id}")
+
+
+def _job_label(settings: Settings, payload: dict) -> str | None:
+    """What the job is about, for its folder name: the scenario or package, or that of the job it follows."""
+
+    for key in ("scenario_id", "package_name"):
+        if isinstance(payload.get(key), str):
+            return payload[key]
+    for key in ("prepare_job_id", "deploy_job_id"):
+        with suppress(AttributeError, KeyError, OSError, TypeError, ValueError):
+            request = json.loads((_job_dir(settings, payload.get(key)) / "request.json").read_text(encoding="utf-8"))
+            return request.get("label") or _job_label(settings, request["payload"])
+    return None
+
+
 def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[str, str]:
     if kind not in JOB_KINDS:
         raise ValueError(f"Unknown AAA job kind: {kind}")
@@ -1642,12 +1739,14 @@ def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[
     with workspace_lock(settings.workspace):
         settings.jobs.mkdir(parents=True, exist_ok=True)
     job_id = uuid.uuid4().hex
-    job_dir = settings.jobs / job_id
+    label = _job_label(settings, payload)
+    job_dir = settings.jobs / folder_name(kind, label, job_id)
     job_dir.mkdir()
-    request = {"kind": kind, "payload": payload, "workspace": str(settings.workspace)}
+    request = {"job_id": job_id, "kind": kind, "label": label, "payload": payload, "workspace": str(settings.workspace)}
     request_path = job_dir / "request.json"
     _write_json(request_path, request)
     _write_json(job_dir / "status.json", {"job_id": job_id, "kind": kind, "state": "queued"})
+    update_index(settings.workspace)
     with (job_dir / "worker.log").open("ab") as log:
         subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), "--run-job", str(request_path)],
@@ -1724,9 +1823,7 @@ def _dashboard_status(status: dict, timeout: float) -> None:
 def read_job(
     job_id: str, settings: Settings, *, wait_seconds: int = 0, after_revision: str | None = None,
 ) -> dict[str, object]:
-    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
-        raise ValueError("job_id must be a 32-character hex ID")
-    status_path = settings.jobs / job_id / "status.json"
+    status_path = _job_dir(settings, job_id) / "status.json"
     if not status_path.is_file():
         raise ValueError(f"Unknown AAA job: {job_id}")
 
@@ -1770,20 +1867,32 @@ def _aaa_runtime_directory() -> Path:
     return Path.home() / ".cache/athena-ros2/aaa"
 
 
+def hardware_lease() -> Path:
+    """The lock every running AAA job holds on the physical setup."""
+
+    return _aaa_runtime_directory() / "hardware.lock"
+
+
+def current_preparation() -> Path:
+    """The record of the prepare job run_aaa_test accepts: its job ID and workspace."""
+
+    return _aaa_runtime_directory() / "prepared.json"
+
+
 def run_job(request_path: Path) -> None:
     job_dir = request_path.parent
-    job_id = job_dir.name
     request = json.loads(request_path.read_text(encoding="utf-8"))
+    job_id = request.get("job_id", job_dir.name)
     kind = request["kind"]
     payload = request["payload"]
     status_path = job_dir / "status.json"
     try:
         settings = Settings.from_env(workspace=Path(request["workspace"]).resolve())
-        if job_dir.resolve() != settings.jobs / job_id:
+        if job_dir.resolve() != _job_dir(settings, job_id).resolve():
             raise ValueError("AAA job does not belong to the requested workspace")
         runtime = _aaa_runtime_directory()
         runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with (runtime / "hardware.lock").open("a") as lease:
+        with hardware_lease().open("a") as lease:
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -1793,7 +1902,8 @@ def run_job(request_path: Path) -> None:
                 "run_id": job_id if kind == "prepare" else payload.get("prepare_job_id"),
                 "phase": "starting_flight" if kind == "flight" else "starting",
             })
-            prepared = runtime / "prepared.json"
+            update_index(settings.workspace)
+            prepared = current_preparation()
             if kind == "deploy":
                 prepared.unlink(missing_ok=True)
                 result = deploy(settings, job_dir, payload)
@@ -1812,6 +1922,7 @@ def run_job(request_path: Path) -> None:
             else:
                 raise ValueError(f"Unknown AAA job kind: {kind}")
             _write_json(status_path, {"job_id": job_id, "kind": kind, "state": "succeeded", "result": result})
+        update_index(settings.workspace)
     except Exception as exc:
         status = {
             "job_id": job_id, "kind": kind, "state": "failed",
@@ -1821,6 +1932,7 @@ def run_job(request_path: Path) -> None:
         if outcome.is_file():
             status["outcome"] = json.loads(outcome.read_text(encoding="utf-8"))
         _write_json(status_path, status)
+        update_index(Path(request["workspace"]))
         raise
 
 

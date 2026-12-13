@@ -28,6 +28,8 @@ from atlas_bringup.scenario_plan import (
 from geometry_msgs.msg import PoseStamped
 from px4_msgs.msg import (
     BatteryStatus,
+    FailsafeFlags,
+    ManualControlSetpoint,
     VehicleCommand,
     VehicleControlMode,
     VehicleLandDetected,
@@ -87,6 +89,98 @@ def test_nav_land_retries_until_auto_land_then_disarms_only_after_stable_touchdo
     node.command.assert_called_once_with(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0.0)
     monitor.accept_landed(VehicleLandDetected(timestamp=4, landed=True, at_rest=True), now=4.1)
     assert not monitor.stable_touchdown(4.1, 3.0)
+
+
+def _ground_position_node(monkeypatch, nav_state, joystick=True):
+    """A landed, disarmed, healthy PX4 in nav_state, seen by the physical runner at t=0."""
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    probes, notices = [], []
+    monkeypatch.setattr(runner, "_px4_probe", lambda kind, *_args: probes.append(kind) or {})
+    monkeypatch.setattr(runner, "_notify", lambda _node, message: notices.append(message))
+    monitor = PreflightMonitor()
+
+    def refresh(state=nav_state):
+        now = clock.now
+        monitor.accept_status(VehicleStatus(nav_state=state, arming_state=VehicleStatus.ARMING_STATE_DISARMED), now=now)
+        monitor.accept_control(VehicleControlMode(flag_control_position_enabled=state == 2), now=now)
+        monitor.accept_landed(VehicleLandDetected(landed=True), now=now)
+        monitor.accept_failsafe(FailsafeFlags(), now=now)
+        monitor.accept_local(VehicleLocalPosition(xy_valid=True, z_valid=True), now=now)
+        monitor.accept_manual(
+            ManualControlSetpoint(valid=True, data_source=ManualControlSetpoint.SOURCE_MAVLINK_0), now=now
+        )
+
+    refresh()
+    child = SimpleNamespace(node_name="atlas_scenario_child")
+    node = SimpleNamespace(
+        monitor=monitor, command=Mock(), fence_profile="original", position_retry_at=0.0,
+        position_request_at=None, position_failure_reported=False,
+        get_publishers_info_by_topic=lambda _topic: [child] if joystick else [],
+    )
+    return node, clock, refresh, probes, notices
+
+
+@pytest.mark.parametrize("nav_state", [
+    VehicleStatus.NAVIGATION_STATE_AUTO_LOITER,
+    VehicleStatus.NAVIGATION_STATE_AUTO_LAND,
+    VehicleStatus.NAVIGATION_STATE_OFFBOARD,
+    VehicleStatus.NAVIGATION_STATE_ALTCTL,
+])
+def test_runner_selects_position_on_the_ground_from_any_other_mode(monkeypatch, nav_state):
+    node, _clock, _refresh, probes, _notices = _ground_position_node(monkeypatch, nav_state)
+    runner._maybe_request_position(node)
+    assert probes == []  # PX4 decides; the health probe runs just before arming.
+    node.command.assert_called_once_with(
+        VehicleCommand.VEHICLE_CMD_DO_SET_MODE,
+        runner.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+        runner.PX4_CUSTOM_MAIN_MODE_POSCTL,
+    )
+
+
+def test_runner_leaves_position_alone_and_waits_for_its_joystick(monkeypatch):
+    for nav_state, joystick in (
+        (VehicleStatus.NAVIGATION_STATE_POSCTL, True),
+        (VehicleStatus.NAVIGATION_STATE_AUTO_LOITER, False),
+    ):
+        node, _clock, _refresh, probes, _notices = _ground_position_node(monkeypatch, nav_state, joystick)
+        runner._maybe_request_position(node)
+        assert probes == []
+        node.command.assert_not_called()
+
+
+def test_runner_never_selects_position_while_armed_or_airborne(monkeypatch):
+    node, _clock, _refresh, _probes, _notices = _ground_position_node(
+        monkeypatch, VehicleStatus.NAVIGATION_STATE_AUTO_LOITER
+    )
+    node.monitor.accept_landed(VehicleLandDetected(landed=False), now=0.0)
+    runner._maybe_request_position(node)
+    node.monitor.accept_landed(VehicleLandDetected(landed=True), now=0.0)
+    node.monitor.accept_control(VehicleControlMode(flag_armed=True), now=0.0)
+    runner._maybe_request_position(node)
+    node.command.assert_not_called()
+
+
+def test_runner_retries_an_unconfirmed_position_request_and_reports_it_once(monkeypatch):
+    node, clock, refresh, probes, notices = _ground_position_node(
+        monkeypatch, VehicleStatus.NAVIGATION_STATE_AUTO_LOITER
+    )
+    for clock.now in (0.0, 1.0, 3.5, 9.0, 10.5, 14.0, 21.0):
+        refresh()
+        runner._maybe_request_position(node)
+    assert node.command.call_count == 3  # t=0, 10.5 and 21
+    assert probes == []
+    assert [notice for notice in notices if "did not confirm" in notice] == [
+        "PX4 did not confirm Atlas's Position request. Check PX4 Messages in QGroundControl.",
+    ]
+    assert sum("Requested Position" in notice for notice in notices) == 1
+
+    clock.now = 25.0
+    refresh(VehicleStatus.NAVIGATION_STATE_POSCTL)
+    runner._maybe_request_position(node)
+    assert not node.position_failure_reported
+    assert node.command.call_count == 3
 
 
 def test_portable_pass_binds_commands_and_completion():
@@ -185,16 +279,19 @@ def test_monitored_custom_child_initializes_flight_before_its_first_step(tmp_pat
     assert scenario_child.main() == 0
 
 
-def test_native_takeoff_uses_vicon_launch_height_with_recorded_altitude_disagreement(monkeypatch):
+def _armed_on_the_pad(monkeypatch, *, altitude: float, local_up: float) -> FlightSession:
+    """A session armed on a pad that Vicon puts 0.165 m above the 400 m Home."""
+
     session = FlightSession.__new__(FlightSession)
     session._verified_home_alt = 400.0
     session._vicon_ground_up_m = 0.165
-    session._origin = (0.0, 0.0, -0.165)
+    session._origin = (0.0, 0.0, -0.165)  # PX4's local ground point before arming.
     session.types = {"command": VehicleCommand}
     samples = {
         "control": SimpleNamespace(flag_armed=True),
         "landed": SimpleNamespace(landed=True),
-        "global": SimpleNamespace(alt=400.076, alt_valid=True),
+        "global": SimpleNamespace(alt=altitude, alt_valid=True),
+        "local": SimpleNamespace(z=-local_up),
     }
     session._sample = lambda key, *_args: samples.get(key)
     session._require_active = Mock(return_value=SimpleNamespace(x=0.0, y=0.0, z=-1.165, vz=0.0, heading=0.0))
@@ -202,12 +299,66 @@ def test_native_takeoff_uses_vicon_launch_height_with_recorded_altitude_disagree
     session._command = Mock(return_value=True)
     clock = itertools.count(0.0, 0.1)
     monkeypatch.setattr(atlas_flight, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    return session
+
+
+# After arming on 9 Dec, PX4's height sagged 8-9 cm on the pad while Vicon
+# stayed still. A 0.20 m sag would exceed the 0.15 m cross-check on its own.
+@pytest.mark.parametrize("sag_m", [0.0, 0.089, 0.20])
+def test_native_takeoff_cross_checks_vicon_against_the_pre_arm_altitude(monkeypatch, sag_m):
+    session = _armed_on_the_pad(monkeypatch, altitude=400.165 - sag_m, local_up=0.165 - sag_m)
 
     assert session.takeoff(1)["measured_up_m"] == pytest.approx(1.0)
     command, parameters, _ = session._command.call_args.args
     assert command == VehicleCommand.VEHICLE_CMD_NAV_TAKEOFF
     assert parameters[-1] == pytest.approx(401.165)
+    assert session._launch_alt_above_home_m == pytest.approx(0.165)
     assert _launch_altitude_above_home(400.254, 400, 0.165) == pytest.approx(0.254)
+
+
+def test_native_takeoff_refuses_a_pre_arm_altitude_that_disagrees_with_vicon(monkeypatch):
+    # No sag: PX4 already put the pad 0.40 m above Home before arming.
+    session = _armed_on_the_pad(monkeypatch, altitude=400.40, local_up=0.165)
+
+    with pytest.raises(RuntimeError, match="disagrees with Vicon ground height"):
+        session.takeoff(1)
+    session._command.assert_not_called()
+
+
+def test_native_takeoff_waits_until_the_climb_stops(monkeypatch):
+    # The 9 Dec AAA climb: PX4 crept the last 10 cm at 0.02-0.04 m/s. The old
+    # check returned 0.89 m up, and the Position switch held the drone there.
+    session = FlightSession.__new__(FlightSession)
+    session._verified_home_alt = 0.0
+    session._vicon_ground_up_m = 0.168
+    session._origin = (0.0, 0.0, -0.168)
+    session.types = {"command": VehicleCommand}
+    session._launch_alt_above_home_m = None
+    samples = {
+        "control": SimpleNamespace(flag_armed=True),
+        "landed": SimpleNamespace(landed=True),
+        "global": SimpleNamespace(alt=0.168, alt_valid=True),
+        "local": SimpleNamespace(z=-0.168),
+    }
+    session._sample = lambda key, *_args: samples.get(key)
+    session._wait_manual_neutral = Mock()
+    session._command = Mock(return_value=True)
+    now = [0.0]
+
+    def tick(_seconds):
+        now[0] += 0.05
+
+    def position(**_kwargs):
+        # 0.03 m/s up to 0.95 m above the pad, then a hover at 0.96 m.
+        up = min(0.80 + 0.03 * now[0], 0.95) if now[0] < 5.0 else 0.96
+        return SimpleNamespace(x=0.0, y=0.0, z=-0.168 - up, vz=-0.03 if now[0] < 5.0 else 0.0, heading=0.0)
+
+    session._require_active = position
+    monkeypatch.setattr(atlas_flight, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=tick))
+
+    result = session.takeoff(1.0)
+    assert result["measured_up_m"] == pytest.approx(0.96)
+    assert now[0] >= 5.0 + FlightSession.TAKEOFF_SETTLED_SECONDS
 
 
 def test_only_a_simulated_session_arms_and_only_on_fresh_landed_state(monkeypatch):

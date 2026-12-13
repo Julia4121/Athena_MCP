@@ -57,7 +57,7 @@ Ask Codex to plan your ROS 2 task with Athena. Agree on the behavior, what count
 
 Choose a compatible X500 SDF, the bundled Dev drone, or a configured Dev SDF. Supply a world SDF or use the input guide to configure one. Tell Codex whether you want to watch the simulation or run headless. [Gazebo testing](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md) · [Gazebo input setup](plugins/athena-ros2/skills/ros2-gazebo-testing/references/sdf-inputs.md)
 
-Find each run's recording, logs, and flight report under `agent/athena/simulation/` in your workspace. [Model attribution](plugins/athena-ros2/THIRD_PARTY_MODELS.md)
+Find each run's recording, logs, and flight report under `agent/athena/simulation/` in your workspace. Run and job folders start with their local start time and name what they tested, and `agent/athena/INDEX.md` lists them all, newest first, with their results and the runs each builds on. When a task is done, ask Codex to finalize the workspace: Athena keeps the proof (the passing AAA flight with the runs it used, and the newest passing simulation) and the current AAA preparation, and packs everything else into one archive under `agent/athena/archive/`. Athena keeps its Python environment and its shared `sim_bringup` and Atlas builds in `agent/athena/cache/`; it rebuilds anything deleted from there when it next needs it. An AAA job prepared before the deletion has to be prepared again. [Model attribution](plugins/athena-ros2/THIRD_PARTY_MODELS.md)
 
 ## Supervised AAA flight
 

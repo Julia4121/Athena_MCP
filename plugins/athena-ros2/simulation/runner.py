@@ -14,13 +14,13 @@ import subprocess
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from datetime import UTC, datetime
 from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 
 from atlas_stage import atlas_build_args, stage_atlas
 from processes import stop_group, stop_groups, tail
+from runs import folder_name, update_index
 from scaffold.sim_bringup.sim_bringup.feature_supervisor import ARM_WATCH_FLAGS, ARM_WATCH_WITHOUT_ATLAS
 from simulation import config
 from simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
@@ -31,7 +31,7 @@ from simulation.evidence import (
     wait_for_recording,
 )
 from simulation.sdf import gazebo_model_paths, write_sdf
-from workspace import colcon_sources, git, is_launch_filename, ros_packages
+from workspace import cache_dir, colcon_sources, git, is_launch_filename, ros_packages
 
 SIMULATION_LOCK_PATH = Path("/tmp/athena-ros2-simulation.lock")
 BUNDLED_SCAFFOLD = config.PLUGIN_ROOT / "scaffold" / "sim_bringup"
@@ -738,7 +738,7 @@ def _scaffold_install(run: _Run, base_env: dict[str, str]) -> Path:
     """Build the bundled sim_bringup once per scaffold revision and reuse that install."""
 
     run.enter_phase("scaffold_build")
-    root = run.workspace / "agent" / "athena" / "sim_bringup" / _tree_digest(BUNDLED_SCAFFOLD, base_env.get("ROS_DISTRO", ""))
+    root = cache_dir(run.workspace, "sim_bringup") / _tree_digest(BUNDLED_SCAFFOLD, base_env.get("ROS_DISTRO", ""))
     install = root / "install"
     run.result["artifacts"]["scaffold_install"] = str(install)
     complete = root / "complete"
@@ -935,7 +935,7 @@ def _build_simulation_atlas(
         run.run_dir, Path(revision["repository_path"]), revision["sha"], scenario_id, application.package,
     )
     # atlas_bringup is ament_python with only runtime dependencies, so its staged files fix the build.
-    root = run.workspace / "agent" / "athena" / "atlas_sim" / _tree_digest(package, base_env.get("ROS_DISTRO", ""))
+    root = cache_dir(run.workspace, "atlas_sim") / _tree_digest(package, base_env.get("ROS_DISTRO", ""))
     install = root / "install"
     log = run.run_dir / "atlas_build.log"
     run.result["artifacts"]["atlas_build_log"] = str(log)
@@ -1078,6 +1078,7 @@ def _finalize(run: _Run, test_kind: config.TestKind, source_repository_path: str
         }
     result["phase_seconds"]["finalization"] = round(time.monotonic() - started, 3)
     _write_json(run.run_dir / "result.json", result)
+    update_index(run.workspace)
 
 
 def run_test(
@@ -1106,9 +1107,11 @@ def run_test(
         raise ValueError("The ROS workspace must be an existing directory in this container.")
     run_root = workspace / "agent" / "athena" / "simulation"
     run_root.mkdir(parents=True, exist_ok=True)
-    run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    subject = aaa_scenario_id or (application_launch.package if application_launch else None)
+    run_id = folder_name("sim", subject, uuid.uuid4().hex)
     run_dir = run_root / run_id
     run_dir.mkdir()
+    update_index(workspace)
     result: dict[str, object] = {
         "run_id": run_id,
         "artifact_dir": str(run_dir),

@@ -27,7 +27,7 @@ For an exact repeat, recover the deployment and bench-check IDs, scenario ID, an
 
 ## Track and resume
 
-Follow dependent jobs in order. Use `aaa_status(job_id=..., project_dir=..., wait_seconds=20)` and pass the returned `revision` as `after_revision` on the next wait. Relay `operator_action` prompts and resume with the same job ID after a pause or interruption. For work spanning turns, save the scenario, workspace, feature revision, replay result path, job ID, and next prerequisite. Job records live under `agent/athena/aaa/jobs/<job-id>/status.json`.
+Follow dependent jobs in order. Use `aaa_status(job_id=..., project_dir=..., wait_seconds=20)` and pass the returned `revision` as `after_revision` on the next wait. Relay `operator_action` prompts and resume with the same job ID after a pause or interruption. For work spanning turns, save the scenario, workspace, feature revision, replay result path, job ID, and next prerequisite. Job records live under `agent/athena/aaa/jobs/<date>_<time>_<kind>_<scenario>_<id prefix>/status.json`, and `agent/athena/INDEX.md` lists every run and job with its result and the runs it builds on.
 
 ## Ground setup confirmation
 
@@ -61,4 +61,4 @@ The replay must exercise the committed pilot actions, mode hand-offs, feature as
 
 ## Report
 
-The bench check verifies startup and publishers. Put actual in-flight feature checks in Atlas steps and link measured evidence in the same acceptance checklist. Require the matching replay, verified Pi revision, Atlas `passed` with `flight_started=true`, physical feature evidence, and confirmed touchdown and disarm. Report the feature and platform SHAs, simulation result path, Pi deployment log, AAA run directory and bag, and which criteria were covered only in simulation. Keep unresolved checks pending and name the blocker.
+The bench check verifies startup and publishers. Put actual in-flight feature checks in Atlas steps and link measured evidence in the same acceptance checklist. Require the matching replay, verified Pi revision, Atlas `passed` with `flight_started=true`, physical feature evidence, and confirmed touchdown and disarm. Report the feature and platform SHAs, simulation result path, Pi deployment log, AAA run directory and bag, and which criteria were covered only in simulation. Keep unresolved checks pending and name the blocker. When every check is closed, call `finalize_runs` and report which runs it kept and where the archive is.

@@ -78,6 +78,7 @@ from .scenario_plan import ATLAS_CHILD_NODE, portable_digest, publisher_issue
 
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 PX4_CUSTOM_MAIN_MODE_POSCTL = 3
+POSITION_RETRY_SECONDS = 10.0
 BRIDGE_UNAVAILABLE_LIMIT_SECONDS = 30.0
 VICON_ADVANCE_STALE_SECONDS = 0.5
 LANDING_CONFIRM_SECONDS = 90.0
@@ -115,9 +116,9 @@ class FlightSupervisor(Node):
         self.portable_maneuvers = False
         self.feature_node: str | None = None
         self.speed_guard_event: dict[str, Any] | None = None
-        self.position_request_attempted = False
-        self.position_health_checked_at: float | None = None
+        self.position_retry_at = 0.0
         self.position_request_at: float | None = None
+        self.position_failure_reported = False
         self.arm_ack: tuple[VehicleCommandAck, float] | None = None
         self.progress = self.create_publisher(String, DASHBOARD_PROGRESS_TOPIC, 10)
         self.commands = self.create_publisher(
@@ -430,53 +431,47 @@ def _feature_publisher_issue(node: FlightSupervisor) -> str | None:
 
 
 def _maybe_request_position(node: FlightSupervisor) -> None:
-    """Request Position once if a healthy, disarmed PX4 is left in Auto Land."""
+    """Select Position while PX4 is landed, disarmed and healthy in another mode.
+
+    PX4 ignores the RC mode switch at AAA (COM_RC_IN_MODE=1), so Atlas selects
+    Position for the operator. PX4 needs Atlas's joystick before it accepts
+    Position and decides itself whether to accept it; the PX4 health probe runs
+    after approval, just before arming. An unconfirmed request waits
+    POSITION_RETRY_SECONDS before the next attempt, and only the first failure
+    in a row is reported.
+    """
 
     now = time.monotonic()
-    if not node.position_request_attempted and node.monitor.can_request_position(now):
-        if (
-            node.position_health_checked_at is None
-            or now - node.position_health_checked_at > 10
-        ):
-            try:
-                _px4_probe("health", node.fence_profile)
-            except (OSError, ValueError, RuntimeError) as exc:
-                node.position_request_attempted = True
-                _notify(node, f"PX4 health blocked the Position mode request: {exc}")
-            else:
-                node.position_health_checked_at = time.monotonic()
-        # The probe can outlast sparse PX4 control messages. Wait for a fresh
-        # ground-state sample before sending the single mode request.
-        if (
-            not node.position_request_attempted
-            and node.position_health_checked_at is not None
-            and time.monotonic() - node.position_health_checked_at <= 10
-            and node.monitor.can_request_position()
-        ):
-            node.command(
-                VehicleCommand.VEHICLE_CMD_DO_SET_MODE,
-                MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                PX4_CUSTOM_MAIN_MODE_POSCTL,
-            )
-            node.position_request_attempted = True
-            node.position_request_at = time.monotonic()
-            _notify(
-                node,
-                "Requested Position mode while landed and disarmed; waiting for PX4 confirmation.",
-            )
-    if node.position_request_at is not None and now - node.position_request_at >= 3:
+    status = node.monitor.status
+    if status is not None and status.nav_state == status.NAVIGATION_STATE_POSCTL:
+        node.position_failure_reported = False
+    if node.position_request_at is not None:
+        if now - node.position_request_at < 3:
+            return
         node.position_request_at = None
-        control = node.monitor.control
-        if (
-            control is None
-            or now - node.monitor.control_at > PX4_STALE_SECONDS
-            or control.flag_control_auto_enabled
-            or not control.flag_control_position_enabled
-        ):
-            _notify(
-                node,
-                "PX4 did not confirm Position mode. Select Position on the RC before confirming.",
+        if node.monitor.can_request_position(now):
+            _report_position_failure(
+                node, "PX4 did not confirm Atlas's Position request. Check PX4 Messages in QGroundControl."
             )
+    if now < node.position_retry_at or not node.monitor.can_request_position(now):
+        return
+    if _manual_input_issue(node) is not None:
+        return
+    node.command(
+        VehicleCommand.VEHICLE_CMD_DO_SET_MODE,
+        MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+        PX4_CUSTOM_MAIN_MODE_POSCTL,
+    )
+    node.position_request_at = now
+    node.position_retry_at = now + POSITION_RETRY_SECONDS
+    if not node.position_failure_reported:
+        _notify(node, "Requested Position mode while landed and disarmed; waiting for PX4 confirmation.")
+
+
+def _report_position_failure(node: FlightSupervisor, message: str) -> None:
+    if not node.position_failure_reported:
+        node.position_failure_reported = True
+        _notify(node, message)
 
 
 def _recover_ros_component(

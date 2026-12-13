@@ -147,6 +147,12 @@ class FlightSession:
     # Stick takeoff: ramp to the stick limit over this time, until this climb.
     STICK_TAKEOFF_RAMP_SECONDS = 1.0
     STICK_TAKEOFF_LIFTOFF_M = 0.7
+    # A native takeoff has settled once the height stays within this band for
+    # this long: PX4's 0.02 m/s final approach at AAA leaves it, the
+    # 0.007 m/s drift of an AAA Position hover does not.
+    TAKEOFF_SETTLED_BAND_M = 0.02
+    TAKEOFF_SETTLED_SECONDS = 1.5
+    TAKEOFF_SETTLED_SPEED_MPS = 0.05
     _MODE_PARAMS: ClassVar[dict[str, float]] = MODE_PARAMS
 
     # Defaults, so a partly built session (as in unit tests) reads sensible values.
@@ -1675,8 +1681,16 @@ class FlightSession:
                 or abs(home.alt - home_alt) > 0.01
             ):
                 raise RuntimeError("PX4 Home changed after pre-arm verification")
+            # PX4's height estimate can sag 8-9 cm when the motors spin up,
+            # while the drone is still on the pad (AAA, 9 Dec). The sag moves
+            # its altitude and local z together, so undo it: compare Vicon with
+            # the altitude PX4 had at the pre-arm ground point.
+            local = self._sample("local", 3)
+            if local is None or not math.isfinite(local.z):
+                raise RuntimeError("PX4 local position is unavailable")
+            pre_arm_alt = float(global_position.alt) + float(local.z) - self._origin[2]
             launch_alt_above_home = _launch_altitude_above_home(
-                global_position.alt, home_alt, self._vicon_ground_up_m
+                pre_arm_alt, home_alt, self._vicon_ground_up_m
             )
             # Home is anchored to the Vicon floor. Use the same launch reference
             # for the native altitude command and the measured hover height.
@@ -1703,23 +1717,31 @@ class FlightSession:
         if not acknowledged and not self._native_takeoff_started():
             raise TimeoutError("PX4 did not acknowledge native takeoff")
         goal_z = self._origin[2] - up_m
-        # PX4 can settle slightly short of its AMSL setpoint. Confirm a stable
-        # measured climb without making this helper stricter than routine
+        # PX4 can settle slightly short of its AMSL setpoint. Accept the height
+        # it settles at without making this helper stricter than routine
         # scenario height criteria or accepting a fence-margin overshoot.
         height_tolerance_m = min(0.15, 0.25 * up_m)
         min_up_m = up_m - height_tolerance_m
         max_up_m = min(self._max_up_from_launch(), up_m + height_tolerance_m)
-        reached_at: float | None = None
+        # Return only once the climb has stopped. PX4 approaches the takeoff
+        # height slowly (0.02-0.04 m/s over the last 10-15 cm at AAA), and a
+        # following Position switch holds whatever height the drone has then.
+        settled_since: float | None = None
+        settled_up_m = 0.0
         while time.monotonic() < deadline:
             current = self._require_active(check_mode=False)
             measured_up_m = self._origin[2] - current.z
-            if min_up_m <= measured_up_m <= max_up_m and abs(current.vz) <= 0.15:
-                reached_at = reached_at or time.monotonic()
-                if time.monotonic() - reached_at >= 0.5:
-                    self._target = (current.x, current.y, goal_z, current.heading)
-                    return {"up_m": up_m, "measured_up_m": measured_up_m, "method": "native"}
-            else:
-                reached_at = None
+            now = time.monotonic()
+            if not min_up_m <= measured_up_m <= max_up_m:
+                settled_since = None
+            elif settled_since is None or abs(measured_up_m - settled_up_m) > self.TAKEOFF_SETTLED_BAND_M:
+                settled_since, settled_up_m = now, measured_up_m
+            elif (
+                now - settled_since >= self.TAKEOFF_SETTLED_SECONDS
+                and abs(current.vz) <= self.TAKEOFF_SETTLED_SPEED_MPS
+            ):
+                self._target = (current.x, current.y, goal_z, current.heading)
+                return {"up_m": up_m, "measured_up_m": measured_up_m, "method": "native"}
             time.sleep(0.05)
         raise TimeoutError(self._takeoff_shortfall(up_m, "native"))
 

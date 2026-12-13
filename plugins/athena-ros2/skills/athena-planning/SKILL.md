@@ -11,7 +11,7 @@ Use Codex Plan mode for blocking question cards. If invoked outside it, ask the 
 
 Use one acceptance checklist in the task notes or existing scenario plan. Give each check a stable ID, threshold, validation stage, and expected evidence. For each feature behavior, specify the normal application entry point, triggering input, and observable result.
 
-For a flight, record the ordered takeoff, moves, holds, mode hand-offs, and landing with frames, units, and realistic step budgets. An ordinary flight ends with PX4-confirmed touchdown and disarm after takeoff. For a planned failsafe, agree on the trigger, expected PX4 response, observation window, and recovery. An AAA plan and its replay both include supervised recovery through touchdown and disarm.
+For a flight, record the ordered takeoff, moves, holds, mode hand-offs, and landing with frames, units, and realistic step budgets. Native takeoff returns once PX4's climb has stopped within 0.15 m of the target, and a following Position switch holds that height. Give height checks after takeoff at least that ±0.15 m. Do not plan a Position-mode `goto` to correct a smaller gap: Atlas leaves height errors under about 0.2 m to PX4's height hold there, so a tighter `height_tolerance_m` waits until its timeout. An ordinary flight ends with PX4-confirmed touchdown and disarm after takeoff. For a planned failsafe, agree on the trigger, expected PX4 response, observation window, and recovery. An AAA plan and its replay both include supervised recovery through touchdown and disarm.
 
 ### Gazebo
 
@@ -21,7 +21,7 @@ Use blocking cards for SDF choices the user has neither supplied nor delegated, 
 - **World.** Offer up to two suitable presets plus **Configure my environment**. Describe fixtures, counts, and placement. Label an empty room explicitly.
 - **Viewing.** Honor the supplied preference. Otherwise offer **Watch in Gazebo** for every run and retry, or **Run headless**, in the same card set when applicable.
 
-Verify presets against the SDFs, including referenced models and bridge inputs. Preview generated presets read-only. For configured inputs, link the relevant configurator and wait for the generated SDF path. Plan any needed world changes in a workspace copy. [Gazebo input workflow](../ros2-gazebo-testing/references/sdf-inputs.md) · [Configurator handoff](../ros2-gazebo-testing/references/sdf-inputs.md#let-the-user-configure-an-input)
+Verify presets against the SDFs, including referenced models and bridge inputs. Preview generated presets read-only. For configured inputs, create a request link for each selected configurator. When the user says **done**, resolve the corresponding exports and use the validated SDF paths in the plan. Plan any needed world changes in a workspace copy. [Gazebo input workflow](../ros2-gazebo-testing/references/sdf-inputs.md) · [Configurator handoff](../ros2-gazebo-testing/references/sdf-inputs.md#let-the-user-configure-an-input)
 
 For Gazebo-only runs that need position estimation, ask about localization if it is undecided. Offer GPS with NavSat, VIO with a suitable camera and IMU, or external vision with a separate pose feed. Agree on missing inputs and the PX4 fusion settings. For AAA replay, Athena supplies simulated Vicon through the pinned bridge and uses the AAA estimator.
 

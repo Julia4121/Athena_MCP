@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tarfile
 import uuid
 from datetime import UTC, datetime
 from functools import wraps
@@ -19,9 +20,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import validate_call
 from pydantic_core import to_jsonable_python
 
+from aaa_workflow import current_preparation, hardware_lease
 from atlas_stage import atlas_build_args
 from development_container import DevelopmentContainer
 from processes import stop_group, tail
+from runs import finalize
 from simulation import config
 from simulation.runner import (
     BUNDLED_SCAFFOLD,
@@ -160,12 +163,15 @@ def build_packages(packages: list[str], project_dir: str | None = None) -> dict[
     return dev_exec(shlex.join(command))
 
 
-def build_atlas(scaffold: str, install: str, targets: list[str]) -> dict[str, object]:
-    dependencies = ["colcon", "build", *colcon_sources(CONTAINER_WORKSPACE), "--packages-up-to", *targets]
-    return dev_exec(
-        shlex.join(dependencies) + " && source /home/ws/install/setup.bash && " + shlex.join(atlas_build_args(scaffold, install)),
-        timeout_seconds=1200,
-    )
+def build_atlas(targets: list[str], scaffold: str | None = None, install: str | None = None) -> dict[str, object]:
+    """Build Atlas's workspace dependencies, then the staged atlas_bringup unless it is already built."""
+
+    if (scaffold is None) != (install is None):
+        raise ValueError("Pass scaffold and install together, or neither to build only the dependencies.")
+    command = shlex.join(["colcon", "build", *colcon_sources(CONTAINER_WORKSPACE), "--packages-up-to", *targets])
+    if scaffold is not None:
+        command += " && source /home/ws/install/setup.bash && " + shlex.join(atlas_build_args(scaffold, install))
+    return dev_exec(command, timeout_seconds=1200)
 
 
 WORKER_TOOLS["build_atlas"] = validate_call(build_atlas)
@@ -253,6 +259,32 @@ def run_simulation_test(
         headed=headed,
         aaa_scenario_id=aaa_scenario_id,
     )
+
+
+@mcp.tool()
+async def finalize_runs(project_dir: str | None = None) -> dict[str, object]:
+    """Archive the runs and jobs a finished task no longer needs.
+
+    Call this once the acceptance checklist is closed. For each scenario or
+    package, it keeps the newest passing AAA flight together with the
+    prepare, check, deploy and simulation run that flight used, plus the newest
+    passing simulation run. It also keeps the current AAA preparation, with
+    its deploy and newest successful check, so run_aaa_test can still fly it.
+    Every other run and job, and command logs older
+    than an hour, are packed into agent/athena/archive/<time>.tar.gz with the
+    index as it was, then removed from the workspace. INDEX.md is rewritten.
+    Returns the kept folders with the reason for each, the archived folders,
+    and the archive path. Refuses while an AAA job or a recent simulation run
+    is still in progress. Pass the Codex launch folder as project_dir.
+    """
+
+    try:
+        workspace = resolve_workspace(project_dir)
+        return await to_thread.run_sync(
+            lambda: finalize(workspace, hardware_lease=hardware_lease(), preparation=current_preparation()),
+        )
+    except (OSError, RuntimeError, ValueError, tarfile.TarError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 def main() -> None:

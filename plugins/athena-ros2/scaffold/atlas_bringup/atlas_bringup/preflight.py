@@ -170,18 +170,17 @@ class PreflightMonitor:
         self.manual, self.manual_at = message, time.monotonic() if now is None else now
 
     def can_request_position(self, now: float | None = None) -> bool:
-        """Allow one ground-only recovery from PX4's automatic Land mode."""
+        """Allow Atlas to select Position only while PX4 is landed, disarmed and healthy."""
 
         now = time.monotonic() if now is None else now
         return bool(
             self.control is not None
             and now - self.control_at <= PX4_STALE_SECONDS
             and not self.control.flag_armed
-            and self.control.flag_control_auto_enabled
             and self.status is not None
             and now - self.status_at <= PX4_FAILSAFE_STALE_SECONDS
             and self.status.arming_state == self.status.ARMING_STATE_DISARMED
-            and self.status.nav_state == self.status.NAVIGATION_STATE_AUTO_LAND
+            and self.status.nav_state != self.status.NAVIGATION_STATE_POSCTL
             and not self.status.failsafe
             and self.landed is not None
             and now - self.landed_at <= PX4_STALE_SECONDS
@@ -265,11 +264,11 @@ class PreflightMonitor:
             reasons.append("PX4 must be disarmed before confirmation.")
         elif self.control.flag_control_offboard_enabled:
             # Scenario setpoints start only after the runner arms the vehicle.
-            reasons.append("Leave Offboard mode before arming; select the planned flight mode on the RC.")
+            reasons.append("PX4 is in Offboard mode; Atlas is selecting Position before arming.")
         elif self.control.flag_control_auto_enabled:
-            reasons.append("PX4 is in an automatic mode such as Land; Position mode is required before arming.")
+            reasons.append("PX4 is in an automatic mode such as Land; Atlas is selecting Position before arming.")
         elif not self.control.flag_control_position_enabled:
-            reasons.append("Select Position mode before arming.")
+            reasons.append("Atlas is selecting Position mode before arming.")
         if self.failsafe is None or now - self.failsafe_at > PX4_FAILSAFE_STALE_SECONDS:
             reasons.append("PX4 failsafe flags are missing or stale.")
         elif fault := flight_fault(self.failsafe):

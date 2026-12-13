@@ -18,6 +18,8 @@ MANIFESTS = ("development.repos", "groundstation.repos", "onboard.repos")
 NUMBERED_BRINGUP = re.compile(r"athena_\d+")
 REPOSITORY_PATH = re.compile(r"src/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
 SHA = re.compile(r"[0-9a-f]{40}")
+# Athena rebuilds anything under this workspace folder when it is missing.
+CACHE = Path("agent/athena/cache")
 
 
 def is_launch_filename(value: str) -> bool:
@@ -99,11 +101,21 @@ def workspace_lock(workspace: Path):
         yield
 
 
+def cache_dir(workspace: Path, name: str) -> Path:
+    """The workspace cache folder for one kind of rebuildable output."""
+
+    root = workspace / CACHE
+    root.mkdir(parents=True, exist_ok=True)
+    # Keep a plain colcon build from finding cached packages; explicit --base-paths still work.
+    (root / "COLCON_IGNORE").touch()
+    path = root / name
+    path.mkdir(exist_ok=True)
+    return path
+
+
 def prepare_directories(workspace: Path) -> None:
     workspace.mkdir(parents=True, exist_ok=True)
-    _ignore_generated(workspace, [
-        workspace / name for name in ("build", "install", "log", "agent/athena", ".athena-mcp-venv", ".athena-uv-cache")
-    ])
+    _ignore_generated(workspace, [workspace / name for name in ("build", "install", "log", "agent/athena")])
     (workspace / "src").mkdir(exist_ok=True)
 
 

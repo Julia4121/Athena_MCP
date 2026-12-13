@@ -1,0 +1,254 @@
+"""Readable run folders and the workspace index of runs and jobs."""
+
+import fcntl
+import json
+import os
+import subprocess
+import tarfile
+import time
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+import aaa_workflow as aaa
+from runs import finalize, folder_name, write_index
+from simulation import runner
+
+
+def _write(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value))
+
+
+def test_folder_names_sort_by_time_and_show_what_ran() -> None:
+    started = datetime(2026, 12, 9, 14, 16).astimezone()
+    name = folder_name("flight", "Figure_Eight AAA", "09ba032636034b38a4bbf313601c1105", started)
+    assert name == "2026-12-09_1416_flight_figure-eight-aaa_09ba0326"
+    assert folder_name("check", None, "a" * 32, started) == "2026-12-09_1416_check_unnamed_aaaaaaaa"
+    assert len(folder_name("sim", "x" * 200, "b" * 32, started).split("_")[3]) == 40
+
+
+def test_index_lists_new_and_old_folders_and_links_the_aaa_chain(tmp_path: Path) -> None:
+    athena = tmp_path / "agent/athena"
+    runs = athena / "simulation"
+    replay = runs / "2026-12-09_1300_sim_figure-eight-aaa_1111aaaa"
+    _write(replay / "result.json", {
+        "test_exit_code": 0, "timed_out": False, "inputs": {"aaa_scenario_id": "figure-eight-aaa"},
+    })
+    (replay / "scenario_pass.json").write_text("{}")
+    _write(runs / "20261208T113656Z-5a3a542f/result.json", {
+        "test_exit_code": 1, "timed_out": False,
+        "inputs": {"test_kind": "flight", "application_launch": {"package": "athena_figure_eight_demo"}},
+    })
+    (runs / "2026-12-09_1310_sim_hover_2222bbbb").mkdir()
+    deploy_id, prepare_id, flight_id = "d" * 32, "e" * 32, "f" * 32
+    jobs = athena / "aaa/jobs"
+    deploy = jobs / deploy_id  # a job from before readable names
+    _write(deploy / "request.json", {"kind": "deploy", "payload": {
+        "package_name": "athena_figure_eight_demo",
+        "simulation_result_path": f"/home/ws/agent/athena/simulation/{replay.name}/result.json",
+    }})
+    _write(deploy / "status.json", {"job_id": deploy_id, "kind": "deploy", "state": "succeeded"})
+    # Old job folders take their start time from request.json.
+    started = datetime(2026, 12, 9, 13, 30).timestamp()
+    os.utime(deploy / "request.json", (started, started))
+    prepare = jobs / "2026-12-09_1400_prepare_figure-eight-aaa_eeeeeeee"
+    _write(prepare / "request.json", {
+        "job_id": prepare_id, "kind": "prepare", "label": "figure-eight-aaa",
+        "payload": {"deploy_job_id": deploy_id, "scenario_id": "figure-eight-aaa"},
+    })
+    _write(prepare / "status.json", {"job_id": prepare_id, "kind": "prepare", "state": "succeeded"})
+    flight = jobs / "2026-12-09_1416_flight_figure-eight-aaa_ffffffff"
+    _write(flight / "request.json", {
+        "job_id": flight_id, "kind": "flight", "label": "figure-eight-aaa",
+        "payload": {"prepare_job_id": prepare_id, "check_job_id": "c" * 32},
+    })
+    _write(flight / "status.json", {
+        "job_id": flight_id, "kind": "flight", "state": "failed", "error": "RuntimeError: Atlas | aborted; inspect /home/ws/agent/athena/x.log",
+    })
+
+    index = write_index(tmp_path).read_text()
+
+    rows = [line for line in index.splitlines() if line.startswith("| 2026")]
+    assert [row.split(" | ")[1] for row in rows] == [
+        "AAA flight", "AAA prepare", "AAA deploy", "simulation", "simulation", "simulation",
+    ]
+    flight_row, prepare_row, deploy_row, hover_row, replay_row, legacy_row = rows
+    assert "| failed: Atlas \\| aborted |" in flight_row
+    assert f"[prepare 12-09 14:00](aaa/jobs/{prepare.name}/)" in flight_row
+    assert f"[deploy 12-09 13:30](aaa/jobs/{deploy_id}/)" in prepare_row
+    assert "test passed, AAA replay proof" in replay_row
+    assert "no result yet" in hover_row
+    assert f"[simulation 12-09 13:00](simulation/{replay.name}/)" in deploy_row
+    assert "test failed (exit 1)" in legacy_row
+    assert "athena_figure_eight_demo" in legacy_row
+
+
+def test_jobs_start_in_readable_folders_that_their_id_still_finds(tmp_path: Path) -> None:
+    settings = aaa.Settings(tmp_path / "platform", tmp_path / "atlas", tmp_path / "workspace")
+    with patch.object(aaa.Settings, "from_env", return_value=settings), patch.object(aaa, "subprocess"):
+        deploy = aaa.start_job("deploy", {"package_name": "new_sensor"})
+        check = aaa.start_job("check", {"deploy_job_id": deploy["job_id"]})
+    folder = Path(check["status_path"]).parent
+    assert folder.name.endswith(f"_check_new-sensor_{check['job_id'][:8]}")
+    assert aaa._job_dir(settings, check["job_id"]) == folder
+    assert aaa.read_job(check["job_id"], settings)["state"] == "queued"
+    index = (settings.workspace / "agent/athena/INDEX.md").read_text()
+    assert f"aaa/jobs/{folder.name}/" in index
+
+
+def test_simulation_run_folder_is_named_after_the_application(tmp_path: Path) -> None:
+    application = runner.ApplicationLaunch(package="athena_figure_eight_demo", file="demo.launch.py")
+    with patch.object(subprocess, "run", side_effect=OSError("no ROS here")):
+        result = runner.run_test(
+            str(tmp_path), None, str(tmp_path / "world.sdf"),
+            runner.SpawnPose(x_m=0, y_m=0, z_m=0), application, ["true"], drone_model="x500",
+        )
+    assert "_sim_athena-figure-eight-demo_" in result["run_id"]
+    assert result["run_id"] in (tmp_path / "agent/athena/INDEX.md").read_text()
+
+
+def _job(jobs: Path, name: str, job_id: str, kind: str, state: str, payload: dict) -> Path:
+    folder = jobs / name
+    _write(folder / "request.json", {"job_id": job_id, "kind": kind, "label": "hover", "payload": payload})
+    _write(folder / "status.json", {"job_id": job_id, "kind": kind, "state": state})
+    return folder
+
+
+def _sim(runs: Path, name: str, exit_code: int | None) -> Path:
+    folder = runs / name
+    result = {} if exit_code is None else {"test_exit_code": exit_code, "timed_out": False, "inputs": {"aaa_scenario_id": "hover"}}
+    if result:
+        _write(folder / "result.json", result)
+    else:
+        folder.mkdir(parents=True)
+    (folder / "bag.mcap").write_bytes(b"recording")
+    return folder
+
+
+def _finished_workspace(tmp_path: Path) -> dict[str, Path]:
+    athena = tmp_path / "agent/athena"
+    runs, jobs = athena / "simulation", athena / "aaa/jobs"
+    old_replay = _sim(runs, "2026-12-09_1000_sim_hover_10000000", 0)
+    replay = _sim(runs, "2026-12-09_1100_sim_hover_11000000", 0)
+    failed_sim = _sim(runs, "2026-12-09_1200_sim_hover_12000000", 1)
+    newest_sim = _sim(runs, "2026-12-09_1800_sim_hover_18000000", 0)
+    abandoned = _sim(runs, "2026-12-09_0900_sim_hover_09000000", None)
+    old_deploy = _job(jobs, "2026-12-09_1010_deploy_hover_1a000000", "1a" + "0" * 30, "deploy", "succeeded",
+                      {"simulation_result_path": f"/home/ws/agent/athena/simulation/{old_replay.name}/result.json"})
+    old_flight = _job(jobs, "2026-12-09_1020_flight_hover_1b000000", "1b" + "0" * 30, "flight", "succeeded",
+                      {"prepare_job_id": "1a" + "0" * 30})
+    deploy = _job(jobs, "2026-12-09_1300_deploy_hover_d0000000", "d" + "0" * 31, "deploy", "succeeded",
+                  {"simulation_result_path": f"/home/ws/agent/athena/simulation/{replay.name}/result.json"})
+    check = _job(jobs, "2026-12-09_1310_check_hover_c0000000", "c" + "0" * 31, "check", "succeeded",
+                 {"deploy_job_id": "d" + "0" * 31})
+    prepare = _job(jobs, "2026-12-09_1320_prepare_hover_e0000000", "e" + "0" * 31, "prepare", "succeeded",
+                   {"deploy_job_id": "d" + "0" * 31})
+    failed_prepare = _job(jobs, "2026-12-09_1315_prepare_hover_e1000000", "e1" + "0" * 30, "prepare", "failed",
+                          {"deploy_job_id": "d" + "0" * 31})
+    flight = _job(jobs, "2026-12-09_1330_flight_hover_f0000000", "f" + "0" * 31, "flight", "succeeded",
+                  {"prepare_job_id": "e" + "0" * 31, "check_job_id": "c" + "0" * 31})
+    failed_flight = _job(jobs, "2026-12-09_1400_flight_hover_f1000000", "f1" + "0" * 30, "flight", "failed",
+                         {"prepare_job_id": "e" + "0" * 31, "check_job_id": "c" + "0" * 31})
+    commands = athena / "commands"
+    commands.mkdir()
+    old_log, new_log = commands / "old.log", commands / "new.log"
+    old_log.write_text("done")
+    new_log.write_text("maybe still running")
+    two_hours_ago = time.time() - 7200
+    os.utime(old_log, (two_hours_ago, two_hours_ago))
+    return {
+        "kept": [replay, newest_sim, deploy, check, prepare, flight],
+        "archived": [old_replay, failed_sim, abandoned, old_deploy, old_flight, failed_prepare, failed_flight],
+        "old_log": old_log, "new_log": new_log,
+    }
+
+
+def test_finalize_archives_all_but_the_proof_chain_and_newest_passing_run(tmp_path: Path) -> None:
+    folders = _finished_workspace(tmp_path)
+    athena = tmp_path / "agent/athena"
+    lease = tmp_path / "runtime/hardware.lock"
+
+    result = finalize(tmp_path, hardware_lease=lease)
+    kept = {item["folder"]: item["reason"] for item in result["kept"]}
+    assert set(kept) == {str(folder.relative_to(athena)) for folder in folders["kept"]}
+    assert "newest passing AAA flight of hover" in kept[f"aaa/jobs/{folders['kept'][2].name}"]
+    assert kept[f"simulation/{folders['kept'][1].name}"] == "newest passing simulation of hover"
+    assert set(result["archived"]) == {str(folder.relative_to(athena)) for folder in folders["archived"]}
+    assert result["archived_command_logs"] == 1
+    archive = Path(result["archive"])
+    assert archive.parent == athena / "archive"
+    assert all(folder.is_dir() for folder in folders["kept"])
+    assert not any(folder.exists() for folder in folders["archived"])
+    assert not folders["old_log"].exists()
+    assert folders["new_log"].exists()
+    with tarfile.open(archive) as tar:
+        names = set(tar.getnames())
+        before = tar.extractfile("INDEX.md").read().decode()
+    assert {"INDEX.md", "commands/old.log", f"simulation/{folders['archived'][1].name}/bag.mcap"} <= names
+    assert folders["archived"][4].name in before
+    index = (athena / "INDEX.md").read_text()
+    assert folders["archived"][4].name not in index
+    assert f"[{archive.name}](archive/{archive.name})" in index
+    assert finalize(tmp_path, hardware_lease=lease)["archive"] is None, "nothing left to archive"
+
+
+def test_finalize_refuses_while_a_run_or_job_is_in_progress(tmp_path: Path) -> None:
+    _finished_workspace(tmp_path)
+    lease = tmp_path / "runtime/hardware.lock"
+    lease.parent.mkdir()
+    with lease.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="An AAA job is running"):
+            finalize(tmp_path, hardware_lease=lease)
+    running = folder_name("sim", "hover", "9" * 32)
+    (tmp_path / "agent/athena/simulation" / running).mkdir()
+    with pytest.raises(RuntimeError, match=f"{running} has no result yet"):
+        finalize(tmp_path, hardware_lease=lease)
+    assert (tmp_path / "agent/athena/aaa/jobs/2026-12-09_1400_flight_hover_f1000000").is_dir()
+
+
+def test_finalize_keeps_the_current_preparation_so_it_can_still_fly(tmp_path: Path) -> None:
+    _finished_workspace(tmp_path)
+    athena = tmp_path / "agent/athena"
+    jobs = athena / "aaa/jobs"
+    # After the passing flight: a new deploy, a failed and a passing check, and a prepare not flown yet.
+    replay = _sim(athena / "simulation", "2026-12-09_1700_sim_hover_17000000", 0)
+    deploy = _job(jobs, "2026-12-09_1730_deploy_hover_d2000000", "d2" + "0" * 30, "deploy", "succeeded",
+                  {"simulation_result_path": f"/home/ws/agent/athena/simulation/{replay.name}/result.json"})
+    failed_check = _job(jobs, "2026-12-09_1735_check_hover_c2000000", "c2" + "0" * 30, "check", "failed",
+                        {"deploy_job_id": "d2" + "0" * 30})
+    check = _job(jobs, "2026-12-09_1740_check_hover_c3000000", "c3" + "0" * 30, "check", "succeeded",
+                 {"deploy_job_id": "d2" + "0" * 30})
+    prepare = _job(jobs, "2026-12-09_1745_prepare_hover_e2000000", "e2" + "0" * 30, "prepare", "succeeded",
+                   {"deploy_job_id": "d2" + "0" * 30, "scenario_id": "hover"})
+    lease = tmp_path / "runtime/hardware.lock"
+    preparation = tmp_path / "runtime/prepared.json"
+    _write(preparation, {"job_id": "e2" + "0" * 30, "workspace": str(tmp_path / "elsewhere")})
+
+    elsewhere = finalize(tmp_path, hardware_lease=lease, preparation=preparation)
+    assert f"aaa/jobs/{prepare.name}" not in {item["folder"] for item in elsewhere["kept"]}
+    assert not prepare.exists(), "another workspace's preparation protects nothing here"
+
+    # Rebuild the same chain and name it as this workspace's preparation.
+    replay = _sim(athena / "simulation", replay.name, 0)
+    for folder, job_id, kind, state, payload in (
+        (deploy, "d2", "deploy", "succeeded",
+         {"simulation_result_path": f"/home/ws/agent/athena/simulation/{replay.name}/result.json"}),
+        (failed_check, "c2", "check", "failed", {"deploy_job_id": "d2" + "0" * 30}),
+        (check, "c3", "check", "succeeded", {"deploy_job_id": "d2" + "0" * 30}),
+        (prepare, "e2", "prepare", "succeeded", {"deploy_job_id": "d2" + "0" * 30, "scenario_id": "hover"}),
+    ):
+        _job(jobs, folder.name, job_id + "0" * 30, kind, state, payload)
+    _write(preparation, {"job_id": "e2" + "0" * 30, "workspace": str(tmp_path)})
+
+    result = finalize(tmp_path, hardware_lease=lease, preparation=preparation)
+    kept = {item["folder"]: item["reason"] for item in result["kept"]}
+    for folder in (prepare, check, deploy, replay):
+        assert "current AAA preparation of hover" in kept[str(folder.relative_to(athena))]
+        assert folder.is_dir()
+    assert not failed_check.exists()
+    with patch.object(aaa, "_aaa_runtime_directory", return_value=preparation.parent):
+        assert aaa.current_preparation() == preparation
