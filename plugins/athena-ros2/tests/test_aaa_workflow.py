@@ -22,12 +22,11 @@ from mcp_types import ElicitResult
 
 import aaa_server
 import aaa_workflow as aaa
-from scaffold.atlas_bringup.atlas_bringup.feature_guard import FEATURE_TOPICS
 from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
     scenario_pass,
     verify_scenario_pass,
 )
-from simulation.config import FEATURE_APPLICATION_LAUNCH
+from simulation.config import FEATURE_SUPERVISOR
 from workspace import Pin, git, platform_root
 
 
@@ -583,32 +582,48 @@ class AAAWorkflowTests(unittest.TestCase):
         result_path.write_text(json.dumps(self.runner_result))
         return 0
 
-    def test_pi_launch_runs_the_feature_through_athena_wrapper_in_the_run_folder(self) -> None:
-        wrapper = "/home/pi/drone-platform/test-runs/run-1/feature_application.launch.py"
+    def test_pi_launch_runs_the_feature_under_athena_supervisor_in_the_run_folder(self) -> None:
+        supervisor = "/home/pi/drone-platform/test-runs/run-1/feature_supervisor.py"
         for launch_file in ("demo.launch.py", "demo.launch.xml", "demo.launch.yaml"):
             with self.subTest(launch_file=launch_file), patch.object(aaa, "_ssh", return_value="123") as ssh:
-                pid, _ = aaa._start_pi_launch("run-1", "new_sensor", launch_file, ["label:=flight demo"])
+                pid, _ = aaa._start_pi_launch(
+                    "run-1", "new_sensor", launch_file, ["label:=flight demo"], arm_watch=aaa.ARM_WATCH_WITHOUT_ATLAS,
+                )
                 self.assertEqual(pid, 123)
                 remote_command = shlex.split(ssh.call_args.args[1])
                 ros_command = shlex.split(remote_command[remote_command.index("-lc") + 1])
+                # The feature's own launch, without remaps, under the supervisor, which kills it on
+                # an arm while no Atlas session is attached.
                 self.assertEqual(ros_command[ros_command.index("exec") + 1:], [
-                    "ros2", "launch", wrapper,
-                    "application_package:=new_sensor", f"application_launch_file:={launch_file}",
-                    "feature_topics:=" + ",".join(FEATURE_TOPICS), "label:=flight demo",
+                    "python3", supervisor, "--kill-on-arm-without-atlas", "--",
+                    "ros2", "launch", "new_sensor", launch_file, "label:=flight demo",
                 ])
-                # The wrapper travels inside the command, byte for byte.
+                # The supervisor travels inside the command, byte for byte.
                 encoded = remote_command[remote_command.index("echo") + 1]
-                self.assertEqual(base64.b64decode(encoded), FEATURE_APPLICATION_LAUNCH.read_bytes())
-                self.assertEqual(remote_command[remote_command.index("base64") + 2], f">{wrapper}")
+                self.assertEqual(base64.b64decode(encoded), FEATURE_SUPERVISOR.read_bytes())
+                self.assertEqual(remote_command[remote_command.index("base64") + 2], f">{supervisor}")
 
-    def test_feature_application_wrapper_imports_only_ros_launch(self) -> None:
-        tree = ast.parse(FEATURE_APPLICATION_LAUNCH.read_text(encoding="utf-8"))
+    def test_the_grounded_check_launch_kills_the_feature_if_px4_arms(self) -> None:
+        with patch.object(aaa, "_ssh", return_value="123") as ssh:
+            aaa._start_pi_launch("run-1", "new_sensor", "demo.launch.py", [], arm_watch=aaa.ARM_WATCH_ALWAYS)
+        remote_command = shlex.split(ssh.call_args.args[1])
+        ros_command = shlex.split(remote_command[remote_command.index("-lc") + 1])
+        self.assertEqual(ros_command[ros_command.index("exec") + 1:], [
+            "python3", "/home/pi/drone-platform/test-runs/run-1/feature_supervisor.py", "--kill-on-arm", "--",
+            "ros2", "launch", "new_sensor", "demo.launch.py",
+        ])
+
+    def test_feature_supervisor_needs_only_python_rclpy_and_std_msgs(self) -> None:
+        tree = ast.parse(FEATURE_SUPERVISOR.read_text(encoding="utf-8"))
         modules = {
             (node.module if isinstance(node, ast.ImportFrom) else alias.name).split(".")[0]
             for node in ast.walk(tree) if isinstance(node, ast.Import | ast.ImportFrom)
             for alias in node.names
         }
-        self.assertLessEqual(modules, {"__future__", "re", "launch", "launch_ros", "ros2launch"})
+        self.assertLessEqual(modules, {
+            "__future__", "argparse", "collections", "ctypes", "os", "signal", "subprocess", "sys",
+            "threading", "time", "rclpy", "std_msgs", "px4_msgs",  # px4_msgs only with an arming watch.
+        })
 
     def _feature_repository(self, files: dict[str, str], name: str = "standalone") -> Path:
         checkout = self.root / name
@@ -662,6 +677,34 @@ class AAAWorkflowTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "without Athena's test packages"):
                     aaa._require_standalone_feature(checkout, "new_sensor")
 
+    def test_standalone_feature_check_rejects_mavlink_outside_tests(self) -> None:
+        cases = {
+            "pymavlink": {"pkg/new_sensor/node.py": "from pymavlink import mavutil\n"},
+            "mavsdk": {"pkg/new_sensor/node.py": "import mavsdk\n"},
+            "mavsdk c++": {"pkg/src/node.cpp": "#include <mavsdk/mavsdk.h>\n"},
+            "requirements": {"pkg/requirements.txt": "MAVSDK==2.0\n"},
+            "exec_depend": {"pkg/package.xml": (
+                "<package><name>new_sensor</name><exec_depend>python3-pymavlink</exec_depend></package>"
+            )},
+            "mavros": {"pkg/package.xml": "<package><name>new_sensor</name><depend>mavros</depend></package>"},
+        }
+        for label, files in cases.items():
+            with self.subTest(label):
+                checkout = self._feature_repository(
+                    {"pkg/package.xml": "<package><name>new_sensor</name></package>"} | files,
+                    "mavlink-" + label.replace(" ", "-").replace("+", "p"),
+                )
+                with self.assertRaisesRegex(ValueError, "may not talk MAVLink to PX4"):
+                    aaa._require_standalone_feature(checkout, "new_sensor")
+        # Test code and documentation may name MAVLink tools.
+        checkout = self._feature_repository({
+            "pkg/package.xml": "<package><name>new_sensor</name><test_depend>python3-pymavlink</test_depend></package>",
+            "pkg/test/test_link.py": "from pymavlink import mavutil\n",
+            "pkg/README.md": "Unlike MAVSDK apps, this node publishes to /fmu/in.\n",
+            "pkg/new_sensor/node.py": "import rclpy\n",
+        }, "mavlink-allowed")
+        aaa._require_standalone_feature(checkout, "new_sensor")
+
     def test_standalone_feature_check_needs_the_committed_package(self) -> None:
         checkout = self._feature_repository({"package.xml": "<package><name>other</name></package>"})
         with self.assertRaisesRegex(ValueError, "one committed package.xml named new_sensor"):
@@ -671,7 +714,7 @@ class AAAWorkflowTests(unittest.TestCase):
         with patch.object(aaa, "_ssh") as ssh:
             for launch_file in ("", ".", "..", "launch/demo.launch.xml", "../demo.launch.yaml", "--debug"):
                 with self.subTest(launch_file=launch_file), self.assertRaisesRegex(ValueError, "launch file"):
-                    aaa._start_pi_launch("run-1", "new_sensor", launch_file, [])
+                    aaa._start_pi_launch("run-1", "new_sensor", launch_file, [], arm_watch=aaa.ARM_WATCH_ALWAYS)
         ssh.assert_not_called()
 
     def test_pi_check_starts_xml_launch_and_stops_after_disarm(self) -> None:
@@ -691,7 +734,7 @@ class AAAWorkflowTests(unittest.TestCase):
         steps = Mock()
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
             aaa, "_ssh", side_effect=["a" * 40, "123"],
-        ), patch.object(aaa, "_pi_disarmed", steps.disarmed), patch.object(
+        ) as ssh, patch.object(aaa, "_pi_disarmed", steps.disarmed), patch.object(
             aaa, "_stop_pi_launch", steps.stop,
         ), patch.object(
             aaa, "_pi_publisher_probe", side_effect=[baseline, readiness],
@@ -708,54 +751,60 @@ class AAAWorkflowTests(unittest.TestCase):
         self.assertEqual(result["pi_launch_file"], "test.launch.xml")
         self.assertTrue(result["disarmed_confirmed"])
         self.assertEqual(result["ground_setup"], {"ground_setup_confirmed": True})
+        # Without Atlas, the supervisor kills the feature if PX4 arms.
+        self.assertIn("--kill-on-arm", ssh.call_args_list[1].args[1])
+        self.assertFalse(result["armed_during_check"])
+        # The feature stops first, then PX4's disarm is confirmed.
         self.assertEqual(steps.mock_calls, [
-            call.disarmed(self.settings, aaa.AAA_PI),
             call.disarmed(self.settings, aaa.AAA_PI),
             call.stop(123),
             call.disarmed(self.settings, aaa.AAA_PI),
         ])
 
-    def test_pi_check_keeps_launch_if_disarm_is_uncertain(self) -> None:
-        job_dir = self.workspace / "check-job"
-        job_dir.mkdir()
-        request = {
-            "deploy_job_id": "d" * 32,
-            "expected_topics": [],
-            "duration_seconds": 5, "ground_setup_confirmed": True,
-        }
-        with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
-            aaa, "_ssh", return_value="a" * 40,
-        ), patch.object(
-            aaa, "_pi_disarmed", side_effect=[None, RuntimeError("status unavailable")]
-        ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")), patch.object(
-            aaa, "_stop_pi_launch"
-        ) as stop, patch.object(aaa, "_pi_publisher_probe", return_value={"ready": True, "publishers": {}}):
-            with self.assertRaisesRegex(RuntimeError, "maintain the approved ground setup"):
-                aaa.check_onboard(self.settings, job_dir, request)
-        stop.assert_not_called()
-        outcome = json.loads((job_dir / "outcome.json").read_text())
-        self.assertFalse(outcome["disarmed_confirmed"])
-        self.assertEqual(outcome["ground_setup"], {"ground_setup_confirmed": True})
+    def _failing_check(self, *, disarmed, stop=None, log_text=None) -> tuple[Mock, dict]:
+        """Run check_onboard with the given cleanup results; return the stop mock and the outcome."""
 
-    def test_protected_bench_check_requires_disarm_after_shutdown(self) -> None:
-        request = {
-            "deploy_job_id": "d" * 32, "ground_setup_confirmed": True,
-        }
+        request = {"deploy_job_id": "d" * 32, "expected_topics": [], "duration_seconds": 5, "ground_setup_confirmed": True}
+
+        def copy_log(_remote, local) -> None:
+            if log_text is not None:
+                local.write_text(log_text)
+
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
             aaa, "_ssh", return_value="a" * 40,
-        ), patch.object(
-            aaa, "_pi_disarmed", side_effect=[None, None, RuntimeError("status unavailable")],
-        ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")), patch.object(
-            aaa, "_stop_pi_launch",
-        ) as stop, patch.object(aaa, "_pi_publisher_probe", return_value={"ready": True, "publishers": {}}), patch.object(
-            aaa, "_copy_pi_log",
-        ):
-            with self.assertRaisesRegex(RuntimeError, "maintain the approved ground setup"):
+        ), patch.object(aaa, "_pi_disarmed", side_effect=disarmed), patch.object(
+            aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log"),
+        ), patch.object(aaa, "_stop_pi_launch", side_effect=stop) as stop_launch, patch.object(
+            aaa, "_pi_publisher_probe", return_value={"ready": True, "publishers": {}},
+        ), patch.object(aaa, "_copy_pi_log", side_effect=copy_log):
+            with self.assertRaisesRegex(RuntimeError, "Pi check failed"):
                 aaa.check_onboard(self.settings, self.workspace, request)
+        return stop_launch, json.loads((self.workspace / "outcome.json").read_text())
+
+    def test_pi_check_stops_the_feature_even_if_disarm_is_uncertain(self) -> None:
+        stop, outcome = self._failing_check(disarmed=[None, RuntimeError("status unavailable")])
+        # No Atlas runs during the check, so a running feature could command PX4 unsupervised.
         stop.assert_called_once_with(123)
-        outcome = json.loads((self.workspace / "outcome.json").read_text())
         self.assertTrue(outcome["pi_launch_stopped"])
         self.assertFalse(outcome["disarmed_confirmed"])
+        self.assertIn("PX4 disarm is not confirmed after shutdown", outcome["error"])
+        self.assertEqual(outcome["ground_setup"], {"ground_setup_confirmed": True})
+
+    def test_pi_check_still_confirms_disarm_and_copies_the_log_if_the_stop_fails(self) -> None:
+        stop, outcome = self._failing_check(
+            disarmed=[None, None], stop=RuntimeError("did not stop after SIGINT"), log_text="feature output\n",
+        )
+        stop.assert_called_once_with(123)
+        self.assertFalse(outcome["pi_launch_stopped"])
+        self.assertTrue(outcome["disarmed_confirmed"])
+        self.assertIn("Pi launch stop failed", outcome["error"])
+        self.assertTrue((self.workspace / "pi_check.log").is_file())
+
+    def test_pi_check_reports_a_feature_that_armed_the_drone(self) -> None:
+        log = f"feature output\n{aaa.KILL_LOG_PREFIX}{aaa.ARMED_REASON}\n"
+        _stop, outcome = self._failing_check(disarmed=[None, None], log_text=log)
+        self.assertTrue(outcome["armed_during_check"])
+        self.assertTrue(outcome["error"].startswith(f"The feature supervisor killed the feature: {aaa.ARMED_REASON}"))
 
     def test_protected_bench_check_does_not_launch_without_live_disarm(self) -> None:
         request = {
@@ -788,8 +837,31 @@ class AAAWorkflowTests(unittest.TestCase):
         self.assertEqual(result["deploy_job_id"], "d" * 32)
         for field in ("check_job_id", "prepare_job_id"):
             self.assertEqual(result[field], request[field])
-        start.assert_called_once_with("run-1", "new_sensor", "test.launch.py", ["scenario:=aaa"])
+        start.assert_called_once_with(
+            "run-1", "new_sensor", "test.launch.py", ["scenario:=aaa"], arm_watch=aaa.ARM_WATCH_WITHOUT_ATLAS,
+        )
         stop.assert_called_once_with(123)
+        self.assertIsNone(result["supervisor_kill"])
+
+    def test_flight_fails_when_the_feature_armed_without_atlas(self) -> None:
+        job_dir, request = self._flight_inputs()
+
+        def copy_log(_remote: str, local: Path) -> None:
+            local.write_text(f"{aaa.KILL_LOG_PREFIX}{aaa.ARMED_REASON}\n")
+
+        with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(
+            aaa, "_run", return_value=""
+        ), patch.object(aaa, "_require_clean_commit"), patch.object(aaa, "_ssh", return_value="a" * 40), patch.object(
+            aaa, "_pi_disarmed"
+        ), patch.object(aaa, "_start_pi_launch", return_value=(123, "/tmp/test.log")), patch.object(
+            aaa, "_stop_pi_launch"
+        ), patch.object(aaa, "_copy_pi_log", side_effect=copy_log), patch.object(
+            aaa, "_docker_ros", return_value=["runner"]
+        ), patch.object(aaa, "_run_logged", side_effect=self._mock_runner):
+            with self.assertRaisesRegex(RuntimeError, "supervisor killed the feature: PX4 armed"):
+                aaa.flight(self.settings, job_dir, request)
+        outcome = json.loads((job_dir / "outcome.json").read_text())
+        self.assertEqual(outcome["supervisor_kill"], aaa.ARMED_REASON)
 
     def test_flight_rejects_a_changed_pi_platform_commit_before_starting_the_launch(self) -> None:
         job_dir, request = self._flight_inputs()

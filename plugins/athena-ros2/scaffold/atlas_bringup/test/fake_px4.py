@@ -1,8 +1,8 @@
 """A small stand-in for PX4 and the ROS node, so FlightSession runs without a simulator.
 
 The fake PX4 answers vehicle commands with acks addressed to the sender's
-component, follows the session's target (or the last forwarded Offboard
-setpoint) at a fixed speed, and lifts off only on positive stick throttle or
+component, follows the session's target (or the last Offboard setpoint from
+Atlas or the feature) at a fixed speed, and lifts off only on positive stick throttle or
 NAV_TAKEOFF. PX4 time runs at ``time_scale`` times wall time, like a fast
 Gazebo run, so tests can check what counts PX4 time.
 """
@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager
 from typing import Any
 
+from atlas_bringup.feature_guard import FEATURE_SUPERVISOR_TOPIC, SUPERVISOR_STOP_PREFIX
 from atlas_bringup.flight import FlightPolicy, FlightSession
 from px4_msgs.msg import (
     HomePosition,
@@ -34,6 +35,7 @@ ISOLATED_ENVIRONMENT = {
     "GZ_PARTITION": "athena_unit_test",
 }
 MAIN_MODES = {3: "position", 2: "altitude", 7: "stabilized", 6: "offboard"}
+AUTO_SUB_MODES = {3: "loiter", 6: "land"}
 NAV_STATES = {
     "position": VehicleStatus.NAVIGATION_STATE_POSCTL,
     "altitude": VehicleStatus.NAVIGATION_STATE_ALTCTL,
@@ -53,6 +55,20 @@ class FakePublisher:
         self.messages.append(message)
         if self.node.on_publish is not None:
             self.node.on_publish(self.topic, message)
+        # As on DDS, the node's own subscriptions (Atlas's guard) see its messages too.
+        if (callback := self.node.subscriptions.get(self.topic)) is not None:
+            callback(message)
+
+
+class FakeTimer:
+    def __init__(self, callback: Any) -> None:
+        self.callback = callback
+
+    def __call__(self) -> None:
+        self.callback()
+
+    def cancel(self) -> None:
+        pass
 
 
 class FakeNode:
@@ -69,7 +85,13 @@ class FakeNode:
         return topic
 
     def create_timer(self, _period: float, callback: Any, clock: Any = None, callback_group: Any = None) -> Any:
-        return callback
+        return FakeTimer(callback)
+
+    def get_name(self) -> str:
+        return "atlas_scenario_child"
+
+    def get_namespace(self) -> str:
+        return "/"
 
     def destroy_timer(self, _timer: Any) -> None:
         pass
@@ -88,11 +110,20 @@ class FakeNode:
                 for message in publisher.messages]
 
     def feature(self, name: str, message: Any) -> None:
-        """Publish as the feature would, on its remapped topic."""
+        """Publish as the feature does: straight to PX4, which Atlas's guard watches."""
 
-        base = f"/atlas/feature/{name}"
+        base = "/atlas/feature/request" if name == "request" else f"/fmu/in/{name}"
         topic = next(topic for topic in self.subscriptions if topic == base or topic.startswith(base + "_v"))
+        if self.on_publish is not None and name != "request":
+            self.on_publish(topic, message)
         self.subscriptions[topic](message)
+
+    def feature_stopped(self) -> bool:
+        """Whether Atlas told the feature supervisor to kill the feature."""
+
+        return any(
+            message.data.startswith(SUPERVISOR_STOP_PREFIX) for message in self.published(FEATURE_SUPERVISOR_TOPIC)
+        )
 
 
 class FakePX4:
@@ -138,7 +169,10 @@ class FakePX4:
             if message.command in self.reject:
                 result = VehicleCommandAck.VEHICLE_CMD_RESULT_DENIED
             elif message.command == VehicleCommand.VEHICLE_CMD_DO_SET_MODE:
-                self.mode = MAIN_MODES[int(message.param2)]
+                if int(message.param2) == 4:  # Auto: Hold or Land.
+                    self.mode = AUTO_SUB_MODES[int(message.param3)]
+                else:
+                    self.mode = MAIN_MODES[int(message.param2)]
             elif message.command == VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM:
                 if message.param1 == 1.0 and self.preflight:
                     self.armed = True

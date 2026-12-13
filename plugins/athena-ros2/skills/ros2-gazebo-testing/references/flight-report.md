@@ -13,7 +13,7 @@ for a landing-gear-to-floor interval when that telemetry is available.
 That number is diagnostic; compare the first near-ground contact with the
 scenario's speed limit and landed/disarmed evidence before deciding to rerun.
 
-Touchdown speed follows one rule:
+For Gazebo-only runs, use the landing settings appropriate to the test:
 
 - A flight that ends in `FlightSession.land()` keeps PX4's default landing
   parameters. A near-ground gear contact at or below 1 m/s with

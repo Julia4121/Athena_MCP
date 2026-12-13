@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from .feature_guard import allowed_feature_modes
 from .fence import FENCE_TOLERANCE_M
 from .flight import (
     FEATURE_HANDOVER_SECONDS,
@@ -166,6 +167,10 @@ def _feature_phase_issues(
         issues.append("A feature phase must return to Position or Altitude mode.")
     if not isinstance(action.get("ends_landed", False), bool):
         issues.append("ends_landed must be true or false.")
+    try:
+        allowed_feature_modes(action.get("allowed_modes"))
+    except (TypeError, ValueError) as exc:
+        issues.append(str(exc))
     for key in ("duration_seconds", "start_timeout_seconds"):
         if action.get(key) is not None and not _positive_number(action[key]):
             issues.append(f"{key} must be a positive number of seconds.")
@@ -219,6 +224,7 @@ def execute_maneuver(
             duration_seconds=action.get("duration_seconds"),
             start_timeout_seconds=action.get("start_timeout_seconds", FEATURE_START_TIMEOUT_SECONDS),
             timeout_seconds=remaining(),
+            allowed_modes=action.get("allowed_modes"),
         )
         landed = result["ended_by"] in {"landed", "land_request"}
         if landed != action.get("ends_landed", False):

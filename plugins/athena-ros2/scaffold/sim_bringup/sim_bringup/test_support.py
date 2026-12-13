@@ -19,7 +19,7 @@ from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
-from sim_bringup.topics import preferred_topic, topic_versions
+from sim_bringup.topics import ATHENA_TOOL_COMPONENT_ID, preferred_topic, topic_versions
 
 
 def px4_subscription_qos() -> QoSProfile:
@@ -119,7 +119,8 @@ def vehicle_command(message_type: type, command: int, parameters: Sequence[float
     message.target_system = 1
     message.target_component = 1
     message.source_system = 1
-    message.source_component = 1
+    # Athena's test tools; Atlas's feature guard skips commands from this component.
+    message.source_component = ATHENA_TOOL_COMPONENT_ID
     message.from_external = True
     return message
 

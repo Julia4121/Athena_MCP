@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "summary": "One supervised AAA flight with a feature phase: Atlas takes off to 1.0 m in Position, hands the drone to the Offboard heartbeat example for 5 s inside a 0.5 m circle, takes it back in Position, hovers 2 s, and lands. The feature primes Offboard with its heartbeat alone and sends setpoints only while PX4 is in Offboard.",
+  "scenarios": [
+    {
+      "scenario_id": "aaa_vicon_feature_phase_hold_v1",
+      "feature_package": "athena_offboard_heartbeat",
+      "feature_node": "/athena_offboard_heartbeat",
+      "name": "AAA feature phase: Offboard hold",
+      "objective": "Let the feature hold the drone in Offboard for 5 s at 1.0 m, then take control back in Position, land, and disarm.",
+      "scenario_deadline_seconds": 150,
+      "steps": [
+        {
+          "step_id": "takeoff",
+          "label": "Atlas: take off to 1.0 m in Position",
+          "time_budget_seconds": 30,
+          "maneuver": {
+            "kind": "takeoff",
+            "altitude_up_m": 1.0,
+            "mode": "position"
+          }
+        },
+        {
+          "step_id": "feature-hold",
+          "label": "Feature phase: Atlas selects Offboard once the heartbeat is primed; the feature holds 5 s, then Atlas returns PX4 to Position",
+          "time_budget_seconds": 30,
+          "maneuver": {
+            "kind": "feature_phase",
+            "duration_seconds": 5,
+            "return_mode": "position",
+            "region": {
+              "radius_m": 0.5,
+              "max_up_m": 1.5
+            }
+          }
+        },
+        {
+          "step_id": "hover",
+          "label": "Atlas: hover 2 s in Position after the handback",
+          "time_budget_seconds": 12,
+          "maneuver": {
+            "kind": "hover",
+            "mode": "position",
+            "duration_seconds": 2,
+            "maximum_drift_m": 0.2,
+            "height_tolerance_m": 0.15
+          }
+        },
+        {
+          "step_id": "land",
+          "label": "Atlas: land and confirm disarm",
+          "time_budget_seconds": 60,
+          "maneuver": {
+            "kind": "land"
+          }
+        }
+      ],
+      "success_criteria": [
+        "PX4 enters Offboard on Atlas's switch once the feature's heartbeat is primed, and the feature's setpoints hold the drone within 0.5 m of launch for 5 s.",
+        "Atlas returns PX4 to Position, the feature's setpoints stop, Atlas hovers 2 s within 0.2 m, and Atlas confirms touchdown and disarm.",
+        "Atlas refuses no feature message and does not stop the feature."
+      ],
+      "failure_criteria": [
+        "The feature publishes setpoints outside its phase while armed, leaves the region, or stops its stream for 0.5 s in Offboard.",
+        "PX4 or Vicon telemetry is stale or invalid, PX4 reports a failsafe, or a step exceeds its budget."
+      ]
+    }
+  ],
+  "recording_topics": [
+    {
+      "topic": "/vicon/tas/tas",
+      "message_type": "geometry_msgs/msg/PoseStamped"
+    },
+    {
+      "topic": "/fmu/in/offboard_control_mode",
+      "message_type": "px4_msgs/msg/OffboardControlMode"
+    },
+    {
+      "topic": "/fmu/in/trajectory_setpoint",
+      "message_type": "px4_msgs/msg/TrajectorySetpoint"
+    },
+    {
+      "topic": "/fmu/out/vehicle_local_position",
+      "message_type": "px4_msgs/msg/VehicleLocalPosition"
+    },
+    {
+      "topic": "/fmu/out/vehicle_status",
+      "message_type": "px4_msgs/msg/VehicleStatus"
+    },
+    {
+      "topic": "/fmu/out/vehicle_control_mode",
+      "message_type": "px4_msgs/msg/VehicleControlMode"
+    },
+    {
+      "topic": "/fmu/out/failsafe_flags",
+      "message_type": "px4_msgs/msg/FailsafeFlags"
+    },
+    {
+      "topic": "/fmu/out/vehicle_land_detected",
+      "message_type": "px4_msgs/msg/VehicleLandDetected"
+    },
+    {
+      "topic": "/atlas/dashboard/scenario_progress",
+      "message_type": "std_msgs/msg/String"
+    }
+  ]
+}

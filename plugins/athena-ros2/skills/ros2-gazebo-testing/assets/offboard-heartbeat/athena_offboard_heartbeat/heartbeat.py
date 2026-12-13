@@ -1,9 +1,17 @@
-"""Publish a stationary Offboard setpoint using PX4's own boot clock.
+"""Prime PX4's Offboard mode and hold position in it, using PX4's own boot clock.
+
+The node streams ``OffboardControlMode`` all the time, which lets the pilot
+(or Atlas) switch to Offboard, and sends a ``TrajectorySetpoint`` only while
+PX4 is in Offboard. PX4's position controller takes the latest
+``trajectory_setpoint`` in every mode, Position included, so a setpoint sent
+outside Offboard would mix into whoever is flying. During an Athena test,
+Atlas kills a feature that does that while the drone is armed.
 
 This is ordinary PX4 ROS 2 code that needs only rclpy and px4_msgs, so it runs
-unchanged on the vehicle once testing is over. During an Athena test, Athena
-launches it through a wrapper that remaps its ``/fmu/in/*`` topics to the
-test's FlightSession; the node itself knows nothing about Athena.
+unchanged on the vehicle once testing is over. It publishes to PX4's
+``/fmu/in/*`` topics during an Athena test too; Athena only watches it and
+kills it if the test's FlightSession takes over. The node knows nothing about
+Athena.
 """
 
 from __future__ import annotations
@@ -69,6 +77,7 @@ class Heartbeat(Node):
         super().__init__("athena_offboard_heartbeat")
         self.px4_clock = Px4Clock()
         self.position: VehicleLocalPosition | None = None
+        self.nav_state: int | None = None
         self.subscribed = False
         self.mode = OffboardControlMode(position=True)
         self.setpoint: TrajectorySetpoint | None = None
@@ -76,6 +85,10 @@ class Heartbeat(Node):
         self.setpoint_publisher = None
         # A steady timer keeps the stream regular even when no ROS clock runs.
         self.create_timer(1.0 / RATE_HZ, self._tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def _on_status(self, message: VehicleStatus) -> None:
+        self.px4_clock.observe(message)
+        self.nav_state = int(message.nav_state)
 
     def _on_position(self, message: VehicleLocalPosition) -> None:
         if message.xy_valid and message.z_valid:
@@ -85,7 +98,7 @@ class Heartbeat(Node):
         status_topic = published_px4_topic(self, "/fmu/out/vehicle_status")
         position_topic = published_px4_topic(self, "/fmu/out/vehicle_local_position")
         if status_topic and position_topic:
-            self.create_subscription(VehicleStatus, status_topic, self.px4_clock.observe, PX4_TELEMETRY_QOS)
+            self.create_subscription(VehicleStatus, status_topic, self._on_status, PX4_TELEMETRY_QOS)
             self.create_subscription(VehicleLocalPosition, position_topic, self._on_position, PX4_TELEMETRY_QOS)
             self.subscribed = True
 
@@ -94,20 +107,26 @@ class Heartbeat(Node):
             self._subscribe_when_published()
             return
         now_us = self.px4_clock.now_us()
-        if now_us is None:
+        if now_us is None or self.position is None:
+            return
+        if self.mode_publisher is None:
+            self.mode_publisher = self.create_publisher(OffboardControlMode, "/fmu/in/offboard_control_mode", 10)
+            self.setpoint_publisher = self.create_publisher(TrajectorySetpoint, "/fmu/in/trajectory_setpoint", 10)
+            self.get_logger().info("Publishing a PX4-timed Offboard heartbeat.")
+        # The heartbeat alone primes Offboard; PX4 ignores it in other modes.
+        self.mode.timestamp = now_us
+        self.mode_publisher.publish(self.mode)
+        if self.nav_state != VehicleStatus.NAVIGATION_STATE_OFFBOARD:
+            # Setpoints only in Offboard: in any other mode they would fight
+            # whoever is flying. Hold a new position at the next engagement.
+            self.setpoint = None
             return
         if self.setpoint is None:
-            if self.position is None:
-                return
-            # Hold the position where the stream starts.
+            # Hold the position where Offboard starts.
             self.setpoint = TrajectorySetpoint(
                 position=[self.position.x, self.position.y, self.position.z], yaw=self.position.heading,
             )
-            self.mode_publisher = self.create_publisher(OffboardControlMode, "/fmu/in/offboard_control_mode", 10)
-            self.setpoint_publisher = self.create_publisher(TrajectorySetpoint, "/fmu/in/trajectory_setpoint", 10)
-            self.get_logger().info("Publishing a stationary PX4-timed Offboard stream.")
-        self.mode.timestamp = self.setpoint.timestamp = now_us
-        self.mode_publisher.publish(self.mode)
+        self.setpoint.timestamp = now_us
         self.setpoint_publisher.publish(self.setpoint)
 
 

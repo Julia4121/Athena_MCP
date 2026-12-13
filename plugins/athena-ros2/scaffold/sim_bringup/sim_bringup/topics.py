@@ -5,6 +5,10 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 
+# The source component of Athena's own vehicle commands. Atlas's feature guard
+# recognises it; atlas_bringup.px4_topics.ATHENA_TOOL_COMPONENT_ID must match.
+ATHENA_TOOL_COMPONENT_ID = 190
+
 
 def topic_versions(names: Iterable[str], base: str) -> list[str]:
     """Return base and its _vN variants found in names: unversioned first, then by version."""

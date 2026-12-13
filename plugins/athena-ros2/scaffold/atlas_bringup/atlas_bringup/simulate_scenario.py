@@ -130,6 +130,11 @@ def run_simulated_scenario(manifest: Path, directory: Path, profile: str) -> Non
         def only_atlas_publishes() -> None:
             if issue := publisher_issue(context.node, scenario.get("feature_node")):
                 raise RuntimeError(issue)
+            # The supervisor kills the feature on an arm it sees before Atlas's heartbeat.
+            if not flight.confirm_feature_supervisor():
+                raise RuntimeError(
+                    "The feature supervisor has not acknowledged Atlas's heartbeat; it would kill the feature on arming"
+                )
 
         armed = flight.arm("position", before_arming=only_atlas_publishes)
         # As at AAA, monitored flight health starts for portable or opted-in custom scenarios.

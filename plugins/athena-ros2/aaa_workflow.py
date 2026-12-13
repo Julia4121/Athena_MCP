@@ -37,7 +37,7 @@ from scaffold.atlas_bringup.atlas_bringup.config import (
     PX4_ARM_BATTERY_MIN_PERCENT,
     RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
 )
-from scaffold.atlas_bringup.atlas_bringup.feature_guard import FeatureRegion, feature_topics_argument
+from scaffold.atlas_bringup.atlas_bringup.feature_guard import FeatureRegion
 from scaffold.atlas_bringup.atlas_bringup.fence import (
     FENCE_TOLERANCE_M,
     check_targets,
@@ -49,8 +49,15 @@ from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
     portable_digest,
     verify_scenario_pass,
 )
+from scaffold.sim_bringup.sim_bringup.feature_supervisor import (
+    ARM_WATCH_ALWAYS,
+    ARM_WATCH_FLAGS,
+    ARM_WATCH_WITHOUT_ATLAS,
+    ARMED_REASON,
+    KILL_LOG_PREFIX,
+)
 from simulation.aaa_vision import aaa_vision_parameters
-from simulation.config import FEATURE_APPLICATION_LAUNCH
+from simulation.config import FEATURE_SUPERVISOR
 from workspace import (
     CONTAINER_WORKSPACE,
     REPOSITORY_PATH,
@@ -174,6 +181,11 @@ def _require_pi_source(repository_path: str, sha: str, *, platform_sha: str | No
 # deployed feature must run without them once testing is over.
 TEST_ONLY_PACKAGES = ("sim_bringup", "atlas_bringup")
 TEST_ONLY_REFERENCE = re.compile(r"\b(?:sim_bringup|atlas_bringup)\b|atlas/feature\b(?!/request\b)")
+# MAVLink libraries reach PX4 past Atlas's guard, which watches only the ROS
+# /fmu/in/* topics; the Pi has a MAVLink link to PX4 for the arm authorizer.
+MAVLINK_PACKAGES = ("pymavlink", "mavsdk", "dronekit", "mavros", "mavlink_router", "mavproxy")
+MAVLINK_REFERENCE = re.compile(r"\b(?:" + "|".join(MAVLINK_PACKAGES) + r")\b|\bmavutil\b|\bmavlink_connection\b",
+                               re.IGNORECASE)
 TEST_DIRECTORIES = frozenset({"test", "tests"})
 SCENARIO_FOLDER = Path("athena")
 DOCUMENTATION_SUFFIXES = frozenset({".md", ".rst"})
@@ -205,23 +217,29 @@ def _feature_package_files(checkout: Path, package: str) -> tuple[Path, list[str
 
 
 def _require_standalone_feature(checkout: Path, package: str) -> None:
-    """Reject a feature whose deployed files depend on Athena's test-only packages.
+    """Reject a feature whose deployed files depend on Athena's test-only packages or on MAVLink.
 
     ``sim_bringup`` and ``atlas_bringup`` are never installed on the Pi, and
-    Athena itself routes the feature's PX4 topics to Atlas during a test. Only
+    the feature publishes to PX4's ``/fmu/in/*`` topics itself while Atlas
+    watches. Only
     files under ``test/`` or ``tests/``, the repository's ``athena/`` scenario
     folder and ``test_depend`` entries may name them. Publishing ``done`` or
     ``land_request`` on ``/atlas/feature/request`` stays allowed: without Atlas
     nobody listens, so the feature still works on its own.
+
+    Atlas judges only what the feature publishes on PX4's ROS topics. A MAVLink
+    library would reach PX4 through the Pi's MAVLink link unseen, so no
+    deployed file or runtime dependency may name one (``MAVLINK_PACKAGES``).
     """
 
     root, files = _feature_package_files(checkout, package)
     manifest = ET.parse(root / "package.xml").getroot()
-    issues = [
-        f"package.xml <{element.tag}>{element.text.strip()}</{element.tag}>"
+    dependencies = [
+        (element.tag, (element.text or "").strip())
         for tag in RUNTIME_DEPENDENCY_TAGS for element in manifest.iter(tag)
-        if (element.text or "").strip() in TEST_ONLY_PACKAGES
     ]
+    issues = [f"package.xml <{tag}>{name}</{tag}>" for tag, name in dependencies if name in TEST_ONLY_PACKAGES]
+    mavlink = [f"package.xml <{tag}>{name}</{tag}>" for tag, name in dependencies if MAVLINK_REFERENCE.search(name)]
     for name in files:
         if name == "package.xml":
             continue
@@ -232,16 +250,28 @@ def _require_standalone_feature(checkout: Path, package: str) -> None:
             text = (root / relative).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        found_test_only = found_mavlink = False
         for number, line in enumerate(text.splitlines(), 1):
-            if match := TEST_ONLY_REFERENCE.search(line):
+            if not found_test_only and (match := TEST_ONLY_REFERENCE.search(line)):
                 issues.append(f"{name}:{number} references {match.group(0)}")
+                found_test_only = True
+            if not found_mavlink and (match := MAVLINK_REFERENCE.search(line)):
+                mavlink.append(f"{name}:{number} references {match.group(0)}")
+                found_mavlink = True
+            if found_test_only and found_mavlink:
                 break
+    if mavlink:
+        raise ValueError(
+            f"{package} may not talk MAVLink to PX4: Atlas watches only PX4's ROS /fmu/in/* topics during tests, "
+            "so commands sent through a MAVLink library would reach PX4 unjudged. Publish to /fmu/in/* instead. "
+            "Found: " + "; ".join(mavlink[:10])
+        )
     if issues:
         raise ValueError(
             f"{package} must run on the Pi without Athena's test packages. Move test code that uses "
             f"{' or '.join(TEST_ONLY_PACKAGES)} under test/, drop those dependencies from package.xml, and "
-            "remove /atlas/feature/* remaps or topics from the launch files and code: Athena applies the "
-            "remaps during tests. Only /atlas/feature/request may stay. Found: " + "; ".join(issues[:10])
+            "publish to PX4's /fmu/in/* topics directly instead of /atlas/feature/*: Atlas watches them during "
+            "tests. Only /atlas/feature/request may stay. Found: " + "; ".join(issues[:10])
         )
 
 
@@ -1199,26 +1229,30 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
     }
 
 
-def _start_pi_launch(run_id: str, package: str, launch_file: str, arguments: list[str]) -> tuple[int, str]:
+def _start_pi_launch(
+    run_id: str, package: str, launch_file: str, arguments: list[str], *, arm_watch: str,
+) -> tuple[int, str]:
     if not IDENTIFIER.fullmatch(package) or not is_launch_filename(launch_file):
         raise ValueError("pi_package and pi_launch_file must name a ROS package and launch file")
     if any(not isinstance(item, str) or not item for item in arguments):
         raise ValueError("pi_launch_arguments must be nonempty strings")
     remote_dir = f"/home/pi/drone-platform/test-runs/{run_id}"
     remote_log = f"{remote_dir}/{package}.log"
-    # Athena's test wrapper, not the feature, remaps the feature's /fmu/in/*
-    # topics to Atlas's guard. It lives only in this run's folder, so the
-    # deployed feature stays ordinary PX4 code that runs without Athena.
-    wrapper = f"{remote_dir}/{FEATURE_APPLICATION_LAUNCH.name}"
-    content = base64.b64encode(FEATURE_APPLICATION_LAUNCH.read_bytes()).decode()
+    # The feature publishes to PX4 directly. Athena's supervisor, which lives
+    # only in this run's folder, kills it when Atlas takes over or falls silent,
+    # and when PX4 arms: always in the grounded check, and in a flight while no
+    # Atlas session is attached (a forced arm would skip SH unseen).
+    if arm_watch not in ARM_WATCH_FLAGS:
+        raise ValueError(f"Unknown arming watch {arm_watch!r}")
+    supervisor = f"{remote_dir}/{FEATURE_SUPERVISOR.name}"
+    content = base64.b64encode(FEATURE_SUPERVISOR.read_bytes()).decode()
     ros = f"{PI_ROS_SETUP} && exec " + shlex.join([
-        "ros2", "launch", wrapper,
-        f"application_package:={package}", f"application_launch_file:={launch_file}",
-        feature_topics_argument(), *arguments,
+        "python3", supervisor, ARM_WATCH_FLAGS[arm_watch], "--",
+        "ros2", "launch", package, launch_file, *arguments,
     ])
     command = (
         f"mkdir -p {remote_dir} || exit; "
-        f"echo {content} | base64 -d >{wrapper} || exit; "
+        f"echo {content} | base64 -d >{supervisor} || exit; "
         f"setsid bash -lc {shlex.quote(ros)} </dev/null >{remote_log} 2>&1 & echo $!"
     )
     output = _ssh(AAA_PI, command)
@@ -1239,6 +1273,19 @@ def _stop_pi_launch(pid: int) -> None:
             return
         time.sleep(0.5)
     raise RuntimeError(f"Pi test launch process group {pid} did not stop after SIGINT")
+
+
+def _supervisor_kill(log: Path) -> str | None:
+    """The reason the feature supervisor killed the feature, from the copied Pi log."""
+
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith(KILL_LOG_PREFIX):
+            return line.removeprefix(KILL_LOG_PREFIX).strip()
+    return None
 
 
 def _pi_publisher_probe(
@@ -1286,7 +1333,8 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     baseline = _pi_publisher_probe(expected) if expected else {}
     _pi_disarmed(settings, AAA_PI)
     _set_job_phase(job_dir, "starting_pi_launch")
-    pid, remote_log = _start_pi_launch(job_dir.name, package, launch_file, arguments)
+    # No Atlas runs here, so nothing else would stop a feature that arms PX4.
+    pid, remote_log = _start_pi_launch(job_dir.name, package, launch_file, arguments, arm_watch=ARM_WATCH_ALWAYS)
     error: str | None = None
     publishers: dict = {}
     disarmed = False
@@ -1305,19 +1353,26 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
         error = f"{type(exc).__name__}: {exc}"
     _set_job_phase(job_dir, "verifying_shutdown")
+    # Stop the feature first, whatever else failed: on the ground nothing needs
+    # it, and a running feature can command PX4 with no Atlas to take over.
     try:
-        _pi_disarmed(settings, AAA_PI)
         _stop_pi_launch(pid)
         stopped = True
+    except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
+        error = (error + "; " if error else "") + f"Pi launch stop failed: {exc}"
+    try:
         _pi_disarmed(settings, AAA_PI)
         disarmed = True
     except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
-        error = (error + "; " if error else "") + f"Pi cleanup or disarm failed: {exc}"
-    if stopped:
-        try:
-            _copy_pi_log(remote_log, local_log)
-        except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
-            error = (error + "; " if error else "") + f"Pi log copy failed: {exc}"
+        error = (error + "; " if error else "") + f"PX4 disarm is not confirmed after shutdown: {exc}"
+    try:
+        _copy_pi_log(remote_log, local_log)
+    except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
+        error = (error + "; " if error else "") + f"Pi log copy failed: {exc}"
+    supervisor_kill = _supervisor_kill(local_log)
+    if supervisor_kill is not None:
+        # The probe fails too once the supervisor exits; lead with the cause.
+        error = f"The feature supervisor killed the feature: {supervisor_kill}" + (f"; {error}" if error else "")
     outcome = {
         "deploy_job_id": request["deploy_job_id"],
         "ground_setup": ground_setup,
@@ -1334,6 +1389,8 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
         "expected_publishers": expected_publishers,
         "disarmed_confirmed": disarmed,
         "pi_launch_stopped": stopped,
+        "armed_during_check": supervisor_kill == ARMED_REASON,
+        "supervisor_kill": supervisor_kill,
         "error": error,
     }
     _write_json(job_dir / "outcome.json", outcome)
@@ -1404,7 +1461,9 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     result: dict = {}
     runner_error: str | None = None
     try:
-        pid, remote_log = _start_pi_launch(run_id, package, launch_file, launch_arguments)
+        pid, remote_log = _start_pi_launch(
+            run_id, package, launch_file, launch_arguments, arm_watch=ARM_WATCH_WITHOUT_ATLAS,
+        )
         _pi_disarmed(settings, AAA_PI)
         _ssh(AAA_PI, f"kill -0 -- -{pid}")
         command = _docker_ros(settings, [
@@ -1457,6 +1516,12 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
                 local_pi_log = str(local_path)
             except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
                 pi_log_copy_error = str(exc)
+    supervisor_kill = _supervisor_kill(Path(local_pi_log)) if local_pi_log else None
+    if supervisor_kill == ARMED_REASON:
+        # Only a feature's own arm, before Atlas attached or after it released, gets here.
+        runner_error = (runner_error + "; " if runner_error else "") + (
+            "The feature supervisor killed the feature: " + supervisor_kill
+        )
     outcome = {
         "run_id": run_id,
         "deploy_job_id": deploy_job_id,
@@ -1472,6 +1537,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         "pi_launch_log_copy": local_pi_log,
         "pi_log_copy_error": pi_log_copy_error,
         "pi_launch_stopped": launch_stopped,
+        "supervisor_kill": supervisor_kill,
         "disarmed_confirmed": disarmed,
         "landing_confirmed": touchdown_confirmed,
         "artifact_dir": str(artifact),

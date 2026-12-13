@@ -10,6 +10,8 @@ from atlas_bringup.scenario_plan import portable_digest
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples/aaa"
 HEADING_LINE = EXAMPLES / "aaa-vicon-heading-line-1m-hover-v1"
+FEATURE_PHASE = EXAMPLES / "aaa_vicon_feature_phase_hold_v1"
+HEARTBEAT = Path(__file__).resolve().parents[3] / "skills/ros2-gazebo-testing/assets/offboard-heartbeat"
 
 
 def _scenario(folder: Path) -> dict:
@@ -24,11 +26,27 @@ def heading_line():
     return module
 
 
-def test_examples_are_one_portable_and_one_python_scenario():
+def test_examples_are_portable_or_python_scenarios():
     assert portable_digest(_scenario(EXAMPLES / "aaa_vicon_origin_hover_land_v1")) is not None
     scenario = _scenario(HEADING_LINE)
     assert portable_digest(scenario) is None
     assert scenario["monitor_flight_health"] is True
+    assert portable_digest(_scenario(FEATURE_PHASE)) is not None
+
+
+def test_feature_phase_example_flies_the_heartbeat_example():
+    scenario = _scenario(FEATURE_PHASE)
+    manifest = (HEARTBEAT / "package.xml").read_text(encoding="utf-8")
+    assert f"<name>{scenario['feature_package']}</name>" in manifest
+    launch = (HEARTBEAT / "launch/heartbeat.launch.py").read_text(encoding="utf-8")
+    assert f'name="{scenario["feature_node"].lstrip("/")}"' in launch
+    kinds = [step["maneuver"]["kind"] for step in scenario["steps"]]
+    assert kinds == ["takeoff", "feature_phase", "hover", "land"]
+    phase = scenario["steps"][1]["maneuver"]
+    # Atlas's own switch to Offboard needs no allowed mode; the heartbeat example selects none.
+    assert "allowed_modes" not in phase and phase["return_mode"] == "position"
+    recorded = {topic["topic"] for topic in json.loads((FEATURE_PHASE / "manifest.json").read_text())["recording_topics"]}
+    assert {"/fmu/in/offboard_control_mode", "/fmu/in/trajectory_setpoint"} <= recorded
 
 
 def test_heading_line_steps_match_the_manifest(heading_line):

@@ -11,6 +11,7 @@ import threading
 import time
 
 import pytest
+from atlas_bringup.feature_guard import ACK_MATCH_SECONDS, OUTSIDE_PHASE_GRACE_SECONDS
 from atlas_bringup.flight import FeatureRegion, FlightPolicy, FlightSession, Pose
 from atlas_bringup.flight_px4 import (
     estimate_path_budget,
@@ -52,23 +53,32 @@ def _aaa_replay_start(session: FlightSession) -> None:
 
 
 class _Feature:
-    """Publish like an Offboard app on its remapped topics, at 20 Hz."""
+    """Publish like an Offboard app straight to PX4, at 20 Hz, until Atlas has it killed.
 
-    def __init__(self, node, target_ned):
+    The Offboard heartbeat streams all the time; setpoints only while
+    ``setpoints_when()`` holds, by default while PX4 is in Offboard, as the
+    guard requires once the drone is armed.
+    """
+
+    def __init__(self, node, px4, target_ned, *, setpoints_when=None):
         self.node, self.target = node, list(target_ned)
+        self.setpoints_when = setpoints_when or (lambda: px4.mode == "offboard")
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self) -> None:
-        while not self.stop.is_set():
+        while not self.stop.is_set() and not self.node.feature_stopped():
             self.node.feature("offboard_control_mode", OffboardControlMode(position=True))
-            self.node.feature("trajectory_setpoint", TrajectorySetpoint(
-                position=self.target, velocity=[math.nan] * 3, acceleration=[math.nan] * 3, yaw=0.0,
-            ))
+            if self.setpoints_when():
+                self.node.feature("trajectory_setpoint", TrajectorySetpoint(
+                    position=self.target, velocity=[math.nan] * 3, acceleration=[math.nan] * 3, yaw=0.0,
+                ))
             time.sleep(0.05)
 
     def command(self, command: int, *parameters: float) -> None:
         message = VehicleCommand(command=command, source_system=1, source_component=1)
+        if self.node.feature_stopped():
+            return
         for number, value in enumerate(parameters, 1):
             setattr(message, f"param{number}", float(value))
         self.node.feature("vehicle_command", message)
@@ -284,38 +294,177 @@ def test_landing_when_already_landed_returns_at_once(isolated):
 # Feature phases -------------------------------------------------------------
 
 
-def test_a_feature_phase_forwards_a_primed_app_and_atlas_takes_back_control(isolated):
+def test_a_feature_phase_follows_a_primed_app_and_atlas_takes_back_control(isolated):
     with flight_session(FlightPolicy.open()) as (session, px4, node):
         session.wait_ready()
         session.takeoff(1.0, mode="position")
-        with _Feature(node, [0.5, 0.0, -1.0]) as feature:
+        with _Feature(node, px4, [0.5, 0.0, -1.0]) as feature:
             def done_near_target() -> None:
                 _wait(lambda: px4.x > 0.45)
                 feature.request("done")
 
             threading.Thread(target=done_near_target, daemon=True).start()
             result = session.feature_phase(timeout_seconds=20)
+            # The app stops its setpoints once PX4 leaves Offboard, inside the grace period.
+            time.sleep(OUTSIDE_PHASE_GRACE_SECONDS + 0.3)
         assert result["ended_by"] == "done"
         assert result["atlas_switched_to_offboard"]
-        assert result["refused_messages"] == 0 and result["forwarded_messages"] > 0
+        assert result["refused_messages"] == 0 and result["allowed_messages"] > 0
+        assert result["feature_stopped"] is None
         assert px4.mode == "position" and session.mode == "position"
+        # Atlas's own commands and setpoints on the shared topics were never judged as the feature's.
+        assert not any(key.startswith("refused:") for key in session._guard.counts)
+        assert session._guard.fault is None and not node.feature_stopped()
 
 
-def test_a_feature_setpoint_outside_its_region_is_refused_and_atlas_holds():
+def test_a_feature_that_streams_setpoints_after_its_phase_is_killed(isolated):
+    with flight_session(FlightPolicy.open()) as (session, px4, node):
+        session.wait_ready()
+        session.takeoff(1.0, mode="position")
+        phase_seen = threading.Event()
+
+        def streaming() -> bool:
+            # Starts with the phase and never stops: it ignores the handback to Position.
+            if session._phase is not None:
+                phase_seen.set()
+            return phase_seen.is_set()
+
+        with _Feature(node, px4, [0.5, 0.0, -1.0], setpoints_when=streaming) as feature:
+            def done_near_target() -> None:
+                _wait(lambda: px4.x > 0.45)
+                feature.request("done")
+
+            threading.Thread(target=done_near_target, daemon=True).start()
+            assert session.feature_phase(timeout_seconds=20)["ended_by"] == "done"
+            _wait(node.feature_stopped, 3)
+        assert "outside a feature phase while the drone is armed" in session._guard.fault
+        with pytest.raises(RuntimeError, match="outside a feature phase"):
+            session.goto(Pose(0.0, 0.0, 1.0))
+
+
+def test_px4_entering_a_mode_the_phase_does_not_allow_hands_control_to_atlas(isolated):
+    with flight_session(FlightPolicy.open()) as (session, px4, node):
+        session.wait_ready()
+        session.takeoff(1.0, mode="position")
+        with _Feature(node, px4, [0.5, 0.0, -1.0]):
+            def leave_offboard() -> None:
+                _wait(lambda: px4.mode == "offboard")
+                time.sleep(0.5)  # Let Atlas confirm its own Offboard switch first.
+                with px4.lock:
+                    px4.mode = "loiter"  # Not requested through the guard, and no failsafe.
+
+            threading.Thread(target=leave_offboard, daemon=True).start()
+            with pytest.raises(RuntimeError, match="PX4 entered hold during the feature phase"):
+                session.feature_phase(timeout_seconds=20)
+
+
+def test_an_allowed_mode_change_keeps_the_phase_running(isolated):
+    with flight_session(FlightPolicy.open()) as (session, px4, node):
+        session.wait_ready()
+        session.takeoff(1.0, mode="position")
+        with _Feature(node, px4, [0.5, 0.0, -1.0]) as feature:
+            def hold_then_done() -> None:
+                _wait(lambda: px4.mode == "offboard")
+                time.sleep(0.5)  # Let Atlas confirm its own Offboard switch first.
+                feature.command(SET_MODE, 1, 4, 3)  # Auto Hold
+                _wait(lambda: px4.mode == "loiter")
+                time.sleep(0.3)
+                feature.request("done")
+
+            threading.Thread(target=hold_then_done, daemon=True).start()
+            result = session.feature_phase(timeout_seconds=20, allowed_modes=["hold"])
+        assert result["ended_by"] == "done" and result["allowed_modes"] == ["hold"]
+        assert px4.mode == "position"
+
+
+def test_a_feature_mode_request_outside_allowed_modes_hands_control_to_atlas(isolated):
+    with flight_session(FlightPolicy.open()) as (session, px4, node):
+        session.wait_ready()
+        session.takeoff(1.0, mode="position")
+        with _Feature(node, px4, [0.5, 0.0, -1.0]) as feature:
+            def request_position() -> None:
+                _wait(lambda: px4.mode == "offboard")
+                feature.command(SET_MODE, 1, 3)
+
+            threading.Thread(target=request_position, daemon=True).start()
+            with pytest.raises(RuntimeError, match="does not allow"):
+                session.feature_phase(timeout_seconds=20)
+        # PX4 already switched; Atlas killed the feature and holds in Position on neutral sticks.
+        assert node.feature_stopped() and px4.mode == "position" and session.mode is None
+
+
+def test_a_refused_mode_that_reached_px4_is_undone_with_position(isolated):
+    with flight_session(FlightPolicy.open()) as (session, px4, node):
+        session.wait_ready()
+        session.takeoff(1.0, mode="position")
+        with _Feature(node, px4, [0.5, 0.0, -1.0]) as feature:
+            def request_altitude() -> None:
+                _wait(lambda: px4.mode == "offboard")
+                time.sleep(0.5)  # Let Atlas confirm its own Offboard switch first.
+                feature.command(SET_MODE, 1, 2)  # Altitude flies on the sticks Atlas holds neutral.
+
+            threading.Thread(target=request_altitude, daemon=True).start()
+            with pytest.raises(RuntimeError, match="pilot sticks"):
+                session.feature_phase(timeout_seconds=20, allowed_modes=["offboard"])
+        assert node.feature_stopped()
+        _wait(lambda: px4.mode == "position")
+
+
+def test_atlas_never_fights_a_px4_failsafe_when_it_takes_over(isolated):
+    with flight_session(FlightPolicy.open()) as (session, px4, node):
+        session.wait_ready()
+        session.takeoff(1.0, mode="position")
+        with _Feature(node, px4, [0.5, 0.0, -1.0]):
+            def failsafe() -> None:
+                _wait(lambda: px4.mode == "offboard")
+                time.sleep(0.5)
+                with px4.lock:
+                    px4.failsafe, px4.mode = True, "altitude"  # PX4's own choice.
+
+            threading.Thread(target=failsafe, daemon=True).start()
+            with pytest.raises(RuntimeError, match="failsafe"):
+                session.feature_phase(timeout_seconds=20)
+        assert node.feature_stopped()
+        time.sleep(0.3)
+        assert px4.mode == "altitude"  # Atlas sent no competing mode change.
+
+
+def test_a_feature_setpoint_outside_its_region_stops_the_feature_and_atlas_holds():
     with flight_session() as (session, px4, node):
         _aaa_replay_start(session)
         session.takeoff(1.0, mode="position")
-        with _Feature(node, [2.0, 0.0, -1.0]), pytest.raises(RuntimeError, match="outside the approved feature region"):
+        with _Feature(node, px4, [0.0, 0.0, -1.0]) as feature:
+            def leave_the_region() -> None:
+                _wait(lambda: px4.mode == "offboard")
+                feature.target = [2.0, 0.0, -1.0]
+
+            threading.Thread(target=leave_the_region, daemon=True).start()
+            with pytest.raises(RuntimeError, match="outside the approved feature region"):
+                session.feature_phase(FeatureRegion.circle(1.0), timeout_seconds=20)
+            assert node.feature_stopped()
+            # Atlas holds where the drone is with its own Offboard stream.
+            assert px4.mode == "offboard" and session.mode == "offboard"
+            time.sleep(0.3)
+            assert math.hypot(px4.x, px4.y) < 0.3
+            # The setpoint went through float32 message fields.
+            assert px4.setpoint[:2] == pytest.approx(session._target[:2], abs=1e-6)
+
+
+def test_a_feature_setpoint_outside_its_region_is_refused_before_offboard_too():
+    with flight_session() as (session, px4, node):
+        _aaa_replay_start(session)
+        session.takeoff(1.0, mode="position")
+        in_phase = _Feature(node, px4, [2.0, 0.0, -1.0], setpoints_when=lambda: session._phase is not None)
+        with in_phase, pytest.raises(RuntimeError, match="outside the approved feature region"):
             session.feature_phase(FeatureRegion.circle(1.0), timeout_seconds=20)
-        assert px4.mode == "offboard" and session.mode == "offboard"
-        time.sleep(0.3)
-        assert math.hypot(px4.x, px4.y) < 0.3
+        # PX4's position controller reads the topic in Position too; Atlas stopped the feature there.
+        assert node.feature_stopped() and px4.mode == "position"
 
 
 def test_a_feature_phase_on_the_ground_lets_an_open_app_arm_fly_and_land(isolated):
     with flight_session(FlightPolicy.open()) as (session, px4, node):
         session.wait_ready()
-        with _Feature(node, [0.0, 0.0, -1.0]) as feature:
+        with _Feature(node, px4, [0.0, 0.0, -1.0]) as feature:
             def fly() -> None:
                 # Only a stream inside the phase counts as primed, as PX4 requires before Offboard.
                 _wait(lambda: session._guard.offboard_primed())
@@ -325,16 +474,63 @@ def test_a_feature_phase_on_the_ground_lets_an_open_app_arm_fly_and_land(isolate
                 feature.command(LAND)
 
             threading.Thread(target=fly, daemon=True).start()
-            result = session.feature_phase(timeout_seconds=30)
+            result = session.feature_phase(timeout_seconds=30, allowed_modes=["offboard", "land"])
         assert result["ended_by"] == "landed" and result["airborne_seen"]
         assert px4.landed and not px4.armed
+
+
+def _command_as(node, component: int, command: int, *parameters: float, stamp: int = 123) -> None:
+    message = VehicleCommand(command=command, source_system=1, source_component=component, timestamp=stamp)
+    for number, value in enumerate(parameters, 1):
+        setattr(message, f"param{number}", float(value))
+    node.feature("vehicle_command", message)
+
+
+def test_a_feature_cannot_pass_as_atlas_by_its_source_component(isolated):
+    with flight_session(FlightPolicy.open()) as (session, _px4, node):
+        session.wait_ready()
+        session.takeoff(1.0, mode="position")
+        # Simulation-only tests may drive PX4 through Athena's tools (component 190).
+        _command_as(node, 190, SET_MODE, 1, 3)
+        assert session._guard.fault is None
+        # Atlas's own component 191 counts only for commands this session sent.
+        _command_as(node, 191, SET_MODE, 1, 6)
+        assert node.feature_stopped() and "would fight it" in session._guard.fault
+
+
+def test_px4_acks_atlas_commands_and_catches_commands_atlas_never_saw(isolated):
+    with flight_session(FlightPolicy.open()) as (session, px4, node):
+        session.wait_ready()
+        session.takeoff(1.0, mode="position")
+        _command_as(node, 1, LAND)
+        _wait(lambda: px4.mode == "land")
+        # Every ack so far answers a command the guard saw, Atlas's own included.
+        session._guard.check_acks(time.monotonic() + ACK_MATCH_SECONDS)
+        assert session._guard.fault is None and not node.feature_stopped()
+        # A feature commands Offboard through PX4's /fmu/vehicle_command service.
+        session._accept("ack", VehicleCommandAck(
+            command=SET_MODE, result=VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED,
+            target_system=1, target_component=1,
+        ))
+        session._guard.check_acks(time.monotonic() + ACK_MATCH_SECONDS)
+        assert node.feature_stopped() and "never received that command" in session._guard.fault
+
+
+def test_under_the_aaa_policy_component_190_covers_only_the_runners_commands():
+    with flight_session() as (session, _px4, node):
+        _aaa_replay_start(session)
+        session.takeoff(1.0, mode="position")
+        _command_as(node, 190, SET_MODE, 1, 3)  # The runner's Position request.
+        assert session._guard.fault is None and not node.feature_stopped()
+        _command_as(node, 190, SET_MODE, 1, 6)  # Offboard: the runner never sends it.
+        assert node.feature_stopped() and "would fight it" in session._guard.fault
 
 
 def test_a_feature_cannot_command_while_atlas_flies_but_may_always_land(isolated):
     with flight_session(FlightPolicy.open()) as (session, px4, node):
         session.wait_ready()
         session.takeoff(1.0, mode="position")
-        feature = _Feature(node, [0.0, 0.0, -1.0])
+        feature = _Feature(node, px4, [0.0, 0.0, -1.0])
         feature.command(LAND)
         _wait(lambda: px4.mode == "land")
         with pytest.raises(RuntimeError, match="requested landing"):
@@ -344,7 +540,8 @@ def test_a_feature_cannot_command_while_atlas_flies_but_may_always_land(isolated
     with flight_session(FlightPolicy.open()) as (session, px4, node):
         session.wait_ready()
         session.takeoff(1.0, mode="position")
-        _Feature(node, [0.0, 0.0, -1.0]).command(SET_MODE, 1, 6)
-        assert px4.mode == "position"
+        _Feature(node, px4, [0.0, 0.0, -1.0]).command(SET_MODE, 1, 6)
+        # The command reached PX4; Atlas has the feature killed and fails its own step.
+        assert node.feature_stopped()
         with pytest.raises(RuntimeError, match="would fight it"):
             session.goto(Pose(0.5, 0.0, 1.0))

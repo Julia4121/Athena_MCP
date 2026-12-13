@@ -34,6 +34,7 @@ class LandingWatchdogTests(TestCase):
             def watch(landed: bool) -> str | None:
                 node = SimpleNamespace(
                     portable_maneuvers=False,
+                    feature_node=None,
                     disarmed_and_landed=lambda: landed,
                     get_publishers_info_by_topic=lambda _topic: [],
                     monitor=SimpleNamespace(control=None, landed=SimpleNamespace(landed=True), landed_at=time.monotonic()),
@@ -74,7 +75,7 @@ class LandingWatchdogTests(TestCase):
             ), estimator_at=now,
         )
         node = SimpleNamespace(
-            portable_maneuvers=False, monitor=monitor, get_publishers_info_by_topic=lambda _topic: [],
+            portable_maneuvers=False, feature_node=None, monitor=monitor, get_publishers_info_by_topic=lambda _topic: [],
             armed=lambda: monitor.control.flag_armed,
         )
 

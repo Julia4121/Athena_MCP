@@ -5,9 +5,9 @@ from typing import Literal
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 MODEL_ROOT = PLUGIN_ROOT / "models"
-# Athena's test wrapper around a feature launch: Gazebo runs it from sim_bringup,
-# the AAA workflow copies it into the Pi's test-run folder.
-FEATURE_APPLICATION_LAUNCH = PLUGIN_ROOT / "scaffold/sim_bringup/launch/feature_application.launch.py"
+# Starts a feature's launch and kills it when Atlas takes over. Gazebo runs it
+# from sim_bringup; the AAA workflow copies it into the Pi's test-run folder.
+FEATURE_SUPERVISOR = PLUGIN_ROOT / "scaffold/sim_bringup/sim_bringup/feature_supervisor.py"
 ENVIRONMENT_MODELS = MODEL_ROOT / "environments"
 
 DroneModel = Literal["x500", "dev_drone"]

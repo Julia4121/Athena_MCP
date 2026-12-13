@@ -5,8 +5,20 @@ import json
 import re
 from pathlib import Path
 
-from .feature_guard import ESTIMATOR_TOPICS, FEATURE_PREFIX
+from .feature_guard import (
+    ATLAS_INPUT_TOPICS,
+    COMMAND,
+    ESTIMATOR,
+    EXTERNAL_MODE,
+    FEATURE_REQUEST_TOPIC,
+    FEATURE_SUPERVISOR_TOPIC,
+    FEATURE_TOPICS,
+    SENSOR,
+    SETPOINT,
+    VEHICLE_COMMAND_SERVICE,
+)
 from .portable_maneuvers import maneuver_diagnostics, maneuver_digest
+from .px4_topics import publisher_name
 
 SCENARIO_PASS_NAME = "scenario_pass.json"
 # The Atlas code that flies a scenario, in the Gazebo replay and at AAA. A pass
@@ -17,8 +29,8 @@ ATLAS_FLIGHT_CODE = (
     "scenario_plan.py", "simulate_scenario.py",
 )
 PX4_INPUT_TOPIC = re.compile(r"^/fmu/in/([a-z0-9_]+?)(_v\d+)?$")
-FEATURE_TOPIC = re.compile(rf"^{re.escape(FEATURE_PREFIX)}/")
-ATLAS_NODES = frozenset({"/atlas_scenario_supervisor", "/atlas_scenario_child"})
+ATLAS_CHILD_NODE = "/atlas_scenario_child"
+ATLAS_NODES = frozenset({"/atlas_scenario_supervisor", ATLAS_CHILD_NODE})
 
 
 def portable_digest(scenario: dict) -> str | None:
@@ -88,24 +100,67 @@ def verify_scenario_pass(scenario: dict, module_source: str | None, evidence: di
 
 
 def publisher_issue(graph, feature_node: str | None) -> str | None:
-    """Only Atlas publishes PX4's inputs; the feature reaches PX4 only through Atlas's guard.
+    """Who may publish PX4's inputs while Atlas supervises a feature.
 
-    The Vicon bridge may also feed PX4's estimator inputs, but the feature never does.
+    The feature publishes its setpoints, commands, external-mode and sensor
+    messages to PX4 directly; Atlas's guard judges them. Only Atlas publishes
+    the pilot joystick and the ground-station heartbeat, the Vicon bridge or
+    the simulation feeds the estimator inputs, and nobody publishes the
+    low-level control topics that the guard refuses.
     """
 
-    def publisher_name(info) -> str:
-        return f"{info.node_namespace.rstrip('/')}/{info.node_name}"
-
+    feature = {feature_node} if feature_node is not None else set()
     for topic, _types in graph.get_topic_names_and_types():
         if match := PX4_INPUT_TOPIC.fullmatch(topic):
+            name = match.group(1)
             publishers = {publisher_name(info) for info in graph.get_publishers_info_by_topic(topic)}
-            if match.group(1) in ESTIMATOR_TOPICS:
-                if feature_node is not None and feature_node in publishers:
-                    return f"The feature may not publish {topic}; Atlas's guard decides PX4's estimator inputs."
-            elif publishers - ATLAS_NODES:
-                return f"Only Atlas may publish {topic} during a verified maneuver."
-        elif FEATURE_TOPIC.match(topic):
+            kind = FEATURE_TOPICS.get(name, ("", ""))[1]
+            if name in ATLAS_INPUT_TOPICS:
+                if publishers - ATLAS_NODES:
+                    return f"Only Atlas may publish {topic}."
+            elif kind == ESTIMATOR:
+                if publishers & feature:
+                    return f"The feature may not publish {topic}; the Vicon bridge owns PX4's estimator inputs."
+            elif kind in {SETPOINT, COMMAND, EXTERNAL_MODE, SENSOR}:
+                if strangers := publishers - ATLAS_NODES - feature:
+                    return (
+                        f"Only Atlas and the approved feature may publish {topic}; "
+                        f"found {', '.join(sorted(strangers))}."
+                    )
+            elif publishers:
+                return f"Nobody may publish {topic} during a supervised flight; Atlas refuses it."
+        elif topic == FEATURE_REQUEST_TOPIC:
             publishers = {publisher_name(info) for info in graph.get_publishers_info_by_topic(topic)}
-            if publishers - {feature_node}:
+            if publishers - feature:
                 return f"Only the approved feature may publish {topic}."
+        elif topic == FEATURE_SUPERVISOR_TOPIC:
+            publishers = {publisher_name(info) for info in graph.get_publishers_info_by_topic(topic)}
+            if publishers - ATLAS_NODES:
+                return f"Only Atlas may publish {topic}."
+    return vehicle_command_service_issue(graph)
+
+
+def vehicle_command_service_issue(graph) -> str | None:
+    """Nobody may call PX4's vehicle command service during a supervised flight.
+
+    A request to the service becomes a vehicle command inside PX4 without
+    passing /fmu/in/vehicle_command, so the guard would never judge it.
+    """
+
+    list_nodes = getattr(graph, "get_node_names_and_namespaces", None)
+    count_clients = getattr(graph, "count_clients", None)
+    if list_nodes is None or (count_clients is not None and count_clients(VEHICLE_COMMAND_SERVICE) == 0):
+        # The runner checks the graph at 10 Hz; a node-by-node search only when a client exists.
+        return None
+    for name, namespace in list_nodes():
+        try:
+            clients = graph.get_client_names_and_types_by_node(name, namespace)
+        except Exception:  # noqa: BLE001, S112 - the node left the graph meanwhile.
+            continue
+        if any(service == VEHICLE_COMMAND_SERVICE for service, _types in clients):
+            return (
+                f"{namespace.rstrip('/')}/{name} is a client of PX4's {VEHICLE_COMMAND_SERVICE} service. "
+                "Its commands would reach PX4 without Atlas judging them; publish to "
+                "/fmu/in/vehicle_command instead."
+            )
     return None

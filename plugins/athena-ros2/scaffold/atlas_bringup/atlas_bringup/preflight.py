@@ -29,17 +29,15 @@ class Readiness:
     yaw_deg: float | None = None
 
 
-def unexpected_offboard_publisher(
-    publishers: Mapping[str, Sequence[str]], *, max_publishers: int = 0
-) -> str | None:
-    """Reject setpoint sources before arming and competing sources during flight."""
+def unexpected_offboard_publisher(publishers: Mapping[str, Sequence[str]]) -> str | None:
+    """Report the first topic with a setpoint publisher that is not allowed.
+
+    ``publishers`` lists, for each topic, only the nodes that may not publish it.
+    """
 
     for topic, nodes in publishers.items():
-        if len(nodes) > max_publishers:
-            return (
-                f"Unexpected Offboard publishers on {topic}: "
-                f"found {len(nodes)}, allowed {max_publishers} ({', '.join(nodes)})."
-            )
+        if nodes:
+            return f"Unexpected Offboard publishers on {topic}: {', '.join(nodes)}."
     return None
 
 

@@ -206,6 +206,7 @@ class ScenarioContext:
             self.node.get_clock().now().nanoseconds // 1000,
             (param1, param2, param3, param4, param5, param6, param7),
         )
+        self.flight.note_own_command(message)
         self._command_publisher.publish(message)
         self.event("vehicle_command", message=str(command))
 

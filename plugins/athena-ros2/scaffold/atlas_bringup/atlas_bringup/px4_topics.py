@@ -7,6 +7,15 @@ from collections.abc import Sequence
 from typing import Any
 
 _VERSION_SUFFIX = re.compile(r"_v\d+$")
+# The source component of commands from Athena's runner, scenario scripts and
+# test tools. sim_bringup.topics keeps a copy for vicon_relay and test_support.
+ATHENA_TOOL_COMPONENT_ID = 190
+
+
+def publisher_name(info: Any) -> str:
+    """The fully qualified node name in a ROS graph publisher or subscriber info."""
+
+    return f"{info.node_namespace.rstrip('/')}/{info.node_name}"
 
 
 def px4_topic_for_message(base_topic: str, message_type: Any) -> str:
@@ -32,7 +41,10 @@ def vehicle_command(
     timestamp_us: int,
     parameters: Sequence[float] = (),
 ) -> Any:
-    """Build an external PX4 VehicleCommand for system and component 1."""
+    """Build an external PX4 VehicleCommand to system and component 1 from Athena's tools.
+
+    The source component tells Atlas's feature guard that the command is not the feature's.
+    """
 
     if len(parameters) > 7:
         raise ValueError("PX4 vehicle commands take at most seven parameters.")
@@ -44,6 +56,6 @@ def vehicle_command(
     message.target_system = 1
     message.target_component = 1
     message.source_system = 1
-    message.source_component = 1
+    message.source_component = ATHENA_TOOL_COMPONENT_ID
     message.from_external = True
     return message

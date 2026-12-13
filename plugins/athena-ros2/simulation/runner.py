@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from atlas_stage import atlas_build_args, stage_atlas
 from processes import stop_group, stop_groups, tail
-from scaffold.atlas_bringup.atlas_bringup.feature_guard import SIMULATION_FEATURE_TOPICS, feature_topics_argument
+from scaffold.sim_bringup.sim_bringup.feature_supervisor import ARM_WATCH_FLAGS, ARM_WATCH_WITHOUT_ATLAS
 from simulation import config
 from simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
 from simulation.evidence import (
@@ -907,19 +907,17 @@ def _start_vicon_relay(run: _Run) -> None:
     }
 
 
-def _start_application(run: _Run, application_launch: ApplicationLaunch, aaa: bool) -> None:
+def _start_application(run: _Run, application_launch: ApplicationLaunch, *, aaa_replay: bool = False) -> None:
     run.enter_phase("application_launch")
     arguments = [f"{key}:={value}" for key, value in application_launch.arguments.items()]
-    # The runner, not the app, routes the app's /fmu/in/* topics to the test's
-    # FlightSession, so the app keeps ordinary PX4 code. An AAA replay remaps
-    # every PX4 input as the Pi launch does; a simulation-only test leaves the
-    # simulated sensor and estimator inputs on PX4.
+    # The app publishes to PX4 directly, as on the Pi. Its supervisor kills it
+    # when the test's FlightSession takes over, as Atlas's does at AAA. An AAA
+    # replay also kills it on an arm while no Atlas session is attached, as on
+    # the Pi; simulation-only tests may let the app arm by itself.
+    watch = [ARM_WATCH_FLAGS[ARM_WATCH_WITHOUT_ATLAS]] if aaa_replay else []
     command = [
-        "ros2", "launch", "sim_bringup", config.FEATURE_APPLICATION_LAUNCH.name,
-        f"application_package:={application_launch.package}",
-        f"application_launch_file:={application_launch.file}",
-        feature_topics_argument(None if aaa else SIMULATION_FEATURE_TOPICS),
-        *arguments,
+        "ros2", "run", "sim_bringup", config.FEATURE_SUPERVISOR.stem, *watch, "--",
+        "ros2", "launch", application_launch.package, application_launch.file, *arguments,
     ]
     application = run.start("application", command)
     time.sleep(1)
@@ -1172,7 +1170,7 @@ def run_test(
             record_topics = [*(record_topics or []), SIMULATED_VICON_TOPIC]
         _start_recording(run, effective_drone, record_topics)
         if application_launch is not None:
-            _start_application(run, application_launch, aaa_scenario_id is not None)
+            _start_application(run, application_launch, aaa_replay=aaa_scenario_id is not None)
         if atlas is not None:
             _check_atlas_startup(run, *atlas, aaa_scenario_id)
         _run_test_command(run, test_argv, timeout_seconds)

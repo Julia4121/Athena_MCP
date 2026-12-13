@@ -23,6 +23,8 @@ from gz.transport13 import Node as GazeboNode
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 
+from sim_bringup.topics import ATHENA_TOOL_COMPONENT_ID
+
 VICON_POSE_TOPIC = "/vicon/tas/tas"
 VICON_FRAME_ID = "map"
 
@@ -111,7 +113,7 @@ def main() -> None:
                 message = VehicleCommand(
                     timestamp=stamp, command=VehicleCommand.VEHICLE_CMD_SET_GPS_GLOBAL_ORIGIN,
                     param5=args.ekf_origin[0], param6=args.ekf_origin[1], param7=args.ekf_origin[2],
-                    target_system=1, target_component=1, source_system=1, source_component=1,
+                    target_system=1, target_component=1, source_system=1, source_component=ATHENA_TOOL_COMPONENT_ID,
                     from_external=True,
                 )
                 command.publish(message)

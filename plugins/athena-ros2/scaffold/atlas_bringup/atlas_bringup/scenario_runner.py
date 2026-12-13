@@ -66,14 +66,15 @@ from .config import (
     px4_health_url,
 )
 from .dashboard import SNAPSHOT_PATH, DashboardProgressReporter, utc_timestamp
+from .feature_guard import FEATURE_SUPERVISOR_TOPIC
 from .preflight import (
     PreflightMonitor,
     Readiness,
     flight_fault,
     unexpected_offboard_publisher,
 )
-from .px4_topics import px4_topic_for_message, vehicle_command
-from .scenario_plan import portable_digest, publisher_issue
+from .px4_topics import ATHENA_TOOL_COMPONENT_ID, publisher_name, px4_topic_for_message, vehicle_command
+from .scenario_plan import ATLAS_CHILD_NODE, portable_digest, publisher_issue
 
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 PX4_CUSTOM_MAIN_MODE_POSCTL = 3
@@ -176,7 +177,7 @@ class FlightSupervisor(Node):
     def accept_arm_ack(self, message: VehicleCommandAck) -> None:
         if (
             message.command == VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM
-            and (message.target_system, message.target_component) == (1, 1)
+            and (message.target_system, message.target_component) == (1, ATHENA_TOOL_COMPONENT_ID)
         ):
             self.arm_ack = message, time.monotonic()
 
@@ -367,7 +368,10 @@ def _readiness(node: FlightSupervisor) -> Readiness:
     ev_topic = px4_topic_for_message(
         "/fmu/in/vehicle_visual_odometry", VehicleOdometry
     )
-    issues = (_offboard_publisher_issue(node), _manual_input_issue(node), _feature_publisher_issue(node))
+    issues = (
+        _offboard_publisher_issue(node), _manual_input_issue(node), _feature_publisher_issue(node),
+        _supervisor_issue(node),
+    )
     return node.monitor.evaluate(
         pose_publishers=node.count_publishers(node.pose_topic),
         ev_publishers=node.count_publishers(ev_topic),
@@ -375,19 +379,24 @@ def _readiness(node: FlightSupervisor) -> Readiness:
     )
 
 
-def _offboard_publisher_issue(
-    node: FlightSupervisor, *, max_publishers: int = 0
-) -> str | None:
+def _offboard_publisher_issue(node: FlightSupervisor, *, in_flight: bool = False) -> str | None:
+    """Only the approved feature, and in flight Atlas's scenario child, may publish setpoints.
+
+    The feature publishes to PX4 directly from its start; Atlas's guard judges what it sends.
+    """
+
+    allowed = {node.feature_node} if node.feature_node else set()
+    if in_flight:
+        allowed.add(ATLAS_CHILD_NODE)
     publishers = {}
     for topic, message_type in (
         ("/fmu/in/offboard_control_mode", OffboardControlMode),
         ("/fmu/in/trajectory_setpoint", TrajectorySetpoint),
     ):
         resolved = px4_topic_for_message(topic, message_type)
-        publishers[resolved] = [
-            info.node_name for info in node.get_publishers_info_by_topic(resolved)
-        ]
-    return unexpected_offboard_publisher(publishers, max_publishers=max_publishers)
+        names = {publisher_name(info) for info in node.get_publishers_info_by_topic(resolved)}
+        publishers[resolved] = sorted(names - allowed)
+    return unexpected_offboard_publisher(publishers)
 
 
 def _manual_input_issue(node: FlightSupervisor) -> str | None:
@@ -406,8 +415,18 @@ def _manual_input_issue(node: FlightSupervisor) -> str | None:
     return None
 
 
+def _supervisor_issue(node: FlightSupervisor) -> str | None:
+    """The feature's supervisor kills it on any arm until it hears the scenario child's heartbeat."""
+
+    if node.count_subscribers(FEATURE_SUPERVISOR_TOPIC) < 1 or node.count_publishers(FEATURE_SUPERVISOR_TOPIC) < 1:
+        return "The feature supervisor and Atlas's scenario child have not discovered each other yet."
+    return None
+
+
 def _feature_publisher_issue(node: FlightSupervisor) -> str | None:
-    return publisher_issue(node, node.feature_node) if node.portable_maneuvers else None
+    if node.portable_maneuvers or node.feature_node:
+        return publisher_issue(node, node.feature_node)
+    return None
 
 
 def _maybe_request_position(node: FlightSupervisor) -> None:
@@ -955,12 +974,22 @@ def _start_child(
         log.close()
 
 
+def _manifest_scenario(manifest: dict[str, Any], scenario_id: str) -> dict[str, Any]:
+    for item in manifest["scenarios"]:
+        if item["scenario_id"] == scenario_id:
+            return item
+    raise ValueError(f"Unknown scenario {scenario_id}")
+
+
 def _check_simulated_startup(args: argparse.Namespace) -> None:
     directory = isolated_simulation_directory()
     if directory is None or not args.artifact_dir.resolve().is_relative_to(directory):
         raise ValueError("--check-startup requires Athena's isolated simulation artifact directory")
     args.artifact_dir.mkdir(parents=True, exist_ok=True)
+    scenario = _manifest_scenario(json.loads(args.manifest.read_text(encoding="utf-8")), args.scenario_id)
     with _supervisor(args.vicon_pose_topic) as node:
+        # The application already runs and publishes to PX4 directly.
+        node.feature_node = scenario.get("feature_node")
         deadline = time.monotonic() + 8
         while not node.disarmed_and_landed():
             if time.monotonic() >= deadline:
@@ -1090,7 +1119,7 @@ def _watch_flight(
         if not touchdown_confirmed and health_error:
             return health_error[0]
         error = (
-            _offboard_publisher_issue(node, max_publishers=1)
+            _offboard_publisher_issue(node, in_flight=True)
             or _feature_publisher_issue(node)
         )
         if not error and now - started > scenario["scenario_deadline_seconds"]:
@@ -1110,16 +1139,7 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
     artifact_dir.mkdir(parents=True, exist_ok=True)
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     fence = json.loads(args.manifest.with_name(FENCE_CONFIG_NAME).read_text(encoding="utf-8"))
-    scenario = next(
-        (
-            item
-            for item in manifest["scenarios"]
-            if item["scenario_id"] == args.scenario_id
-        ),
-        None,
-    )
-    if scenario is None:
-        raise ValueError(f"Unknown scenario {args.scenario_id}")
+    scenario = _manifest_scenario(manifest, args.scenario_id)
     result: dict[str, Any] = {
         "scenario_id": args.scenario_id,
         "attempt": args.attempt,

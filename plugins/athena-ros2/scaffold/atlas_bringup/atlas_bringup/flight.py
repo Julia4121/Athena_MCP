@@ -7,8 +7,9 @@ scenario code can never starve the pilot input. Flight actions block and poll.
 
 The safety rules come from a ``FlightPolicy``: ``FlightPolicy.AAA`` (the
 default, for AAA flights and their Gazebo replays) or ``FlightPolicy.open()``
-(simulation-only Gazebo tests, no geofence or limits). A feature's PX4 inputs
-reach PX4 only through the session's ``FeatureGuard``.
+(simulation-only Gazebo tests, no geofence or limits). A feature publishes
+to PX4 directly; the session's ``FeatureGuard`` watches what it sends and,
+when the feature breaks a rule, stops it and takes over.
 """
 
 from __future__ import annotations
@@ -17,21 +18,26 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
 from .feature_guard import (
     ATLAS_COMPONENT_ID,
+    COMMAND_TOPICS,
+    FORCE_ARM_DISARM_MAGIC,
     FEATURE_PRIMING_MESSAGES,
     FEATURE_PRIMING_SECONDS,
     FEATURE_REQUEST_TOPIC,
+    FEATURE_MODES,
     FeatureGuard,
     FeaturePhaseState,
     FeatureRegion,
     GuardState,
-    feature_remap_arguments,
-    feature_remaps,
+    NAV_STATE_MODES,
+    allowed_feature_modes,
+    count_totals,
+    permitted_px4_modes,
     measured_violation,
 )
 from .fence import FenceArea
@@ -56,9 +62,10 @@ from .flight_px4 import (
     within_target_tolerance,
     wrap,
 )
-from .px4_topics import px4_topic_for_message
+from .px4_topics import ATHENA_TOOL_COMPONENT_ID, px4_topic_for_message
 
 __all__ = [
+    "FEATURE_MODES",
     "FEATURE_REQUEST_TOPIC",
     "FeatureRegion",
     "FlightMode",
@@ -66,8 +73,6 @@ __all__ = [
     "FlightSession",
     "Pose",
     "estimate_path_budget",
-    "feature_remap_arguments",
-    "feature_remaps",
     "pose_from_forward_right",
 ]
 
@@ -83,8 +88,12 @@ FEATURE_BRAKING_SECONDS = 0.5
 FEATURE_HANDOVER_SECONDS = 15.0
 # Without Offboard priming or a flight command by then, the feature phase fails.
 FEATURE_START_TIMEOUT_SECONDS = 15.0
-# PX4 navigation states for external (ROS 2 Interface Library) modes.
-_EXTERNAL_NAV_STATES = range(23, 31)
+# After a takeover Atlas leaves PX4 in these modes; it selects Position from any other.
+_TAKEOVER_MODES = frozenset({"offboard", "position", "hold", "land", "precland"})
+# PX4 may still be switching to the mode the feature requested when Atlas takes
+# over, so Atlas watches the mode this long and resends Position at most this often.
+TAKEOVER_WATCH_SECONDS = 3.0
+TAKEOVER_COMMAND_INTERVAL_SECONDS = 0.75
 
 
 class FlightSession:
@@ -159,6 +168,8 @@ class FlightSession:
     _abort_seen = False
     _fault: str | None = None
     _executor: Any | None = None
+    _takeover_until = 0.0
+    _takeover_command_at = 0.0
 
     def __init__(
         self,
@@ -248,6 +259,9 @@ class FlightSession:
         self._offboard_enabled = False
         self._manual_cycles = 0
         self._published_manual_stamps: deque[int] = deque(maxlen=40)
+        # The feature guard skips Atlas's own setpoints and commands on the shared /fmu/in topics.
+        self._published_setpoint_stamps: deque[int] = deque(maxlen=40)
+        self._published_commands: deque[tuple[int, int]] = deque(maxlen=40)
         self._joystick_feedback_failure: dict[str, Any] | None = None
         self._offboard_cycles = 0
         self._fault = None
@@ -295,7 +309,7 @@ class FlightSession:
             clock=Clock(clock_type=ClockType.STEADY_TIME),
             callback_group=self._group,
         )
-        self._guard = FeatureGuard(self, confirm_rearm=confirm_rearm, on_event=on_event)
+        self._guard = FeatureGuard(self, on_event=on_event)
         self._guard.start()
         self._spin_thread: threading.Thread | None = None
         if spin:
@@ -320,6 +334,10 @@ class FlightSession:
     def _accept(self, key: str, message: Any) -> None:
         now = time.monotonic()
         if key == "ack":
+            guard = getattr(self, "_guard", None)
+            if guard is not None:
+                # The guard cross-checks every ack against the commands it saw.
+                guard.on_ack(message)
             # PX4 addresses each ack to the command's source component, so a
             # feature's ack for the same command ID is never mistaken for Atlas's.
             if int(getattr(message, "target_component", ATLAS_COMPONENT_ID)) != ATLAS_COMPONENT_ID:
@@ -339,6 +357,11 @@ class FlightSession:
         ):
             return None
         return entry[0]
+
+    def _px4_link_fresh(self, seconds: float) -> bool:
+        """Whether PX4's local position, its fastest telemetry, arrived within ``seconds``."""
+
+        return self._sample("local", seconds) is not None
 
     def _now_us(self) -> int | None:
         stamp = self._px4_stamp
@@ -903,6 +926,8 @@ class FlightSession:
     def _publish(self) -> None:
         if self._closed:
             return
+        if self._takeover_until:
+            self._enforce_takeover()
         if (
             not self._abort_seen
             and self._abort_path is not None
@@ -941,6 +966,7 @@ class FlightSession:
         mode = self.types["offboard"]()
         mode.timestamp = timestamp
         mode.position = True
+        self._published_setpoint_stamps.append(timestamp)
         self._offboard_publisher.publish(mode)
         self._trajectory_publisher.publish(position_setpoint(self.types["trajectory"], target, timestamp))
         self._offboard_cycles += 1
@@ -1057,6 +1083,8 @@ class FlightSession:
         """
 
         sent_at = time.monotonic()
+        # Atlas's own command decides the mode from here on.
+        self._takeover_until = 0.0
         ack_deadline = min(deadline, sent_at + 3)
         next_publish = sent_at
         while time.monotonic() < ack_deadline:
@@ -1064,19 +1092,8 @@ class FlightSession:
                 on_wait()
             now = time.monotonic()
             if now >= next_publish:
-                timestamp = self._now_us()
-                if timestamp is None:
+                if not self._send_command(command, parameters):
                     raise TimeoutError("No fresh PX4 time for vehicle command")
-                message = self.types["command"]()
-                message.timestamp = timestamp
-                message.command = command
-                for number, value in enumerate(parameters, 1):
-                    setattr(message, f"param{number}", float(value))
-                message.target_system = message.target_component = 1
-                message.source_system = 1
-                message.source_component = ATLAS_COMPONENT_ID
-                message.from_external = True
-                self._command_publisher.publish(message)
                 next_publish = now + 0.75
             ack = self._acks.get(command)
             if ack is not None and ack[1] >= sent_at:
@@ -1089,6 +1106,67 @@ class FlightSession:
                     )
                 return True
             time.sleep(0.05)
+        return False
+
+    def _send_command(self, command: int, parameters: Sequence[float]) -> bool:
+        """Publish one vehicle command without waiting; False without fresh PX4 time."""
+
+        timestamp = self._now_us()
+        if timestamp is None:
+            return False
+        message = self.types["command"]()
+        message.timestamp = timestamp
+        message.command = command
+        for number, value in enumerate(parameters, 1):
+            setattr(message, f"param{number}", float(value))
+        message.target_system = message.target_component = 1
+        message.source_system = 1
+        message.source_component = ATLAS_COMPONENT_ID
+        message.from_external = True
+        self.note_own_command(message)
+        self._command_publisher.publish(message)
+        return True
+
+    def note_own_command(self, message: Any) -> None:
+        """Record a command this process publishes, so the feature guard does not judge it."""
+
+        self._published_commands.append((int(message.command), int(message.timestamp)))
+        guard = self._guard
+        if guard is not None:
+            # The guard's own subscription delivers it too; this covers a lost local delivery.
+            guard.note_command(message)
+
+    def px4_identity(self) -> tuple[int, int]:
+        """PX4's own MAVLink system and component IDs, from its vehicle status."""
+
+        status = self._sample("status")
+        system = int(getattr(status, "system_id", 0) or 0)
+        component = int(getattr(status, "component_id", 0) or 0)
+        return system or 1, component or 1
+
+    def _athena_tool_command(self, message: Any) -> bool:
+        """A command from Athena's runner (component 190), which this process cannot match by stamp.
+
+        Simulation-only tests may send anything through Athena's test tools. Under
+        the AAA policy, component 190 vouches only for what the runner and the
+        simulated Vicon relay send, so a feature that copies the ID gains nothing.
+        """
+
+        if self.policy.is_open:
+            return True
+        command = int(message.command)
+        types = self.types["command"]
+        if command == types.VEHICLE_CMD_COMPONENT_ARM_DISARM:
+            # The runner's arm needs SH; its disarm is a normal one.
+            return float(message.param1) in (0.0, 1.0) and float(message.param2) != FORCE_ARM_DISARM_MAGIC
+        if command == types.VEHICLE_CMD_NAV_LAND:
+            return True
+        if command == types.VEHICLE_CMD_DO_SET_MODE:
+            # The runner only ever asks for Position (main mode 3) on the ground.
+            return float(message.param1) == 1.0 and float(message.param2) == MODE_PARAMS["position"]
+        if command == types.VEHICLE_CMD_SET_GPS_GLOBAL_ORIGIN:
+            control = self._sample("control", 3)
+            return control is not None and not control.flag_armed
         return False
 
     def _wait_mode(
@@ -1112,6 +1190,9 @@ class FlightSession:
                 return
             if self._fault:
                 raise RuntimeError(self._fault)
+            if self._phase is not None and self._guard is not None and self._guard.fault:
+                # The feature changed PX4's mode under Atlas's own switch; report the feature's fault.
+                raise RuntimeError(self._guard.fault)
             time.sleep(0.05)
         raise TimeoutError(f"PX4 did not confirm {mode} mode; {self._state()}")
 
@@ -1396,23 +1477,33 @@ class FlightSession:
 
     # Feature guard ---------------------------------------------------------
 
+    def confirm_feature_supervisor(self, timeout_seconds: float = 2.0) -> bool:
+        """Whether the feature supervisor has Atlas's heartbeat, so it no longer kills the feature on arming."""
+
+        guard = self._guard
+        return guard is not None and guard.confirm_supervisor(timeout_seconds)
+
+    def published_by_atlas(self, name: str, message: Any) -> bool:
+        """Whether a message on a PX4 input topic came from Atlas or Athena's own tools."""
+
+        if name in COMMAND_TOPICS:
+            # The source component alone proves nothing: any publisher can set it.
+            if (int(message.command), int(message.timestamp)) in self._published_commands:
+                return True
+            return int(message.source_component) == ATHENA_TOOL_COMPONENT_ID and self._athena_tool_command(message)
+        if name in {"offboard_control_mode", "trajectory_setpoint"}:
+            # Atlas stamps its setpoints with PX4 time; a feature's stamps never match them exactly.
+            return int(getattr(message, "timestamp", 0)) in self._published_setpoint_stamps
+        return False
+
     def guard_state(self, phase: FeaturePhaseState | None) -> GuardState:
         """Cached state for the feature guard's rules; never blocks."""
 
         control = self._sample("control", 3)
-        status = self._sample("status", 15)
         landed = self._sample("landed", 3)
         position = self._sample("local", 1.0)
         if position is not None and not self._valid_position(position):
             position = None
-        nav_state = None if status is None else int(status.nav_state)
-        feature_setpoints = bool(
-            phase is not None
-            and (
-                (control is not None and control.flag_control_offboard_enabled)
-                or (nav_state is not None and nav_state in _EXTERNAL_NAV_STATES)
-            )
-        )
         home = self._sample("home")
         home_tuple = None
         if home is not None and home.valid_hpos and all(
@@ -1424,14 +1515,13 @@ class FlightSession:
             phase=phase is not None,
             armed=None if control is None else bool(control.flag_armed),
             landed=None if landed is None else bool(landed.landed),
-            nav_state=nav_state,
-            feature_setpoints_active=feature_setpoints,
             offboard_primed=self._guard is not None and self._guard.offboard_primed(phase),
             origin=self._origin,
             position=position,
             ceiling_up_m=self._ceiling(),
             fence=self.fence,
             region=None if phase is None else phase.region,
+            allowed_modes=frozenset() if phase is None else phase.allowed_modes,
             launch_amsl_m=self._launch_amsl(home),
             home=home_tuple,
             rtl_altitudes_m=self._rtl_altitudes_m,
@@ -1449,13 +1539,26 @@ class FlightSession:
         # A point higher than Home has a smaller NED down coordinate.
         return float(home.alt) - (self._origin[2] - float(home.z))
 
-    def take_over_feature(self, reason: str) -> None:
-        """Stop following the feature; called by the guard on a refusal. Never blocks."""
+    def take_over_feature(self, reason: str, *, stop_feature: bool = True) -> None:
+        """Stop the feature and hold the drone; called by the guard on a refusal. Never blocks.
 
-        phase = self._phase
-        if phase is None or self._guard is None:
+        The feature's messages already reached PX4, so Atlas has the feature
+        supervisor kill it (``stop_feature``) and keeps Offboard with its own
+        setpoints where the drone is. For the next few seconds the session
+        timer selects Position whenever PX4 is in any other mode than Offboard,
+        Position, Hold, Land or Precision Land, unless PX4 is in a failsafe:
+        PX4 may still be switching to what the feature requested.
+        """
+
+        guard = self._guard
+        if guard is None:
             return
-        self._guard.end_phase()
+        if stop_feature:
+            guard.stop_feature(reason)
+        if self._phase is None:
+            # Atlas is flying this step; its own checks fail on the guard's fault.
+            return
+        guard.end_phase()
         control = self._sample("control", 1)
         current = self._sample("local", 1)
         if (
@@ -1473,6 +1576,30 @@ class FlightSession:
             # Neutral sticks: Position and Hold keep the drone in place.
             self._mode = None
             self._target = None
+        if stop_feature:
+            self._takeover_command_at = 0.0
+            self._takeover_until = time.monotonic() + TAKEOVER_WATCH_SECONDS
+
+    def _enforce_takeover(self) -> None:
+        """Select Position if PX4 ended up in a mode Atlas cannot hold; never fight a failsafe."""
+
+        now = time.monotonic()
+        if now >= self._takeover_until:
+            self._takeover_until = 0.0
+            return
+        status = self._sample("status", 3)
+        control = self._sample("control", 3)
+        if status is None or control is None or not control.flag_armed or status.failsafe:
+            return
+        if NAV_STATE_MODES.get(int(status.nav_state)) in _TAKEOVER_MODES:
+            return
+        # Atlas's Offboard hold is moot once PX4 has left Offboard.
+        self._mode = None
+        self._target = None
+        self._offboard_enabled = False
+        if now - self._takeover_command_at >= TAKEOVER_COMMAND_INTERVAL_SECONDS:
+            self._takeover_command_at = now
+            self._send_command(self.types["command"].VEHICLE_CMD_DO_SET_MODE, (1.0, MODE_PARAMS["position"]))
 
     # Takeoff ---------------------------------------------------------------
 
@@ -2094,15 +2221,28 @@ class FlightSession:
         on_sample: Callable[[Any, Any], None] | None = None,
         start_timeout_seconds: float | None = FEATURE_START_TIMEOUT_SECONDS,
         switch_to_offboard: bool = True,
+        allowed_modes: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Let the approved feature fly, then take control back.
 
-        While the phase runs, the feature guard forwards the feature's mode,
-        takeoff, landing, reposition, orbit, speed and setpoint traffic that
-        stays inside ``region`` (by default the whole room: the saved fence
-        minus the 0.3 m tolerance, from the floor to the ceiling) and the speed
-        limits. For apps that wait for the pilot, Atlas switches PX4 to
-        Offboard once the feature's stream is primed (``switch_to_offboard``).
+        ``allowed_modes`` names the PX4 modes the feature itself may select,
+        from ``FEATURE_MODES``: ``offboard``, ``position``, ``hold``, ``land``,
+        ``precland``, ``return``, ``takeoff``, ``orbit`` and ``external``.
+        Commands that change the mode implicitly count too (``NAV_LAND`` is
+        ``land``, ``NAV_TAKEOFF`` is ``takeoff``, ``DO_ORBIT`` is ``orbit``,
+        ``DO_REPOSITION`` and ``DO_CHANGE_ALTITUDE`` are ``hold``). By default
+        the feature may not change modes. Atlas's own Offboard switch
+        (``switch_to_offboard``) needs no entry. Any other mode, requested by
+        the feature or entered by PX4 without a failsafe, makes Atlas take over
+        and fails the phase.
+
+        The feature publishes to PX4 directly. While the phase runs, the
+        feature guard accepts its mode, takeoff, landing, reposition, orbit,
+        speed and setpoint traffic that stays inside ``region`` (by default
+        the whole room: the saved fence minus the 0.3 m tolerance, from the
+        floor to the ceiling) and the speed limits. For apps that wait for the
+        pilot, Atlas switches PX4 to Offboard once the feature's stream is
+        primed (``switch_to_offboard``).
 
         The phase ends successfully when the feature publishes ``done``
         (Atlas takes back control in ``return_mode``) or ``land_request``
@@ -2110,8 +2250,9 @@ class FlightSession:
         and PX4 disarms, when ``duration_seconds`` of PX4 time pass, or when
         ``until(position, status)`` is true. ``on_sample`` gets every fresh
         local position. A refused message, a limit, a stream loss, a PX4
-        failsafe or the timeout ends it with an error after Atlas takes over.
-        The result's ``ended_by`` says how it ended.
+        failsafe or the timeout ends it with an error: Atlas has the feature
+        supervisor kill the feature, holds the drone, and no later phase can
+        run in this session. The result's ``ended_by`` says how it ended.
         """
 
         guard = self._guard
@@ -2125,6 +2266,7 @@ class FlightSession:
             not math.isfinite(start_timeout_seconds) or start_timeout_seconds <= 0
         ):
             raise ValueError("start_timeout_seconds must be positive and finite")
+        allowed = allowed_feature_modes(allowed_modes)
         region = region or FeatureRegion()
         if issues := region.issues(
             ceiling_m=self._ceiling(), fence=self.fence, tolerance_m=self.policy.fence_tolerance_m,
@@ -2151,7 +2293,12 @@ class FlightSession:
                 raise RuntimeError(f"Feature phase cannot start here: {outside}")
         self._wait_motion_ready(deadline)
         counts_before = dict(guard.counts)
-        phase = guard.begin_phase(region)
+        start_status = self._sample("status", 15)
+        start_mode = None if start_status is None else NAV_STATE_MODES.get(int(start_status.nav_state))
+        # PX4 may stay in the mode it started in, enter Offboard when Atlas
+        # switches for the feature, and enter what the phase allows.
+        permitted = permitted_px4_modes(allowed) | {start_mode} | ({"offboard"} if switch_to_offboard else set())
+        phase = guard.begin_phase(region, allowed)
         self._phase = phase
         atlas_mode = self._mode
         # Atlas stops flying: neutral sticks. Position and Hold keep the drone in place.
@@ -2159,7 +2306,9 @@ class FlightSession:
         self._target = None
         self._override = None
         self._offboard_enabled = False
-        stats: dict[str, Any] = {"return_mode": return_mode, "region": region.as_mapping()}
+        stats: dict[str, Any] = {
+            "return_mode": return_mode, "region": region.as_mapping(), "allowed_modes": sorted(allowed),
+        }
         ended_by: str | None = None
         airborne_seen = landed_at_start is False
         offboard_requested = False
@@ -2189,6 +2338,12 @@ class FlightSession:
                 if status is not None and status.failsafe:
                     # Never fight PX4: stop following the feature and report PX4's reason.
                     raise RuntimeError(f"PX4 entered a failsafe during the feature phase; {self._state()}")
+                if status is not None and (mode := NAV_STATE_MODES.get(int(status.nav_state))) not in permitted:
+                    raise RuntimeError(
+                        f"PX4 entered {mode or f'nav_state {int(status.nav_state)}'} during the feature phase, "
+                        f"which it does not allow (allowed_modes: {', '.join(sorted(allowed)) or 'none'}); "
+                        f"{self._state()}"
+                    )
                 if not self.manual_ready():
                     raise self._joystick_error(RuntimeError("Atlas joystick input is no longer selected"))
                 armed = bool(control.flag_armed)
@@ -2259,7 +2414,13 @@ class FlightSession:
                     and now - phase.started_at > start_timeout_seconds
                 ):
                     raise self._priming_error(phase, now)
-                if stream_timeout is not None and control.flag_control_offboard_enabled and landed is not True:
+                if (
+                    stream_timeout is not None and control.flag_control_offboard_enabled and landed is not True
+                    # A gap that PX4's own telemetry shares is the Wi-Fi link, not the feature:
+                    # PX4's Offboard-loss failsafe, the stale-position check above and the
+                    # supervisor's watchdog cover a link that stays down.
+                    and self._px4_link_fresh(stream_timeout / 2)
+                ):
                     last_mode = phase.offboard.last_at
                     if last_mode is None or now - last_mode > stream_timeout:
                         raise RuntimeError("The feature stopped streaming OffboardControlMode.")
@@ -2275,13 +2436,13 @@ class FlightSession:
                 self._mode = None
                 self._target = None
             elif ended_by == "land_request":
-                self.take_over_feature("The feature requested landing")
+                self.take_over_feature("The feature requested landing", stop_feature=False)
                 stats["landing"] = self.land(timeout_seconds=max(0.001, deadline - time.monotonic()))
             elif self._is_landed() is True:
                 self._mode = None
                 self._target = None
             else:
-                # The guard keeps forwarding until PX4 confirms the return mode.
+                # The guard keeps judging the feature until PX4 confirms the return mode.
                 self.set_mode(return_mode, timeout_seconds=max(0.001, deadline - time.monotonic()))
             stats["return_seconds"] = time.monotonic() - returning
         except BaseException as exc:
@@ -2292,6 +2453,7 @@ class FlightSession:
             self._phase = None
             after = dict(guard.counts)
             changes = {key: after[key] - counts_before.get(key, 0) for key in after if after[key] != counts_before.get(key, 0)}
+            totals = count_totals(changes)
             stats.update(
                 feature_seconds=feature_seconds,
                 samples=samples,
@@ -2307,24 +2469,25 @@ class FlightSession:
                 maximum_up_m=max(heights, default=None),
                 maximum_horizontal_speed_mps=maxima["horizontal_speed"],
                 maximum_vertical_speed_mps=maxima["vertical_speed"],
-                forwarded_messages=sum(v for k, v in changes.items() if k.startswith("forwarded:")),
-                refused_messages=sum(v for k, v in changes.items() if k.startswith("refused:")),
-                dropped_messages=sum(v for k, v in changes.items() if k.startswith("dropped:")),
+                allowed_messages=totals["allowed"],
+                refused_messages=totals["refused"],
+                idle_messages=totals["idle"],
                 messages_by_topic=changes,
+                feature_stopped=guard.stopped,
             )
         return stats
 
     def _priming_error(self, phase: FeaturePhaseState, now: float) -> TimeoutError:
-        recent = [stamp for stamp in list(phase.offboard.times) if stamp >= phase.started_at]
+        recent = list(phase.offboard.times)
         span = recent[-1] - recent[0] if len(recent) > 1 else 0.0
         waited = now - phase.started_at
-        publishers = len(self.node.get_publishers_info_by_topic("/atlas/feature/offboard_control_mode"))
+        topic = self._topic("/fmu/in/offboard_control_mode", self.types["offboard"])
+        publishers = len(self.node.get_publishers_info_by_topic(topic)) - (self._offboard_publisher is not None)
         error = TimeoutError(
             f"Within {waited:.0f} s the feature neither streamed OffboardControlMode for "
             f"{FEATURE_PRIMING_SECONDS:g} s ({len(recent)} messages over {span:.1f} s, "
-            f"{publishers} publisher(s) on /atlas/feature/offboard_control_mode) nor sent a flight command. "
-            "Check the feature's own readiness conditions in its log and that Athena started it "
-            f"through its feature_application wrapper, which remaps /fmu/in/* to /atlas/feature/*; {self._state()}"
+            f"{publishers} other publisher(s) on {topic}) nor sent a flight command. "
+            f"Check the feature's own readiness conditions in its log; {self._state()}"
         )
         error.diagnostic_snapshot = {
             "offboard_priming": {

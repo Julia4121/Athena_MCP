@@ -20,5 +20,6 @@ setup(
         "contact_monitor = sim_bringup.contact_monitor:main",
         "vicon_relay = sim_bringup.vicon_relay:main",
         "flight_report = sim_bringup.flight_report:main",
+        "feature_supervisor = sim_bringup.feature_supervisor:main",
     ]},
 )
