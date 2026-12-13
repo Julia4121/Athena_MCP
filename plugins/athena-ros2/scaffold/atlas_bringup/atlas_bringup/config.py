@@ -45,8 +45,9 @@ PX4_STALE_SECONDS = 3.0
 # and control telemetry continue. New asserted flags still fail immediately.
 PX4_FAILSAFE_STALE_SECONDS = 10.0
 # PX4's COM_ARM_BAT_MIN (0.35), set by the AAA launcher and read back before
-# flight. PX4 refuses to arm below it; Atlas uses the value only to explain
-# that refusal to the operator as a battery change.
+# flight. PX4 refuses to arm below it; Atlas uses the value only to tell the
+# operator: a dashboard warning before approval, then a battery-change prompt
+# once PX4 has refused.
 PX4_ARM_BATTERY_MIN_PERCENT = 35.0
 BATTERY_STALE_SECONDS = 5.0
 TOUCHDOWN_SAMPLE_MAX_AGE_SECONDS = 1.5

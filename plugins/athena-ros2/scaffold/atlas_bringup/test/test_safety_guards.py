@@ -122,6 +122,7 @@ def test_dashboard_exposes_independent_readouts():
     state.update_rc_signal(False)
     snapshot = state.snapshot()
     assert snapshot["battery"]["percent"] == 60
+    assert snapshot["battery"]["arm_min_percent"] == 35
     assert snapshot["speed"]["mps"] == 0.5
     assert snapshot["rc_signal"]["lost"] is False
 

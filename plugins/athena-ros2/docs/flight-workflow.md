@@ -91,7 +91,7 @@ The final report should name the feature and platform SHAs, the simulation resul
 
 ## Atlas safety checks
 
-Atlas starts its neutral joystick stream before requesting approval and verifies that PX4 selects it. PX4 enforces the battery rules the AAA launcher sets: it refuses to arm below 35% (`COM_ARM_BAT_MIN`, re-arms included) and lands at 15%. When PX4 refuses to arm below 35% while landed and disarmed, the flight pauses. Atlas shows the battery percentage but has no threshold of its own. After the operator confirms the battery change and PX4 disarm is verified, Athena repeats AAA preparation with the same fence and asks for a fresh flight approval.
+Atlas starts its neutral joystick stream before requesting approval and verifies that PX4 selects it. PX4 enforces the battery rules the AAA launcher sets: it refuses to arm below 35% (`COM_ARM_BAT_MIN`, re-arms included) and lands at 15%. When PX4 refuses to arm below 35% while landed and disarmed, the flight pauses. The Atlas dashboard marks a fresh reading below 35% and warns in the confirmation panel, but PX4 still makes the arming decision. After the operator confirms the battery change and PX4 disarm is verified, Athena repeats AAA preparation with the same fence and asks for a fresh flight approval.
 
 If PX4 reports failed pre-arm checks, Atlas keeps confirmation blocked until it receives a passing status. Check PX4 Messages in QGroundControl for the cause. If arming times out, the run result records whether Atlas observed a PX4 command acknowledgement, its result code when available, and the last pre-arm flag.
 

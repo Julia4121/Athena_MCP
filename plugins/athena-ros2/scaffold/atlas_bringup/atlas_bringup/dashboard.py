@@ -17,6 +17,8 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from .config import PX4_ARM_BATTERY_MIN_PERCENT
+
 SNAPSHOT_PATH = "/v1/atlas/snapshot"
 STREAM_PATH = "/v1/atlas/stream"
 CONFIRM_PATH = "/v1/atlas/scenario-confirmation"
@@ -122,11 +124,19 @@ class DashboardState:
     def update_battery(
         self, remaining: float, connected: bool, timestamp: str | None = None
     ) -> None:
-        """Keep battery data independent of Vicon pose availability."""
+        """Keep battery data independent of Vicon pose availability.
+
+        The arming minimum lets the dashboard warn before approval; PX4 still
+        makes the arming decision.
+        """
 
         fraction = _finite_number(remaining)
         battery = (
-            {"percent": fraction * 100, "timestamp": timestamp or utc_timestamp()}
+            {
+                "percent": fraction * 100,
+                "arm_min_percent": PX4_ARM_BATTERY_MIN_PERCENT,
+                "timestamp": timestamp or utc_timestamp(),
+            }
             if connected and fraction is not None and 0 <= fraction <= 1
             else None
         )
