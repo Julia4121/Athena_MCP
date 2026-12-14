@@ -128,6 +128,15 @@ def test_without_atlas_the_feature_is_killed_as_soon_as_px4_arms(tmp_path):
     assert supervisor.killed == ARMED_REASON
 
 
+@pytest.mark.parametrize("armed", [False, True])
+def test_bench_ready_file_requires_a_disarmed_status(tmp_path, armed):
+    ready = tmp_path / "ready.flag"
+    supervisor = Supervisor(["unused"], arm_watch=ARM_WATCH_ALWAYS, ready_file=ready)
+    assert not ready.exists()
+    supervisor.vehicle_status(armed=armed)
+    assert ready.is_file() is not armed
+
+
 def test_without_px4_status_the_arming_watch_is_blind_so_the_feature_is_killed(tmp_path):
     supervisor, grandchild = _start_family(tmp_path, arm_watch=ARM_WATCH_ALWAYS)
     supervisor.check_status(supervisor.started_at + STATUS_TIMEOUT_SECONDS / 2)
@@ -148,6 +157,20 @@ def test_in_a_flight_arming_is_watched_only_while_atlas_is_detached(tmp_path):
     supervisor.vehicle_status(armed=True)  # Still armed after Atlas left: nothing can take over.
     assert supervisor.process.wait(5) == -signal.SIGKILL and _wait_dead(grandchild)
     assert supervisor.killed == ARMED_REASON
+
+
+def test_the_bench_watch_requires_continuous_px4_status(tmp_path):
+    supervisor, grandchild = _start_family(tmp_path, arm_watch=ARM_WATCH_ALWAYS)
+    try:
+        supervisor.vehicle_status(armed=False)
+        last_status = time.monotonic()
+        supervisor.check_status(last_status + STATUS_TIMEOUT_SECONDS / 2)
+        assert supervisor.process.poll() is None
+        supervisor.check_status(last_status + STATUS_TIMEOUT_SECONDS + 1)
+        assert supervisor.process.wait(5) == -signal.SIGKILL and _wait_dead(grandchild)
+        assert "vehicle_status stopped" in supervisor.killed
+    finally:
+        supervisor.kill("test cleanup")
 
 
 def test_in_a_flight_an_arm_before_atlas_attaches_kills_the_feature(tmp_path):

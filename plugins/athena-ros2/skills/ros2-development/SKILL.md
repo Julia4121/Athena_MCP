@@ -5,6 +5,8 @@ description: Develop or review ROS 2 nodes, packages, interfaces, launches, conf
 
 # ROS 2 development
 
+Carry forward the task's `evaluation_id`. Mark `phase_started` for `ros_coding` before the first implementation action and `phase_finished` after coding and package validation, using the same interval ID. Give each repair a new coding interval. If starting directly with development, begin an evaluation and mark planning skipped. For coding-only tasks, mark simulation and AAA skipped, then close the evaluation with the observed outcome.
+
 Pass the host folder Codex launched in as `project_dir` to Athena tools. The workspace mounts at `/home/ws`.
 
 Inspect relevant source, metadata, launches, and ROS setup. Preserve agreed interfaces and package conventions. Check timestamps, frames, units, and QoS at changed connections. Keep `package.xml`, build files, and install rules aligned. [ROS 2 design guidance](references/henki-best-practices.md)

@@ -140,7 +140,7 @@ def test_runner_can_use_test_owned_or_separate_application(
     monkeypatch.setattr(runner, "_read_status", lambda *_args: {"phase": "ready"})
     monkeypatch.setattr(runner, "_cleanup_bringup_children", lambda *_args: {})
     monkeypatch.setattr(runner, "list_topics_with_status", lambda *_args: ["/fmu/out/vehicle_status"])
-    monkeypatch.setattr(runner, "contact_topics", lambda *_args: [])
+    monkeypatch.setattr(runner, "contact_topics", lambda *_args: ["/drone/contact"])
     monkeypatch.setattr(runner, "select_topics", lambda *_args: (["/fmu/out/vehicle_status"], []))
     monkeypatch.setattr(runner, "wait_for_recording", lambda *_args: True)
     monkeypatch.setattr(runner, "stop_group", lambda *_args, **_kwargs: 0)
@@ -159,8 +159,11 @@ def test_runner_can_use_test_owned_or_separate_application(
     monkeypatch.setattr(runner, "_validate_application_launch", validate_application)
 
     commands: list[list[str]] = []
+    real_run = subprocess.run
 
-    def run_command(command, **_kwargs):
+    def run_command(command, **kwargs):
+        if command[0] == "git":
+            return real_run(command, **kwargs)
         application_build = "--packages-up-to" in command
         assert source_env.call_count == (2 if separate_application and not application_build else 1)
         commands.append(command)
@@ -183,7 +186,11 @@ def test_runner_can_use_test_owned_or_separate_application(
             bag = Path(command[command.index("-o") + 1])
             bag.mkdir()
             (bag / "metadata.yaml").write_text("ok", encoding="utf-8")
-        return Process((1 if not separate_application else 0) if command[0] == "python3" else None), io.BytesIO()
+        if command[:4] == ["ros2", "run", "sim_bringup", "contact_monitor"]:
+            Path(command[command.index("--ready-file") + 1]).touch()
+            Path(command[command.index("--output") + 1]).touch()
+            Path(command[command.index("--complete-file") + 1]).touch()
+        return Process((1 if not separate_application else 0) if command[:2] == ["python3", "mission.py"] else None), io.BytesIO()
 
     monkeypatch.setattr(runner.subprocess, "run", run_command)
     monkeypatch.setattr(runner, "_start", start)
@@ -203,6 +210,7 @@ def test_runner_can_use_test_owned_or_separate_application(
     )
 
     assert result["test_exit_code"] == (0 if separate_application else 1)
+    assert result["px4_msgs_ready"] is True
     if not separate_application:
         assert result["failure_summary"]["reason"] == "Test exited 1"
     else:
@@ -322,6 +330,9 @@ def test_aaa_replay_rejects_px4_parameters_that_change_the_vicon_estimator(monke
 
     with pytest.raises(ValueError, match="must not change EKF2_GPS_CTRL"):
         check({"EKF2_GPS_CTRL": 7, "MPC_XY_VEL_MAX": 1.0})
+    with pytest.raises(ValueError, match="must not change COM_RC_IN_MODE"):
+        check({"COM_RC_IN_MODE": 4})
     # Restating the AAA value, tuning other parameters, or a non-AAA run are all allowed.
     assert check({"EKF2_EV_CTRL": 15, "MPC_XY_VEL_MAX": 1.0})["EKF2_GPS_CTRL"] == 0
+    assert check({})["COM_RC_IN_MODE"] == 1
     assert check({"EKF2_GPS_CTRL": 7}, aaa=False)["EKF2_GPS_CTRL"] == 7

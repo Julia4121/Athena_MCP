@@ -148,6 +148,30 @@ def _add_include(world: ET.Element, name: str, uri: str, pose: tuple[float, ...]
     _pose(include, pose)
 
 
+def _preserve_local_uris(world: ET.Element, workspace: Path, source: Path) -> None:
+    """Keep source-local resources resolvable when the world changes directories."""
+
+    environment = os.environ.copy()
+    gazebo_model_paths(environment, workspace, source)
+    roots = [Path(root) for root in environment["SDF_PATH"].split(os.pathsep)]
+    for uri in world.iter("uri"):
+        text = (uri.text or "").strip()
+        if text.startswith("model://"):
+            name = Path(text.removeprefix("model://"))
+            for root in roots:
+                candidate = root / name
+                if candidate.exists():
+                    if root == source:
+                        uri.text = str(candidate.resolve())
+                    break
+        else:
+            relative = text.removeprefix("file://")
+            if relative and "://" not in relative and not Path(relative).is_absolute():
+                candidate = source / relative
+                if candidate.exists():
+                    uri.text = str(candidate.resolve())
+
+
 def _add_object(world: ET.Element, item: WorldObject, name: str, floor_z: float, ceiling_z: float) -> float:
     if item.type != "pillar":
         _add_include(
@@ -231,6 +255,8 @@ def build_world_file(
     if len(worlds) != 1 or not (world_name := worlds[0].get("name")):
         raise ValueError("base_world_sdf must contain one named world.")
     world = worlds[0]
+    if output.parent != base.parent:
+        _preserve_local_uris(world, workspace, base.parent)
     result_objects = _place_room_objects(world, objects) if objects else []
     names = {child.get("name") for child in world if child.tag != "plugin"}
     names.update(include.findtext("name") for include in world.findall("include"))

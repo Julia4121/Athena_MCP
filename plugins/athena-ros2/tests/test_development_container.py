@@ -1,13 +1,17 @@
 """Exercise desktop discovery and the idle timer without starting Docker."""
 
 import socket
+from os import path
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 import development_container as development
+from workspace import CONTAINER_WORKSPACE, PX4_MSGS_TREES, git
 
 
 def test_background_process_gets_display_from_desktop_session(monkeypatch, tmp_path):
@@ -106,3 +110,107 @@ def test_an_aaa_replay_stages_the_vicon_bridge(monkeypatch, tmp_path):
     runtime.call("run_simulation_test", {"aaa_scenario_id": "hover"})
     assert [recorded.args[2] for recorded in stage.call_args_list] == ["px4", "vicon"]
     runtime.close()
+
+
+@pytest.mark.parametrize("px4_ready", [True, False])
+def test_first_simulation_saves_a_verified_px4_msgs_build(monkeypatch, tmp_path, px4_ready):
+    workspace = tmp_path / "workspace"
+    cache = tmp_path / "px4-cache"
+    runtime = development.DevelopmentContainer(workspace=workspace)
+    monkeypatch.setattr(runtime, "_px4_msgs_cache", lambda: cache)
+    monkeypatch.setattr(runtime, "_start", Mock())
+    monkeypatch.setattr(development, "stage_dependencies", Mock())
+
+    def simulate(*_args):
+        for tree in PX4_MSGS_TREES:
+            (workspace / tree).mkdir(parents=True, exist_ok=True)
+        package = workspace / "install/px4_msgs/share/px4_msgs/package.xml"
+        package.parent.mkdir(parents=True)
+        package.write_text("<package><name>px4_msgs</name></package>")
+        # A later scenario failure can still leave a verified build to cache.
+        return {"px4_msgs_ready": px4_ready, "test_exit_code": 1}
+
+    monkeypatch.setattr(runtime, "_call_worker", simulate)
+    try:
+        runtime.call("run_simulation_test", {})
+    finally:
+        runtime.close()
+    assert cache.is_dir() is px4_ready
+
+
+@pytest.mark.parametrize("relative_pointer", [True, False])
+def test_nested_worktree_mounts_include_its_index_and_shared_refs(tmp_path, relative_pointer):
+    primary = tmp_path / "primary"
+    primary.mkdir()
+    git(primary, "init", "--quiet")
+    git(primary, "-c", "user.name=Athena Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "Fixture")
+    workspace = tmp_path / "workspace"
+    feature = workspace / "src/feature"
+    feature.parent.mkdir(parents=True)
+    git(primary, "worktree", "add", "--quiet", "--detach", str(feature))
+    git_dir = Path(git(feature, "rev-parse", "--absolute-git-dir"))
+    common_dir = primary / ".git"
+    git_target, common_target = git_dir, common_dir
+    if relative_pointer:
+        relative = path.relpath(git_dir, feature)
+        (feature / ".git").write_text(f"gitdir: {relative}\n")
+        git_target = Path(path.normpath(CONTAINER_WORKSPACE / "src/feature" / relative))
+        common_target = git_target.parent.parent
+    runtime = development.DevelopmentContainer(workspace=workspace)
+    assert runtime._source_mounts("/home/ws/src/feature") == {(git_dir, git_target), (common_dir, common_target)}
+    assert runtime._source_mounts(None) == set()
+
+
+def test_container_waits_to_add_worktree_mounts_until_active_tools_finish(monkeypatch, tmp_path):
+    platform = tmp_path / "platform"
+    shell = platform / "containers/development/dev_shell.sh"
+    shell.parent.mkdir(parents=True)
+    shell.touch()
+    runtime = development.DevelopmentContainer(platform=platform, workspace=tmp_path / "workspace")
+    git_dir = tmp_path / ".git-common"
+    first = Mock(poll=Mock(return_value=None))
+    second = Mock(poll=Mock(return_value=None))
+    launch = Mock(side_effect=[first, second])
+    monkeypatch.setattr(development, "subprocess", SimpleNamespace(
+        Popen=launch, PIPE=-1, DEVNULL=-3, run=Mock(return_value=SimpleNamespace(returncode=0, stdout="true\n")),
+    ))
+    monkeypatch.setattr(runtime, "_display_options", lambda: [])
+    monkeypatch.setattr(runtime, "_px4_msgs_cache", lambda: None)
+    monkeypatch.setattr(development, "stage_dependencies", Mock())
+    monkeypatch.setattr(runtime, "_source_mounts", lambda source: {(git_dir, git_dir)} if source else set())
+
+    started, waiting, release = Event(), Event(), Event()
+    wait = runtime._lock.wait
+
+    def observe_wait(*args, **kwargs):
+        waiting.set()
+        return wait(*args, **kwargs)
+
+    def worker(tool, _arguments):
+        if tool == "dev_exec":
+            started.set()
+            assert release.wait(5)
+        return {"tool": tool}
+
+    monkeypatch.setattr(runtime._lock, "wait", observe_wait)
+    monkeypatch.setattr(runtime, "_call_worker", worker)
+    try:
+        with ThreadPoolExecutor() as executor:
+            active = executor.submit(runtime.call, "dev_exec", {})
+            try:
+                assert started.wait(5)
+                replay = executor.submit(runtime.call, "run_simulation_test", {"source_repository_path": "/home/ws/src/feature"})
+                assert waiting.wait(5)
+                first.stdin.close.assert_not_called()
+                assert launch.call_count == 1
+            finally:
+                release.set()
+            assert active.result(timeout=5) == {"tool": "dev_exec"}
+            assert replay.result(timeout=5) == {"tool": "run_simulation_test"}
+        first.stdin.close.assert_called_once()
+        assert launch.call_count == 2
+        assert f"{git_dir}:{git_dir}:ro" in launch.call_args.args[0]
+        runtime.call("run_simulation_test", {"source_repository_path": "/home/ws/src/feature"})
+        assert launch.call_count == 2
+    finally:
+        runtime.close()

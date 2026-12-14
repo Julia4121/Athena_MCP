@@ -13,6 +13,7 @@ import uuid
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
+from typing import Literal
 
 from anyio import to_thread
 from mcp.server import MCPServer
@@ -23,8 +24,9 @@ from pydantic_core import to_jsonable_python
 from aaa_workflow import current_preparation, hardware_lease
 from atlas_stage import atlas_build_args
 from development_container import DevelopmentContainer
+from evaluation_log import PHASES, EvaluationLog, measured
 from processes import stop_group, tail
-from runs import finalize
+from runs import finalize, simulation_passed
 from simulation import config
 from simulation.runner import (
     BUNDLED_SCAFFOLD,
@@ -34,7 +36,12 @@ from simulation.runner import (
     run_test,
 )
 from simulation.world import ModelInclude, WorldObject, build_world_file
-from workspace import CONTAINER_WORKSPACE, colcon_sources, resolve_workspace
+from workspace import (
+    CONTAINER_WORKSPACE,
+    colcon_sources,
+    resolve_workspace,
+    workspace_lock,
+)
 
 mcp = MCPServer("athena-ros2")
 runtimes: dict[Path, DevelopmentContainer] = {}
@@ -65,6 +72,28 @@ def development_tool(function):
     async def run_tool(*args, **kwargs):
         arguments = signature.bind(*args, **kwargs).arguments
         workspace = resolve_workspace(arguments.pop("project_dir", None))
+        if function.__name__ != "run_simulation_test":
+            return await invoke(workspace, arguments)
+        supplied = EvaluationLog.existing(workspace, arguments.get("evaluation_id"))
+        evaluation = supplied or EvaluationLog.start(workspace, "athena_simulation")
+        arguments["evaluation_id"] = evaluation.id
+        if supplied is None:
+            for phase in ("planning", "ros_coding", "aaa"):
+                evaluation.mark("phase_skipped", interval_id=f"skipped:{phase}", phase=phase, outcome="skipped")
+        operation: dict = {}
+        try:
+            with measured(evaluation, "simulation", operation="simulation_tool") as operation:
+                result = await invoke(workspace, arguments)
+                if isinstance(result, dict):
+                    operation["outcome"] = (
+                        "timeout" if result.get("timed_out") else "passed" if simulation_passed(result) else "failed"
+                    )
+                return result
+        finally:
+            if supplied is None:
+                evaluation.finish(operation.get("outcome", "inconclusive"))
+
+    async def invoke(workspace: Path, arguments: dict):
         if local_runtime():
             # No development container or px4_msgs staging: the caller's image
             # provides the ROS underlay and mounts the workspace at /home/ws.
@@ -72,6 +101,11 @@ def development_tool(function):
                 raise ValueError(f"ATHENA_LOCAL_RUNTIME needs the workspace at {CONTAINER_WORKSPACE}; got {workspace}.")
             worker = WORKER_TOOLS[function.__name__]
             arguments = to_jsonable_python(arguments)
+            if function.__name__ in {"run_simulation_test", "build_packages"}:
+                def run_locked():
+                    with workspace_lock(workspace):
+                        return worker(**arguments)
+                return await to_thread.run_sync(run_locked)
             return await to_thread.run_sync(lambda: worker(**arguments))
         if workspace not in runtimes:
             runtimes[workspace] = DevelopmentContainer(workspace=workspace)
@@ -215,6 +249,7 @@ def run_simulation_test(
     headed: bool = False,
     project_dir: str | None = None,
     aaa_scenario_id: str | None = None,
+    evaluation_id: str | None = None,
 ) -> dict[str, object]:
     """Start Gazebo, PX4 SITL, and a rosbag, run test_argv, and return the observed evidence.
 
@@ -230,6 +265,7 @@ def run_simulation_test(
 
     test_kind: "flight" must take off, touch down, and disarm, with no
     unplanned failsafe and no contact other than landing gear on the floor.
+    It requires complete recording from the drone's contact sensors.
     "failsafe" tests a planned PX4 response. "diagnostic" is ground-only.
 
     Set headed=True when the user wants to watch the run in a Gazebo window.
@@ -258,7 +294,51 @@ def run_simulation_test(
         test_kind=test_kind,
         headed=headed,
         aaa_scenario_id=aaa_scenario_id,
+        evaluation_id=evaluation_id,
     )
+
+
+@mcp.tool()
+def evaluation_marker(
+    event: Literal[
+        "begin", "finish", "phase_started", "phase_finished", "phase_skipped", "wait_started", "wait_finished",
+    ],
+    project_dir: str | None = None,
+    evaluation_id: str | None = None,
+    phase: Literal["planning", "ros_coding", "simulation", "aaa"] | None = None,
+    interval_id: str | None = None,
+    wait: str | None = None,
+    outcome: Literal["passed", "failed", "blocked", "cancelled", "timeout", "skipped", "inconclusive", "complete"] | None = None,
+) -> dict[str, object]:
+    """Record Athena workflow boundaries in the workspace evaluation log.
+
+    Begin once and carry the evaluation ID through development and testing. For each
+    phase or operator prompt, use a fresh interval ID and repeat it when finishing
+    that interval. Supply the outcome when closing an interval or the evaluation.
+    """
+    workspace = resolve_workspace(project_dir)
+    if event == "begin":
+        log = EvaluationLog.start(workspace, "athena")
+        return {"evaluation_id": log.id, "recorded": EvaluationLog.existing(workspace, log.id) is not None}
+    log = EvaluationLog.existing(workspace, evaluation_id)
+    if log is None:
+        return {"recorded": False, "diagnostic": "Evaluation log is unavailable"}
+    if event == "finish":
+        if outcome is None:
+            raise ToolError("An outcome is required to finish an evaluation")
+        return {"recorded": log.finish(outcome), "evaluation_log": log.relative_path}
+    if phase not in PHASES or (event != "phase_skipped" and not interval_id):
+        raise ToolError("A phase and interval ID are required")
+    if event.startswith("wait_") and not wait:
+        raise ToolError("A wait reason is required")
+    if event.endswith("_finished") and outcome is None:
+        raise ToolError("An outcome is required to finish an interval")
+    fields: dict[str, object] = {"phase": phase}
+    if wait:
+        fields["wait"] = wait
+    if outcome:
+        fields["outcome"] = outcome
+    return {"recorded": log.mark(event, interval_id=interval_id, **fields)}
 
 
 @mcp.tool()
@@ -271,7 +351,7 @@ async def finalize_runs(project_dir: str | None = None) -> dict[str, object]:
     passing simulation run. It also keeps the current AAA preparation, with
     its deploy and newest successful check, so run_aaa_test can still fly it.
     Every other run and job, and command logs older
-    than an hour, are packed into agent/athena/archive/<time>.tar.gz with the
+    than an hour, are packed into a unique archive under agent/athena/archive with the
     index as it was, then removed from the workspace. INDEX.md is rewritten.
     Returns the kept folders with the reason for each, the archived folders,
     and the archive path. Refuses while an AAA job or a recent simulation run

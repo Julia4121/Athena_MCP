@@ -80,6 +80,7 @@ class PreflightMonitor:
     _landed_interval: tuple[float, float] | None = None
     landed: Any | None = None
     landed_at: float = 0.0
+    airborne_seen_at: float = 0.0
     local: Any | None = None
     local_at: float = 0.0
     estimator: Any | None = None
@@ -148,6 +149,8 @@ class PreflightMonitor:
         else:
             self._landed_interval = (interval[0], now)
         self.landed, self.landed_at = message, now
+        if not message.landed and timestamp > previous_timestamp:
+            self.airborne_seen_at = now
 
     def stable_touchdown(self, now: float, dwell_seconds: float) -> bool:
         interval = self._landed_interval

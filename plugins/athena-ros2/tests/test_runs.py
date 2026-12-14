@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 
 import aaa_workflow as aaa
+import runs as run_history
 from runs import finalize, folder_name, write_index
 from simulation import runner
 
@@ -252,3 +253,76 @@ def test_finalize_keeps_the_current_preparation_so_it_can_still_fly(tmp_path: Pa
     assert not failed_check.exists()
     with patch.object(aaa, "_aaa_runtime_directory", return_value=preparation.parent):
         assert aaa.current_preparation() == preparation
+
+
+def test_finalize_uses_the_flight_verdict_and_exact_start_time(tmp_path: Path) -> None:
+    root = tmp_path / "agent/athena/simulation"
+    started = datetime(2026, 12, 9, 12, 0).timestamp()
+    older = root / "2026-12-09_1200_sim_hover_ffffffff"
+    passing = root / "2026-12-09_1200_sim_hover_00000001"
+    failed = root / "2026-12-09_1200_sim_hover_00000002"
+    for seconds, run in enumerate((older, passing, failed)):
+        result = {"test_exit_code": 0, "started_at": started + seconds, "inputs": {"test_kind": "flight"}}
+        if run == failed:
+            result["diagnostics"] = ["Flight ended without verified touchdown and disarm."]
+        _write(run / "result.json", result)
+
+    assert "test failed: Flight ended without verified touchdown and disarm." in write_index(tmp_path).read_text()
+    finalize(tmp_path)
+    assert passing.is_dir()
+    assert not older.exists() and not failed.exists()
+
+
+def test_finalize_holds_both_locks_during_archive_creation(tmp_path: Path, monkeypatch) -> None:
+    folder = tmp_path / "agent/athena/simulation/2026-12-09_1200_sim_hover_11111111"
+    _write(folder / "result.json", {"test_exit_code": 1})
+    lease_path = tmp_path / "hardware.lock"
+    workspace_lock_path = tmp_path / "agent/athena/workspace.lock"
+    open_archive = tarfile.open
+
+    def check_locks(*args, **kwargs):
+        for path in (lease_path, workspace_lock_path):
+            with path.open("a") as contender, pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return open_archive(*args, **kwargs)
+
+    monkeypatch.setattr(run_history.tarfile, "open", check_locks)
+    assert finalize(tmp_path, hardware_lease=lease_path)["archive"]
+
+
+def test_finalize_never_overwrites_an_archive_created_in_the_same_second(tmp_path: Path, monkeypatch) -> None:
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 9, 16, 0, tzinfo=tz)
+
+    monkeypatch.setattr(run_history, "datetime", FixedDateTime)
+    root = tmp_path / "agent/athena/simulation"
+    archives = []
+    for suffix in ("11111111", "22222222"):
+        folder = root / f"2026-12-09_1200_sim_hover_{suffix}"
+        _write(folder / "result.json", {"test_exit_code": 1})
+        archives.append(Path(finalize(tmp_path)["archive"]))
+    assert archives[0] != archives[1]
+    for archive, suffix in zip(archives, ("11111111", "22222222"), strict=True):
+        with tarfile.open(archive) as bundle:
+            assert any(f"{suffix}/result.json" in path for path in bundle.getnames())
+
+
+def test_job_status_preserves_a_result_written_as_the_worker_exits(tmp_path: Path) -> None:
+    path = tmp_path / "status.json"
+    (tmp_path / run_history.JOB_WORKER_LOCK).touch()
+    completed = {"state": "succeeded", "result": {"ok": True}}
+    _write(path, completed)
+    assert run_history.observed_job_status(path, {"state": "running"}) == completed
+
+
+def test_a_job_whose_worker_never_started_is_reported_failed(tmp_path: Path) -> None:
+    path = tmp_path / "status.json"
+    queued = {"state": "queued"}
+    _write(path, queued)
+    _write(tmp_path / "request.json", {"started_at": time.time()})
+    assert run_history.observed_job_status(path, queued) == queued
+    _write(tmp_path / "request.json", {"started_at": time.time() - run_history.ABANDONED_QUEUE.total_seconds() - 1})
+    observed = run_history.observed_job_status(path, queued)
+    assert observed["state"] == "failed" and observed["phase"] == "worker_not_started"

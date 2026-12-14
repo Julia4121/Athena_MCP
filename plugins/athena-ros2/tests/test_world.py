@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -126,6 +127,24 @@ class BuildWorldTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Gazebo rejected"):
             build_world_file(self.workspace, str(self.base), str(self.output), model_includes=[broken])
         self.assertEqual(self.output.read_bytes(), valid_output)
+
+    def test_copy_keeps_world_local_model_resolvable_from_another_directory(self) -> None:
+        model = self.base.parent / "local fixture"
+        model.mkdir()
+        (model / "model.config").write_text('<model><name>Fixture</name><sdf version="1.9">model.sdf</sdf></model>')
+        (model / "model.sdf").write_text(
+            '<sdf version="1.9"><model name="fixture"><static>true</static><link name="link"/></model></sdf>'
+        )
+        self.base.write_text(
+            '<sdf version="1.9"><world name="arena"><include><uri>model://local fixture</uri></include></world></sdf>'
+        )
+        original = self.base.read_bytes()
+        build_world_file(self.workspace, str(self.base), str(self.output))
+        self.assertEqual(self.base.read_bytes(), original)
+        self.assertEqual(ET.parse(self.output).findtext("world/include/uri"), str(model))
+        validated = subprocess.run(["gz", "sdf", "-k", str(self.output)], cwd=self.output.parent,
+                                   capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(validated.returncode, 0, validated.stderr)
 
 
 if __name__ == "__main__":

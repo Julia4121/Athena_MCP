@@ -26,11 +26,14 @@ from workspace import (
     restore_px4_msgs,
     ros_packages,
     save_px4_msgs,
+    save_replay_px4_msgs,
     stage_dependencies,
     workspace_lock,
 )
 
 IDLE_SECONDS = 300
+# How long a replay that needs new Git mounts waits for running commands before it gives up.
+MOUNT_WAIT_SECONDS = 30
 IMAGE = "drone-development-jazzy:latest"
 CONTAINER_PLUGIN = "/opt/athena_ros2_plugin"
 X11_SOCKETS = Path("/tmp/.X11-unix")
@@ -62,6 +65,26 @@ def _desktop_display() -> tuple[str, str] | None:
     return display, authority or str(Path.home() / ".Xauthority")
 
 
+def _worktree_mounts(workspace: Path, checkout: Path) -> set[tuple[Path, Path]]:
+    pointer = checkout / ".git"
+    if not pointer.is_file():
+        return set()
+
+    # Resolve relative pointers at the container checkout, where Git will read them.
+    container_checkout = CONTAINER_WORKSPACE / checkout.relative_to(workspace)
+    git_dir = Path(git(checkout, "rev-parse", "--absolute-git-dir")).resolve()
+    git_target = Path(os.path.normpath(container_checkout / pointer.read_text().split(":", 1)[1].strip()))
+    mounts = {(git_dir, git_target)}
+    common_dir = Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    if common_dir != git_dir:
+        common_target = Path(os.path.normpath(git_target / (git_dir / "commondir").read_text().strip()))
+        mounts.add((common_dir, common_target))
+    return {
+        (source, target) for source, target in mounts
+        if not source.is_relative_to(workspace) or target != CONTAINER_WORKSPACE / source.relative_to(workspace)
+    }
+
+
 class DevelopmentContainer:
     def __init__(self, *, platform: Path | None = None, workspace: Path | None = None,
                  idle_seconds: float = IDLE_SECONDS) -> None:
@@ -69,11 +92,13 @@ class DevelopmentContainer:
         self.workspace = (workspace or resolve_workspace()).resolve()
         self.name = f"athena-dev-{uuid.uuid4().hex[:12]}"
         self.idle_seconds = idle_seconds
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._process: subprocess.Popen | None = None
         self._timer: threading.Timer | None = None
         self._idle_deadline: float | None = None
         self._active = 0
+        self._workers = 0
+        self._mounted_git_dirs: set[tuple[Path, Path]] = set()
         self._closed = False
         self._px4_cache: Path | bool | None = None
         self._x11_auth: tempfile.TemporaryDirectory | None = None
@@ -111,9 +136,26 @@ class DevelopmentContainer:
             self._x11_auth.cleanup()
             self._x11_auth = None
 
-    def _start(self) -> None:
-        if self._process is not None and self._process.poll() is None:
+    def _source_mounts(self, source_repository_path: str | None) -> set[tuple[Path, Path]]:
+        """Git directories a replay's linked worktree checkout needs; the workspace's own come at start."""
+
+        mounts: set[tuple[Path, Path]] = set()
+        if source_repository_path is not None:
+            source = Path(os.path.normpath(source_repository_path))
+            if source.is_relative_to(CONTAINER_WORKSPACE / "src"):
+                checkout = (self.workspace / source.relative_to(CONTAINER_WORKSPACE)).resolve()
+                if checkout.is_relative_to(self.workspace / "src"):
+                    mounts.update(_worktree_mounts(self.workspace, checkout))
+        return mounts
+
+    def _running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def _start(self, source_mounts: set[tuple[Path, Path]]) -> None:
+        if self._running() and source_mounts <= self._mounted_git_dirs:
             return
+        # Keep earlier checkouts mounted, so alternating replays do not restart the container each time.
+        git_mounts = _worktree_mounts(self.workspace, self.workspace) | self._mounted_git_dirs | source_mounts
         if self._process is not None:
             self._stop()
         if not (self.platform / "containers/development/dev_shell.sh").is_file():
@@ -129,14 +171,8 @@ class DevelopmentContainer:
             "--volume", f"{self.workspace}:{CONTAINER_WORKSPACE}:rw",
             "--volume", f"{PLUGIN_ROOT}:{CONTAINER_PLUGIN}:ro",
         ]
-        # Linked worktrees point outside their checkout for Git's index and refs.
-        if (self.workspace / ".git").is_file():
-            for directory in sorted({
-                git(self.workspace, "rev-parse", "--absolute-git-dir"),
-                git(self.workspace, "rev-parse", "--path-format=absolute", "--git-common-dir"),
-            }):
-                if not Path(directory).is_relative_to(self.workspace):
-                    command.extend(["--volume", f"{directory}:{directory}:ro"])
+        for source, target in sorted(git_mounts):
+            command.extend(["--volume", f"{source}:{target}:ro"])
         if Path("/dev/dri").is_dir():
             command.extend(["--device", "/dev/dri"])
         if (socket := os.environ.get("SSH_AUTH_SOCK")) and Path(socket).is_socket():
@@ -166,6 +202,7 @@ class DevelopmentContainer:
                     capture_output=True, text=True, timeout=5, check=False,
                 )
                 if info.returncode == 0 and info.stdout.strip() == "true":
+                    self._mounted_git_dirs = git_mounts
                     return
                 time.sleep(0.1)
             raise TimeoutError(f"Docker did not start {self.name} in time.")
@@ -175,6 +212,7 @@ class DevelopmentContainer:
 
     def _stop(self) -> None:
         process = self._process
+        self._mounted_git_dirs = set()
         if process is None:
             self._clear_display_auth()
             return
@@ -238,15 +276,39 @@ class DevelopmentContainer:
                     elif tool == "run_simulation_test" or needs_px4(self.workspace, arguments["packages"], discovered):
                         dependencies = "px4"
                 cache = self._px4_msgs_cache() if dependencies in {"px4", "vicon"} else None
+                clean_replay = tool == "run_simulation_test" and arguments.get("source_repository_path") is not None
                 if cache:
-                    self._quietly(restore_px4_msgs, cache, discovered)
+                    self._quietly(restore_px4_msgs, cache, discovered, clean_replay)
                 if dependencies:
                     stage_dependencies(self.platform, self.workspace, dependencies, discovered)
+                source_mounts = self._source_mounts(arguments.get("source_repository_path"))
                 with self._lock:
-                    self._start()
-                result = self._call_worker(tool, arguments)
-                if cache and tool == "build_packages" and result.get("exit_code") == 0:
-                    self._quietly(save_px4_msgs, cache)
+                    # Docker cannot add mounts to a running container. Let current tools finish before replacing it,
+                    # but do not hold the workspace lock for a long dev_exec.
+                    if not self._lock.wait_for(
+                        lambda: self._workers == 0 or (self._running() and source_mounts <= self._mounted_git_dirs),
+                        timeout=MOUNT_WAIT_SECONDS,
+                    ):
+                        raise RuntimeError(
+                            "Another development container command is still running, and this checkout needs the "
+                            "container restarted with its Git directories. Retry when that command ends."
+                        )
+                    self._start(source_mounts)
+                    self._workers += 1
+                try:
+                    result = self._call_worker(tool, arguments)
+                finally:
+                    with self._lock:
+                        self._workers -= 1
+                        self._lock.notify_all()
+                if cache and (
+                    (tool == "build_packages" and result.get("exit_code") == 0)
+                    or (tool == "run_simulation_test" and result.get("px4_msgs_ready") is True)
+                ):
+                    if clean_replay:
+                        self._quietly(save_replay_px4_msgs, cache, result["artifacts"]["workspace_install"])
+                    else:
+                        self._quietly(save_px4_msgs, cache)
                 return result
         finally:
             with self._lock:

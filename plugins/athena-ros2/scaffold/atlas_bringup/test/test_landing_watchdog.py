@@ -7,7 +7,9 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import yaml
 
 from atlas_bringup import scenario_runner
 
@@ -24,6 +26,49 @@ class _FinishedChild:
 
 
 class LandingWatchdogTests(TestCase):
+    def test_flight_evidence_rejects_arm_only_and_a_dead_recorder(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory)
+            recorder = Mock(poll=Mock(return_value=None))
+            bag = artifact / "rosbag"
+            bag.mkdir()
+            (bag / "recording.mcap").write_bytes(b"data")
+            topic_types = {
+                "vehicle_status": scenario_runner.VehicleStatus,
+                "vehicle_land_detected": scenario_runner.VehicleLandDetected,
+                "vehicle_local_position": scenario_runner.VehicleLocalPosition,
+            }
+            metadata = bag / "metadata.yaml"
+            contents = {"rosbag2_bagfile_information": {
+                "relative_file_paths": ["recording.mcap"],
+                "topics_with_message_count": [
+                    {"topic_metadata": {"name": scenario_runner.px4_topic_for_message(f"/fmu/out/{name}", kind)},
+                     "message_count": 2} for name, kind in topic_types.items()
+                ],
+            }}
+            with patch.object(scenario_runner, "_stop_process"):
+                self.assertIn("could not be verified", scenario_runner._flight_evidence_issue(
+                    {"airborne_observed": True}, recorder, artifact))
+                metadata.write_text(yaml.safe_dump(contents))
+                self.assertIn("never reported an airborne", scenario_runner._flight_evidence_issue(
+                    {"airborne_observed": False}, recorder, artifact))
+                result = {"airborne_observed": True}
+                self.assertIsNone(scenario_runner._flight_evidence_issue(result, recorder, artifact))
+                self.assertEqual(result["bag"], str(bag))
+                recorder.poll.return_value = 1
+                self.assertIn("exited before the flight ended", scenario_runner._flight_evidence_issue(
+                    {"airborne_observed": True}, recorder, artifact))
+
+    def test_airborne_evidence_survives_touchdown_and_ignores_duplicate_messages(self) -> None:
+        monitor = scenario_runner.PreflightMonitor()
+        monitor.accept_landed(SimpleNamespace(landed=True, at_rest=True, timestamp=1), now=10.0)
+        self.assertEqual(monitor.airborne_seen_at, 0.0)
+        monitor.accept_landed(SimpleNamespace(landed=False, at_rest=False, timestamp=1), now=11.0)
+        self.assertEqual(monitor.airborne_seen_at, 0.0)
+        monitor.accept_landed(SimpleNamespace(landed=False, at_rest=False, timestamp=2), now=11.1)
+        monitor.accept_landed(SimpleNamespace(landed=True, at_rest=True, timestamp=3), now=12.0)
+        self.assertEqual(monitor.airborne_seen_at, 11.1)
+
     def test_initial_landed_state_does_not_disable_flight_watchdog(self) -> None:
         scenario = {"scenario_id": "test", "scenario_deadline_seconds": 30, "steps": []}
         reporter = SimpleNamespace(run_id="run")

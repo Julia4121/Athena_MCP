@@ -9,8 +9,10 @@ from __future__ import annotations
 import math
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
+from atlas_bringup import flight as atlas_flight
 from atlas_bringup.feature_guard import ACK_MATCH_SECONDS, OUTSIDE_PHASE_GRACE_SECONDS
 from atlas_bringup.flight import FeatureRegion, FlightPolicy, FlightSession, Pose
 from atlas_bringup.flight_px4 import (
@@ -31,7 +33,7 @@ from px4_msgs.msg import (
 )
 from std_msgs.msg import String
 
-from .fake_px4 import ISOLATED_ENVIRONMENT, flight_session
+from .fake_px4 import ISOLATED_ENVIRONMENT, FakeNode, FakePX4, flight_session
 
 ARM = VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM
 SET_MODE = VehicleCommand.VEHICLE_CMD_DO_SET_MODE
@@ -182,6 +184,79 @@ def test_manual_messages_come_from_atlas_and_allow_minimum_arming_throttle():
     assert message.throttle == -1.0 and message.sticks_moving
     assert message.data_source == ManualControlSetpoint.SOURCE_MAVLINK_0
     assert message.timestamp_sample == 123
+
+
+@pytest.fixture
+def joystick_session(monkeypatch):
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(atlas_flight, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    node = FakeNode()
+    with FlightSession(node, simulation=True, spin=False) as session:
+        px4 = FakePX4(node, session)
+        px4.armed = True
+        px4.publish()
+        session._origin = (0.0, 0.0, 0.0)
+        session._manual_cycles = 10
+        session._published_manual_stamps.append(1_000_000)
+
+        def feedback(stamp, *, valid=True, source=ManualControlSetpoint.SOURCE_MAVLINK_0):
+            session._accept("manual", ManualControlSetpoint(timestamp_sample=stamp, valid=valid, data_source=source))
+
+        yield session, clock, feedback
+
+
+def test_active_sitl_flight_tolerates_one_joystick_timestamp_mismatch(joystick_session):
+    session, clock, feedback = joystick_session
+    feedback(1_000_000)
+    session._require_active()
+
+    clock.now += 0.05
+    feedback(1_041_000)
+    assert not session.manual_ready()
+    session._require_active()
+
+    clock.now += 0.04
+    session._published_manual_stamps.append(1_090_000)
+    feedback(1_090_000)
+    assert session.manual_ready()
+    session._require_active()
+
+
+def test_active_sitl_joystick_grace_expires_from_the_last_matching_receipt(joystick_session):
+    session, clock, feedback = joystick_session
+    feedback(1_000_000)
+    session._require_active()
+
+    clock.now += 0.04
+    session._require_active()  # Rechecking the same sample must not extend the grace period.
+    clock.now += 0.04
+    feedback(1_050_000)
+    session._require_active()
+
+    clock.now += 0.03
+    feedback(1_080_000)
+    with pytest.raises(RuntimeError, match="joystick input is no longer selected") as failure:
+        session._require_active()
+    assert failure.value.diagnostic_snapshot["joystick_feedback"]["reason"] == "timestamp_mismatch"
+
+
+@pytest.mark.parametrize("reason", ["unexpected_input_source", "feedback_invalid", "hardware", "no_prior_match"])
+def test_joystick_grace_requires_previously_matched_valid_sitl_feedback(joystick_session, reason):
+    session, clock, feedback = joystick_session
+    session._simulation = reason != "hardware"
+    if reason != "no_prior_match":
+        feedback(1_000_000)
+        session._require_active()
+
+    clock.now += 0.05
+    source = (
+        ManualControlSetpoint.SOURCE_RC if reason == "unexpected_input_source" else ManualControlSetpoint.SOURCE_MAVLINK_0
+    )
+    feedback(1_041_000, valid=reason != "feedback_invalid", source=source)
+    with pytest.raises(RuntimeError, match="joystick input is no longer selected") as failure:
+        session._require_active()
+    expected = "timestamp_mismatch" if reason in {"hardware", "no_prior_match"} else reason
+    assert failure.value.diagnostic_snapshot["joystick_feedback"]["reason"] == expected
 
 
 # Starting and arming -------------------------------------------------------

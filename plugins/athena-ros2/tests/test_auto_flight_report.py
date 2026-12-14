@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import subprocess
+from unittest.mock import Mock
 from pathlib import Path
 
 import pytest
@@ -162,6 +163,33 @@ def test_flight_fails_on_contacts_other_than_gear_on_floor(
         ]
     else:
         assert result["diagnostics"] == []
+
+
+@pytest.mark.parametrize(("started", "exit_code", "flushed", "complete"), [
+    (False, None, False, False),
+    (True, 1, False, False),
+    (True, 0, True, False),
+    (True, None, False, False),
+    (True, None, True, True),
+])
+def test_flight_requires_contact_coverage_through_cleanup(monkeypatch, tmp_path, started, exit_code, flushed, complete):
+    result = {"recording": {"ready": False, "contacts": {"topics": ["/drone/contact"] if started else [], "complete": False}},
+              "diagnostics": []}
+    run = runner._Run(tmp_path, tmp_path, {**result, "last_phase": "test_finished"})
+    if started:
+        run.processes["contact_monitor"] = Mock(poll=Mock(return_value=exit_code))
+
+    def stop_monitor(*_args, **_kwargs):
+        if flushed:
+            (tmp_path / "contacts.jsonl").touch()
+            (tmp_path / "contact_monitor_complete.flag").touch()
+        return exit_code or -15
+
+    monkeypatch.setattr(runner, "stop_group", stop_monitor)
+    monkeypatch.setattr(runner, "_cleanup_bringup_children", lambda _: {})
+    runner._stop_processes(run, "flight")
+    assert result["recording"]["contacts"]["complete"] is complete
+    assert bool(result["diagnostics"]) is not complete
 
 
 def _failsafe_report(arming_state_name: str = "armed") -> dict:

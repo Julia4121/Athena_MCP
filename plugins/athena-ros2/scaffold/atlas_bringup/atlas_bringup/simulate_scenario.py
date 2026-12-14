@@ -12,6 +12,7 @@ import ast
 import contextlib
 import json
 import math
+import os
 import threading
 import types
 from pathlib import Path
@@ -98,6 +99,9 @@ def platform_return_altitudes(scripts: Path = PLATFORM_AAA_SCRIPTS) -> tuple[flo
 
 
 def run_simulated_scenario(manifest: Path, directory: Path, profile: str) -> None:
+    world_sha256 = os.environ.get("ATHENA_REPLAY_WORLD_SHA256")
+    if not world_sha256:
+        raise RuntimeError("Run the replay with aaa_scenario_id to record its world identity.")
     scenarios = json.loads(manifest.read_text(encoding="utf-8"))["scenarios"]
     if len(scenarios) != 1:
         raise ValueError("The simulation manifest must contain one scenario")
@@ -125,7 +129,8 @@ def run_simulated_scenario(manifest: Path, directory: Path, profile: str) -> Non
         vicon_ground = _vicon_ground(context)
         # Fly inside the same saved fence as AAA. Gazebo world x and y stand in for
         # Vicon, so the spawn must be the fence's takeoff pose.
-        fence = FenceArea.from_config(platform_fence_config(profile), vicon_ground[:2])
+        fence_config = platform_fence_config(profile)
+        fence = FenceArea.from_config(fence_config, vicon_ground[:2])
 
         def only_atlas_publishes() -> None:
             if issue := publisher_issue(context.node, scenario.get("feature_node")):
@@ -159,9 +164,9 @@ def run_simulated_scenario(manifest: Path, directory: Path, profile: str) -> Non
             raise
         if not flight.landed_and_disarmed():
             flight.land()
-        (directory / SCENARIO_PASS_NAME).write_text(
-            json.dumps(scenario_pass(scenario, module_source, profile), indent=2) + "\n", encoding="utf-8",
-        )
+        proof = scenario_pass(scenario, module_source, profile)
+        proof.update(fence=fence_config, world_sha256=world_sha256)
+        (directory / SCENARIO_PASS_NAME).write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
     finally:
         context.close()
 

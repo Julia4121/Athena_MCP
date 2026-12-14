@@ -11,6 +11,7 @@ from pathlib import Path
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
 from ros_gz_interfaces.msg import Contacts
 
 CONTACT_GAP_NS = 1_000_000_000
@@ -55,28 +56,31 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ready-file", type=Path, required=True)
+    parser.add_argument("--complete-file", type=Path)
     parser.add_argument("--topic", action="append", required=True)
     args = parser.parse_args()
-    rclpy.init()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     monitor = ContactMonitor(args.topic)
+    stopping = False
 
     def stop(_signum: int, _frame: object) -> None:
-        if rclpy.ok():
-            rclpy.shutdown()
+        # Let spin_once return before destroying ROS entities and flushing evidence.
+        nonlocal stopping
+        stopping = True
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     try:
         deadline = time.monotonic() + 15
-        while rclpy.ok() and time.monotonic() < deadline:
+        while not stopping and rclpy.ok() and time.monotonic() < deadline:
             if all(monitor.count_publishers(topic) > 0 for topic in args.topic):
                 args.ready_file.write_text(json.dumps({"topics": args.topic}) + "\n", encoding="utf-8")
                 break
             rclpy.spin_once(monitor, timeout_sec=0.25)
         else:
-            if rclpy.ok():
+            if not stopping and rclpy.ok():
                 raise RuntimeError("Contact topic publishers did not become ready.")
-        while rclpy.ok():
+        while not stopping and rclpy.ok():
             rclpy.spin_once(monitor, timeout_sec=0.5)
     finally:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -86,6 +90,8 @@ def main() -> None:
         monitor.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+    if args.complete_file is not None and stopping and args.ready_file.is_file():
+        args.complete_file.touch()
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 # Run the plugin and atlas_bringup tests in the ROS development image.
 #
 # Needs the development image (drone_platform/containers/development/build_image.sh)
-# and a px4_msgs build for that image in the Athena cache. The first
+# and a px4_msgs build for that image and the platform pin in the Athena cache. The first
 # build_packages or run_simulation_test call that needs px4_msgs creates it.
 # Arguments are passed to pytest; the default runs every test module.
 set -euo pipefail
@@ -11,21 +11,25 @@ plugin=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cache_home=${XDG_CACHE_HOME:-$HOME/.cache}
 cache=$cache_home/athena-ros2
 image=drone-development-jazzy:latest
+platform=$(cd "${ATHENA_PLATFORM_ROOT:-$HOME/drone_platform}" && pwd)
 
 image_id=$(docker image inspect -f '{{.Id}}' "$image")
-image_id=${image_id#sha256:}
-px4=$(ls -d "$cache"/px4_msgs/*-"${image_id:0:12}"/ 2>/dev/null | head -1 || true)
-if [ -z "$px4" ]; then
-  echo "No px4_msgs build for $image under $cache/px4_msgs." >&2
+px4=$(cd "$plugin" && uv run --locked python -c '
+import sys
+from pathlib import Path
+from workspace import px4_msgs_cache
+
+print(px4_msgs_cache(Path(sys.argv[1]), sys.argv[2]))
+' "$platform" "$image_id")
+setup=install/px4_msgs/share/px4_msgs/local_setup.bash
+if [ ! -f "$px4/$setup" ] && [ -f "$px4-replay/$setup" ]; then
+  px4=$px4-replay
+fi
+if [ ! -f "$px4/$setup" ]; then
+  echo "No px4_msgs build for the platform pin and $image at $px4." >&2
   echo "Run an Athena build_packages or run_simulation_test call that needs px4_msgs first." >&2
   exit 1
 fi
-
-# Mount drone_platform as Athena's development container does, so tests that
-# read its saved AAA fences and estimator settings run here too.
-platform=${ATHENA_PLATFORM_ROOT:-$HOME/drone_platform}
-platform_mount=()
-[ -d "$platform" ] && platform_mount=(-v "$platform:/opt/drone_platform:ro" -e ATHENA_PLATFORM_ROOT=/opt/drone_platform)
 
 mkdir -p "$cache/test-venv" "$cache_home/uv"
 [ $# -gt 0 ] || set -- tests scaffold/atlas_bringup/test
@@ -35,7 +39,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   -e UV_PROJECT_ENVIRONMENT=/venv -e UV_CACHE_DIR=/uvcache -e UV_LINK_MODE=copy \
   -v "$plugin:/opt/athena_ros2_plugin:ro" \
   -v "$px4:/px4cache:ro" \
-  "${platform_mount[@]}" \
+  -v "$platform:/opt/drone_platform:ro" -e ATHENA_PLATFORM_ROOT=/opt/drone_platform \
   -v "$cache/test-venv:/venv" \
   -v "$cache_home/uv:/uvcache" \
   --workdir /opt/athena_ros2_plugin \

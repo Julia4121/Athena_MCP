@@ -25,8 +25,8 @@ SCENARIO_PASS_NAME = "scenario_pass.json"
 # counts only for the Atlas version that will fly it.
 ATLAS_FLIGHT_CODE = (
     "config.py", "feature_guard.py", "fence.py", "flight.py", "flight_policy.py", "flight_px4.py",
-    "portable_maneuvers.py", "px4_topics.py", "scenario_child.py", "scenario_context.py",
-    "scenario_plan.py", "simulate_scenario.py",
+    "portable_maneuvers.py", "preflight.py", "px4_topics.py", "scenario_child.py", "scenario_context.py",
+    "scenario_plan.py", "scenario_runner.py", "simulate_scenario.py",
 )
 PX4_INPUT_TOPIC = re.compile(r"^/fmu/in/([a-z0-9_]+?)(_v\d+)?$")
 ATLAS_CHILD_NODE = "/atlas_scenario_child"
@@ -60,10 +60,10 @@ def portable_digest(scenario: dict) -> str | None:
     return digest
 
 
-def atlas_flight_code_digest() -> str:
+def atlas_flight_code_digest(directory: Path = Path(__file__).parent) -> str:
     digest = hashlib.sha256()
     for name in ATLAS_FLIGHT_CODE:
-        digest.update(name.encode() + b"\0" + Path(__file__).with_name(name).read_bytes() + b"\0")
+        digest.update(name.encode() + b"\0" + (directory / name).read_bytes() + b"\0")
     return digest.hexdigest()
 
 

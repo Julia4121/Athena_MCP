@@ -18,8 +18,12 @@ MANIFESTS = ("development.repos", "groundstation.repos", "onboard.repos")
 NUMBERED_BRINGUP = re.compile(r"athena_\d+")
 REPOSITORY_PATH = re.compile(r"src/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
 SHA = re.compile(r"[0-9a-f]{40}")
+ATHENA_RUNTIME = Path("agent/athena")
 # Athena rebuilds anything under this workspace folder when it is missing.
-CACHE = Path("agent/athena/cache")
+CACHE = ATHENA_RUNTIME / "cache"
+ATHENA_GENERATED = (
+    "aaa/", "archive/", "cache/", "commands/", "fixtures/", "simulation/", ".index.lock", "INDEX.md", "workspace.lock",
+)
 
 
 def is_launch_filename(value: str) -> bool:
@@ -62,21 +66,23 @@ def git_root(path: Path) -> Path | None:
     return Path(root).resolve() if root else None
 
 
-def _ignore_generated(workspace: Path, paths: list[Path]) -> None:
+def _ignore_generated(workspace: Path, paths: list[Path], *, athena_runtime: bool = False) -> None:
     root = git_root(workspace)
     if root is None:
         return
     target = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
     patterns = []
-    for path in paths:
-        # A directory that was already present may contain user source.
-        if path.exists() or path.is_symlink():
-            continue
+    # Existing generic build paths can contain user source. Athena owns only the listed runtime paths.
+    generated = [(path, True) for path in paths if not path.exists() and not path.is_symlink()]
+    if athena_runtime:
+        generated.extend((workspace / ATHENA_RUNTIME / name, name.endswith("/")) for name in ATHENA_GENERATED)
+        generated.append((workspace / "agent/evaluation", True))
+    for path, directory in generated:
         relative = path.relative_to(root).as_posix()
         if "\n" in relative or "\r" in relative:
             continue
         pattern = re.sub(r"([\\*?\[\] ])", r"\\\1", relative)
-        patterns.append(f"/{pattern}/")
+        patterns.append(f"/{pattern}/" if directory else f"/{pattern}")
     if not patterns:
         return
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -89,15 +95,24 @@ def _ignore_generated(workspace: Path, paths: list[Path]) -> None:
             stream.write("\n" + "\n".join(new) + "\n")
 
 
+def ignore_athena_runtime(workspace: Path) -> None:
+    """Keep known generated paths out of Git status without editing the checkout."""
+    _ignore_generated(workspace, [], athena_runtime=True)
+
+
 @contextmanager
-def workspace_lock(workspace: Path):
+def workspace_lock(workspace: Path, *, blocking: bool = True):
     workspace.mkdir(parents=True, exist_ok=True)
-    path = workspace / "agent" / "athena" / "workspace.lock"
+    path = workspace / ATHENA_RUNTIME / "workspace.lock"
     # Claim the runtime directory before creating the lock file.
-    _ignore_generated(workspace, [path.parent])
+    ignore_athena_runtime(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        try:
+            fcntl.flock(stream, flags)
+        except BlockingIOError as exc:
+            raise RuntimeError("An Athena operation is using the workspace. Try again after it ends.") from exc
         yield
 
 
@@ -115,7 +130,7 @@ def cache_dir(workspace: Path, name: str) -> Path:
 
 def prepare_directories(workspace: Path) -> None:
     workspace.mkdir(parents=True, exist_ok=True)
-    _ignore_generated(workspace, [workspace / name for name in ("build", "install", "log", "agent/athena")])
+    _ignore_generated(workspace, [workspace / name for name in ("build", "install", "log")], athena_runtime=True)
     (workspace / "src").mkdir(exist_ok=True)
 
 
@@ -277,20 +292,41 @@ def _copy_tree(source: Path, target: Path) -> None:
         staged.rename(target)
 
 
-def restore_px4_msgs(workspace: Path, cache: Path, discovered: list | None = None) -> bool:
+def restore_px4_msgs(workspace: Path, cache: Path, discovered: list | None = None, source_only: bool = False) -> bool:
     """Seed a workspace that has no px4_msgs yet from a cached build."""
 
-    if not all((cache / tree).is_dir() for tree in PX4_MSGS_TREES):
+    trees = (PX4_MSGS_SOURCE,) if source_only else PX4_MSGS_TREES
+    if not all((cache / tree).is_dir() for tree in trees):
         return False
-    if any((workspace / tree).exists() for tree in PX4_MSGS_TREES):
-        return False
-    packages = ros_packages(workspace) if discovered is None else discovered
-    if any(package.findtext("name") == "px4_msgs" for _, package in packages):
-        return False
-    _ignore_generated(workspace, [workspace / PX4_MSGS_SOURCE])
-    for tree in PX4_MSGS_TREES:
+    if not source_only and (workspace / PX4_MSGS_SOURCE).exists():
+        # A clean replay seeds only the cached source. A later build can still use the cached build.
+        trees = PX4_MSGS_TREES[1:]
+        if any((workspace / tree).exists() for tree in trees):
+            return False
+        head = git(workspace / PX4_MSGS_SOURCE, "rev-parse", "HEAD", required=False)
+        if head is None or head != git(cache / PX4_MSGS_SOURCE, "rev-parse", "HEAD", required=False):
+            return False
+    else:
+        if any((workspace / tree).exists() for tree in trees):
+            return False
+        packages = ros_packages(workspace) if discovered is None else discovered
+        if any(package.findtext("name") == "px4_msgs" for _, package in packages):
+            return False
+        _ignore_generated(workspace, [workspace / PX4_MSGS_SOURCE])
+    for tree in trees:
         _copy_tree(cache / tree, workspace / tree)
     return True
+
+
+def save_replay_px4_msgs(workspace: Path, cache: Path, install: str) -> None:
+    """Share the replay's package install with tests that use this pin and image."""
+
+    package = Path("px4_msgs")
+    source = workspace / Path(install).relative_to(CONTAINER_WORKSPACE) / package
+    target = cache.with_name(cache.name + "-replay") / "install" / package
+    setup = Path("share/px4_msgs/local_setup.bash")
+    if not (cache / "install" / package / setup).is_file() and not target.exists() and (source / setup).is_file():
+        _copy_tree(source, target)
 
 
 def save_px4_msgs(workspace: Path, cache: Path) -> bool:

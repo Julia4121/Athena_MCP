@@ -9,8 +9,11 @@ import hashlib
 import io
 import json
 import shlex
+import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +25,7 @@ from mcp_types import ElicitResult
 
 import aaa_server
 import aaa_workflow as aaa
+from runs import finalize, write_index
 from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
     scenario_pass,
     verify_scenario_pass,
@@ -93,15 +97,18 @@ class AAAWorkflowTests(unittest.TestCase):
 
     ESTIMATOR: ClassVar[dict[str, int]] = {"EKF2_EV_CTRL": 11, "EKF2_HGT_REF": 3, "EKF2_GPS_CTRL": 0}
     BRIDGE = "b" * 40
+    WORLD = "a" * 64
 
     @staticmethod
     def _fence(_settings: aaa.Settings, profile: str, _regions=()) -> dict:
-        return {"profile": profile, "takeoff_pose": [11.425, -0.053, 90] if profile == "alternative" else [0, 0, 0]}
+        return {"profile": profile, "takeoff_pose": [11.425, -0.053, 90] if profile == "alternative" else [0, 0, 0],
+                "plan": {"geoFence": {"polygons": [{"inclusion": True, "polygon": [[1, 1], [2, 2], [0, 2]]}]}}}
 
     def _passing_simulation(self) -> dict:
         result = {
             "inputs": {
                 "drone_model": "dev_drone", "test_kind": "flight", "aaa_scenario_id": "test-hover",
+                "world_sha256": self.WORLD,
                 "test_argv": ["python3", "-m", "atlas_bringup.simulate_scenario", "manifest.json",
                               "--fence-profile", "alternative"],
                 "spawn_pose": {"x_m": 11.425, "y_m": -0.053, "z_m": 0.058, "yaw_rad": 1.5707963},
@@ -126,6 +133,7 @@ class AAAWorkflowTests(unittest.TestCase):
             "timed_out": False,
             "diagnostics": [],
             "recording": {"metadata_written": True},
+            "artifacts": {"workspace_install": "/home/ws/agent/athena/simulation/run-1/workspace_install"},
             "source_revision": {
                 "repository_path": "/home/ws/src/new_sensor",
                 "sha": "a" * 40,
@@ -136,6 +144,8 @@ class AAAWorkflowTests(unittest.TestCase):
         return result
 
     def _write_replay_pass(self, proof: dict) -> None:
+        if "fence_profile" in proof:
+            proof = {"fence": self._fence(self.settings, proof["fence_profile"]), "world_sha256": self.WORLD, **proof}
         self.simulation_path.with_name(aaa.SCENARIO_PASS_NAME).write_text(json.dumps(proof))
 
     def _deployed_evidence(self) -> dict:
@@ -172,6 +182,14 @@ class AAAWorkflowTests(unittest.TestCase):
         path.write_text(json.dumps(result))
         with self.assertRaisesRegex(ValueError, "clean, published"):
             aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", sha, str(path), package="new_sensor")
+
+    def test_simulation_evidence_requires_a_clean_workspace_install(self) -> None:
+        result = self._passing_simulation()
+        result["artifacts"] = {"application_install": "/home/ws/agent/athena/simulation/run-1/application_install"}
+        self.simulation_path.write_text(json.dumps(result))
+        with self.assertRaisesRegex(ValueError, "clean workspace install"):
+            aaa._verified_simulation(self.settings, self.workspace / "src/new_sensor", "a" * 40,
+                                     str(self.simulation_path), package="new_sensor")
 
     def test_simulation_evidence_must_identify_the_dev_drone(self) -> None:
         path = self.simulation_path
@@ -255,7 +273,7 @@ class AAAWorkflowTests(unittest.TestCase):
             with self.assertRaisesRegex(aaa_server.ToolError, "Unknown deployment preflight"):
                 aaa_server.deploy_onboard(
                     "src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", "f" * 32,
-                    ground_setup_confirmed=True,
+                    world_sha256=self.WORLD, ground_setup_confirmed=True,
                 )
         start.assert_not_called()
 
@@ -275,6 +293,14 @@ class AAAWorkflowTests(unittest.TestCase):
         checkout = self.workspace / "src/new_sensor"
         checkout.mkdir(parents=True)
         (checkout / "package.xml").write_text("<package><name>new_sensor</name></package>")
+        scenario = {"scenario_id": "test-hover", "feature_package": "new_sensor", "scenario_deadline_seconds": 90,
+                    "steps": []}
+        scenario_source = "def run(context, scenario):\n    return None\n"
+        manifest = checkout / "athena/aaa/test-hover/manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({"recording_topics": [], "scenarios": [scenario]}))
+        manifest.with_name("scenario.py").write_text(scenario_source)
+        self._write_replay_pass(scenario_pass(scenario, scenario_source, "alternative"))
         feature_origin, source_sha = publish(checkout)
         manifests = self.settings.platform / "manifests"
         manifests.mkdir(parents=True)
@@ -289,7 +315,7 @@ class AAAWorkflowTests(unittest.TestCase):
         self.simulation_path.write_text(json.dumps(evidence))
         request = {
             "repository_path": "src/new_sensor", "package_name": "new_sensor", "source_sha": source_sha,
-            "platform_sha": platform_sha, "simulation_result_path": str(self.simulation_path),
+            "platform_sha": platform_sha, "simulation_result_path": str(self.simulation_path), "world_sha256": self.WORLD,
         }
         with (
             patch.object(aaa_server.Settings, "from_env", return_value=self.settings),
@@ -297,6 +323,14 @@ class AAAWorkflowTests(unittest.TestCase):
             patch.object(aaa, "_ssh", return_value="") as ssh,
             patch.object(aaa_server, "start_job") as start,
         ):
+            with self.assertRaisesRegex(aaa_server.ToolError, "different Gazebo world"):
+                aaa_server.preflight_onboard(**(request | {"world_sha256": "b" * 64}))
+            changed_scenario = {**scenario, "scenario_deadline_seconds": 120}
+            self._write_replay_pass(scenario_pass(changed_scenario, scenario_source, "alternative"))
+            with self.assertRaisesRegex(aaa_server.ToolError, "No complete simulation pass"):
+                aaa_server.preflight_onboard(**request)
+            network.assert_not_called()
+            self._write_replay_pass(scenario_pass(scenario, scenario_source, "alternative"))
             result = aaa_server.preflight_onboard(**request)
             worktree = Path(result["platform_worktree"])
             self.assertEqual(git(worktree, "rev-parse", "HEAD"), platform_sha)
@@ -325,6 +359,12 @@ class AAAWorkflowTests(unittest.TestCase):
             pins.assert_not_called()
             verify.assert_not_called()
             self.assertEqual(validated.simulation.scenario_id, "test-hover")
+            proof_path = self.simulation_path.with_name(aaa.SCENARIO_PASS_NAME)
+            proof_bytes = proof_path.read_bytes()
+            proof_path.write_bytes(proof_bytes + b"\n")
+            with self.assertRaisesRegex(ValueError, "replay proof changed"):
+                aaa._validate_deployment(self.settings, worker_request, preflight)
+            proof_path.write_bytes(proof_bytes)
             # A preflight never expires, so deployment re-checks that the commits are still on main.
             moved = git(
                 feature_origin, "-c", "user.name=Athena Test", "-c", "user.email=test@example.invalid",
@@ -361,7 +401,8 @@ class AAAWorkflowTests(unittest.TestCase):
             aaa_server, "start_job",
         ) as start:
             with self.assertRaisesRegex(aaa_server.ToolError, "fresh operator confirmation"):
-                aaa_server.deploy_onboard("src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", "f" * 32)
+                aaa_server.deploy_onboard("src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", "f" * 32,
+                                          world_sha256=self.WORLD)
             with self.assertRaisesRegex(aaa_server.ToolError, "fresh operator confirmation"):
                 aaa_server.check_onboard("d" * 32)
         preflight.assert_not_called()
@@ -373,7 +414,7 @@ class AAAWorkflowTests(unittest.TestCase):
         ), patch.object(aaa_server, "start_job") as start:
             aaa_server.deploy_onboard(
                 "src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", "f" * 32,
-                ground_setup_confirmed=True,
+                world_sha256=self.WORLD, ground_setup_confirmed=True,
             )
             aaa_server.check_onboard("d" * 32, ground_setup_confirmed=True)
         self.assertEqual([job.args[0] for job in start.call_args_list], ["deploy", "check"])
@@ -574,6 +615,7 @@ class AAAWorkflowTests(unittest.TestCase):
             "run_id": "run-1", "manifest": str(self.manifest), "fence_profile": "alternative",
             "source_sha": "a" * 40, "scenario_id": "test-hover", "deploy_job_id": "d" * 32,
             "atlas_setup": str(self.atlas_setup), "bringup_digest": self.bringup_digest,
+            "atlas_flight_code_digest": aaa.atlas_flight_code_digest(),
             "install_digest": aaa._bringup_digest(self.atlas_setup.parent),
             "vicon": self.vicon.copy(),
         }}
@@ -615,7 +657,8 @@ class AAAWorkflowTests(unittest.TestCase):
         remote_command = shlex.split(ssh.call_args.args[1])
         ros_command = shlex.split(remote_command[remote_command.index("-lc") + 1])
         self.assertEqual(ros_command[ros_command.index("exec") + 1:], [
-            "python3", str(Path(log).with_name("feature_supervisor.py")), "--kill-on-arm", "--",
+            "python3", str(Path(log).with_name("feature_supervisor.py")), "--kill-on-arm",
+            "--ready-file", str(Path(log).with_name(aaa.BENCH_READY_FILE)), "--",
             "ros2", "launch", "new_sensor", "demo.launch.py",
         ])
 
@@ -653,7 +696,7 @@ class AAAWorkflowTests(unittest.TestCase):
             for alias in node.names
         }
         self.assertLessEqual(modules, {
-            "__future__", "argparse", "collections", "ctypes", "os", "signal", "subprocess", "sys",
+            "__future__", "argparse", "collections", "ctypes", "os", "pathlib", "signal", "subprocess", "sys",
             "threading", "time", "rclpy", "std_msgs", "px4_msgs",  # px4_msgs only with an arming watch.
         })
 
@@ -762,7 +805,8 @@ class AAAWorkflowTests(unittest.TestCase):
         simulation["inputs"]["application_launch"].update(file="test.launch.xml", arguments={})
         self.simulation_path.write_text(json.dumps(simulation))
         baseline = {"/new_sensor/status": {"old": "/new_sensor"}}
-        readiness = {"ready": True, "publishers": {"/new_sensor/status": ["/new_sensor"]}, "missing": []}
+        readiness = {"ready": True, "publishers": {"/new_sensor/status": ["/new_sensor"]},
+                     "missing": [], "supervisor_ready": True}
         steps = Mock()
 
         def copy_log(remote: str, local: Path) -> None:
@@ -781,7 +825,8 @@ class AAAWorkflowTests(unittest.TestCase):
             result = aaa.check_onboard(self.settings, job_dir, request)
         self.assertEqual(probe.call_args_list, [
             call({"/new_sensor/status": "/new_sensor"}),
-            call({"/new_sensor/status": "/new_sensor"}, pid=123, baseline=baseline, timeout=5, observe_seconds=1),
+            call({"/new_sensor/status": "/new_sensor"}, pid=123, baseline=baseline, timeout=5, observe_seconds=1,
+                 supervisor_ready_file=str(Path(result["pi_launch_log"]).with_name(aaa.BENCH_READY_FILE))),
         ])
         self.assertEqual(result["observed_topics"], ["/new_sensor/status"])
         self.assertEqual(result["observed_publishers"], {"/new_sensor/status": ["/new_sensor"]})
@@ -790,6 +835,8 @@ class AAAWorkflowTests(unittest.TestCase):
         self.assertEqual(result["ground_setup"], {"ground_setup_confirmed": True})
         # Without Atlas, the supervisor kills the feature if PX4 arms.
         self.assertIn("--kill-on-arm", ssh.call_args_list[1].args[1])
+        self.assertIn(probe.call_args.kwargs["supervisor_ready_file"], ssh.call_args_list[1].args[1])
+        self.assertTrue(result["supervisor_ready"])
         self.assertFalse(result["armed_during_check"])
         self.assertTrue(result["pi_run_removed"])
         self.assertIsNone(result["pi_run_cleanup_error"])
@@ -803,7 +850,8 @@ class AAAWorkflowTests(unittest.TestCase):
             call.copy(remote_log, job_dir / "pi_check.log"),
         ])
 
-    def _failing_check(self, *, disarmed, stop=None, log_text=None, copy_error=None) -> tuple[Mock, dict]:
+    def _failing_check(self, *, disarmed, stop=None, log_text=None, copy_error=None,
+                       supervisor_ready=True) -> tuple[Mock, dict]:
         """Run check_onboard with the given cleanup results; return the stop mock and the outcome."""
 
         request = {"deploy_job_id": "d" * 32, "expected_topics": [], "duration_seconds": 5, "ground_setup_confirmed": True}
@@ -819,11 +867,18 @@ class AAAWorkflowTests(unittest.TestCase):
         ), patch.object(aaa, "_pi_disarmed", side_effect=disarmed), patch.object(
             aaa, "_start_pi_launch", return_value=(123, PI_TEST_LOG),
         ), patch.object(aaa, "_stop_pi_launch", side_effect=stop) as stop_launch, patch.object(
-            aaa, "_pi_publisher_probe", return_value={"ready": True, "publishers": {}},
+            aaa, "_pi_publisher_probe", return_value={"ready": True, "publishers": {}, "supervisor_ready": supervisor_ready},
         ), patch.object(aaa, "_copy_pi_log", side_effect=copy_log):
             with self.assertRaisesRegex(RuntimeError, "Pi check failed"):
                 aaa.check_onboard(self.settings, self.workspace, request)
         return stop_launch, json.loads((self.workspace / "outcome.json").read_text())
+
+    def test_pi_check_cannot_pass_until_the_supervisor_sees_disarmed_px4(self) -> None:
+        stop, outcome = self._failing_check(disarmed=[None, None], log_text="feature output\n", supervisor_ready=False)
+        stop.assert_called_once_with(123)
+        self.assertTrue(outcome["disarmed_confirmed"])
+        self.assertFalse(outcome["supervisor_ready"])
+        self.assertIn("supervisor did not confirm a disarmed PX4 status", outcome["error"])
 
     def test_pi_check_stops_the_feature_even_if_disarm_is_uncertain(self) -> None:
         stop, outcome = self._failing_check(disarmed=[None, RuntimeError("status unavailable")], log_text="feature output\n")
@@ -1276,6 +1331,28 @@ class AAAWorkflowTests(unittest.TestCase):
                 verify_scenario_pass(scenario, "def run(context, scenario): pass", recorded)
         verify_scenario_pass(scenario, "def run(context, scenario): pass", recorded)
 
+    def test_replay_proof_binds_fence_contents_world_and_rc_mode(self) -> None:
+        scenario = {"scenario_id": "test-hover", "steps": [], "scenario_deadline_seconds": 90}
+        source = "def run(context, scenario): pass"
+        self._write_replay_pass(scenario_pass(scenario, source, "alternative"))
+        result = self._passing_simulation()
+        fence = self._fence(self.settings, "alternative")
+        args = (self.settings, scenario, source, str(self.simulation_path), fence)
+        self.assertEqual(aaa._scenario_pass(*args)["status"], "passed")
+        changed_fence = self._fence(self.settings, "alternative")
+        changed_fence["plan"]["geoFence"]["polygons"][0]["polygon"][0] = [3, 3]
+        with self.assertRaisesRegex(ValueError, "different saved AAA fence"):
+            aaa._scenario_pass(*args[:-1], changed_fence)
+        result["inputs"]["world_sha256"] = "b" * 64
+        self.simulation_path.write_text(json.dumps(result))
+        with self.assertRaisesRegex(ValueError, "does not match the Gazebo world"):
+            aaa._scenario_pass(*args)
+        result["inputs"]["world_sha256"] = self.WORLD
+        result["inputs"]["px4_parameters"]["COM_RC_IN_MODE"] = 4
+        self.simulation_path.write_text(json.dumps(result))
+        with self.assertRaisesRegex(ValueError, "COM_RC_IN_MODE=1"):
+            aaa._scenario_pass(*args)
+
     def test_simulation_evidence_requires_a_scenario_replay(self) -> None:
         simulation = self._passing_simulation()
         simulation["inputs"]["test_argv"] = ["python3", "/home/ws/agent/athena/tests/hover.py"]
@@ -1403,6 +1480,79 @@ class AAAWorkflowTests(unittest.TestCase):
         status = json.loads((job_dir / "status.json").read_text())
         self.assertEqual(status["state"], "failed")
         self.assertEqual(status["outcome"], {"disarmed_confirmed": False})
+
+    def test_finalization_cannot_archive_a_job_before_its_failure_is_published(self) -> None:
+        job_dir = self.settings.jobs / ("b" * 32)
+        job_dir.mkdir(parents=True)
+        request = job_dir / "request.json"
+        request.write_text(json.dumps({"kind": "check", "payload": {}, "workspace": str(self.workspace)}))
+        write_json = aaa._write_json
+        archive_attempts = []
+
+        def write_status(path, value):
+            if value.get("state") == "failed":
+                with self.assertRaisesRegex(RuntimeError, "An AAA job is running"):
+                    finalize(self.workspace, hardware_lease=aaa.hardware_lease())
+                archive_attempts.append(path)
+            write_json(path, value)
+
+        with (
+            patch.object(aaa.Settings, "from_env", return_value=self.settings),
+            patch.object(aaa, "check_onboard", side_effect=RuntimeError("probe unavailable")),
+            patch.object(aaa, "_write_json", side_effect=write_status),
+            self.assertRaisesRegex(RuntimeError, "probe unavailable"),
+        ):
+            aaa.run_job(request)
+        self.assertEqual(archive_attempts, [job_dir / "status.json"])
+        result = finalize(self.workspace, hardware_lease=aaa.hardware_lease())
+        with tarfile.open(result["archive"]) as archive:
+            status = json.load(archive.extractfile(f"aaa/jobs/{job_dir.name}/status.json"))
+        self.assertEqual(status["state"], "failed")
+        self.assertIn("probe unavailable", status["error"])
+
+    def test_status_reports_a_killed_worker_even_when_the_hardware_lease_is_held(self) -> None:
+        job_id = "c" * 32
+        job_dir = self.settings.jobs / job_id
+        job_dir.mkdir(parents=True)
+        request = job_dir / "request.json"
+        request.write_text(json.dumps({"kind": "check", "payload": {}, "workspace": str(self.workspace)}))
+        program = """
+import sys
+import time
+from pathlib import Path
+from unittest.mock import patch
+import aaa_workflow as aaa
+
+root, request = map(Path, sys.argv[1:])
+settings = aaa.Settings(root, root, root / 'workspace')
+with (
+    patch.object(aaa.Settings, 'from_env', return_value=settings),
+    patch.object(aaa, '_aaa_runtime_directory', return_value=root / 'hardware'),
+    patch.object(aaa, 'check_onboard', side_effect=lambda *_: time.sleep(30)),
+):
+    aaa.run_job(request)
+"""
+        status_path = job_dir / "status.json"
+        with subprocess.Popen([sys.executable, "-c", program, str(self.root), str(request)]) as worker:
+            try:
+                deadline = time.monotonic() + 5
+                while not status_path.is_file() and worker.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                initial = aaa.read_job(job_id, self.settings)
+                self.assertEqual(initial["state"], "running")
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                worker.wait(timeout=5)
+
+        with aaa.hardware_lease().open("a") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status = aaa.read_job(job_id, self.settings, wait_seconds=1, after_revision=initial["revision"])
+        self.assertEqual(status["state"], "failed")
+        self.assertEqual(status["phase"], "worker_interrupted")
+        self.assertFalse(status["wait_timed_out"])
+        self.assertIn("Hardware state is unconfirmed", status["error"])
+        self.assertIn("AAA worker exited", write_index(self.workspace).read_text())
 
     def test_status_wait_returns_next_phase_and_reads_terminal_result(self) -> None:
         job_dir = self.settings.jobs / ("a" * 32)

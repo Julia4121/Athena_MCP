@@ -69,6 +69,7 @@ def confirm_ground_setup(
 @mcp.tool()
 def preflight_onboard(
     repository_path: str, package_name: str, source_sha: str, platform_sha: str, simulation_result_path: str,
+    world_sha256: str,
     project_dir: str | None = None, scenario_id: str | None = None, pi_launch_file: str | None = None,
     pi_launch_arguments: list[str] | None = None, environment_launch_arguments: list[str] | None = None,
 ) -> dict[str, object]:
@@ -77,6 +78,7 @@ def preflight_onboard(
     Checks the published commits, manifest pins, simulation evidence, Pi
     connectivity, and Pi platform checkout. The simulation result must
     identify the AAA scenario, passing Atlas startup and application launch.
+    Pass the SHA-256 of the Gazebo world agreed for this AAA test.
     Supply the planned scenario_id and Pi launch, or use the defaults from the
     Gazebo result. List the names of agreed environment-specific arguments in
     environment_launch_arguments when their Pi values differ. On success keep
@@ -87,7 +89,7 @@ def preflight_onboard(
     try:
         return preflight_deployment(Settings.from_env(project_dir), {
             "repository_path": repository_path, "package_name": package_name, "source_sha": source_sha,
-            "platform_sha": platform_sha, "simulation_result_path": simulation_result_path,
+            "platform_sha": platform_sha, "simulation_result_path": simulation_result_path, "world_sha256": world_sha256,
             "scenario_id": scenario_id, "pi_launch_file": pi_launch_file, "pi_launch_arguments": pi_launch_arguments,
             "environment_launch_arguments": environment_launch_arguments,
         })
@@ -103,6 +105,7 @@ def deploy_onboard(
     platform_sha: str,
     simulation_result_path: str,
     preflight_id: str,
+    world_sha256: str,
     ground_setup_confirmed: bool = False,
     project_dir: str | None = None,
     scenario_id: str | None = None,
@@ -126,6 +129,7 @@ def deploy_onboard(
         "source_sha": source_sha,
         "platform_sha": platform_sha,
         "simulation_result_path": simulation_result_path,
+        "world_sha256": world_sha256,
         "scenario_id": scenario_id,
         "pi_launch_file": pi_launch_file,
         "pi_launch_arguments": pi_launch_arguments,
@@ -154,9 +158,9 @@ def check_onboard(
     answer for the bench check. Uses the verified deployment launch and
     arguments. Waits up to duration_seconds (5 to 60) for new publishers on
     expected_topics, or from the fully qualified nodes in expected_publishers
-    (topic to node). Readiness must persist for observe_seconds before
-    shutdown. Checks disarm before launch, before stopping it, and after
-    shutdown. run_aaa_test reuses this launch.
+    (topic to node). The observation window starts once the supervisor sees
+    disarmed PX4 status and the expected publishers are available. Checks
+    disarm before launch and after shutdown. run_aaa_test reuses this launch.
     """
 
     return start_job("check", {
@@ -212,7 +216,8 @@ async def aaa_status(
     Set wait_seconds (up to 30) to wait for a meaningful change or terminal
     result. Pass the previous revision as after_revision on subsequent calls.
     A wait_timed_out response returns the current status and can be followed
-    using the same job_id and revision.
+    using the same job_id and revision. A worker_interrupted phase means the
+    worker exited before reporting a result and hardware state is unconfirmed.
     """
     try:
         settings = Settings.from_env(project_dir)

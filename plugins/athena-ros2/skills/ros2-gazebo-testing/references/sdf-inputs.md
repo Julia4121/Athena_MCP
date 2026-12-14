@@ -41,6 +41,8 @@ For an empty configurator room, such as a plan's "empty TripleA room", pass this
 
 Use the configurators' manifest format. Drone sensor entries include the sensor ID and its position and rotation in the configurator's coordinate system. The runner requires IMU, magnetometer, and air-pressure sensors. Add the sensors needed for the agreed localization method and scenario. GPS uses NavSat, VIO uses a suitable camera and IMU, and external vision supplies pose from outside the drone SDF. The bundled Dev SDF includes both an RGB camera and NavSat.
 
+For a `flight` test, use at least one contact sensor with an absolute topic such as `/drone/contact`. The world needs the Gazebo Contact system. A flight passes the collision check only after Athena completes the contact recording.
+
 Environment manifests include the room preset, pillar shape and dimensions even for a zero pillar count, and any objects. Use the selected model's SDF as `--model-sdf` so the environment generator can include the systems needed by its declared sensors. A world with a simulated magnetometer still needs `<spherical_coordinates>` when the drone has no NavSat.
 
 For read-only planning, omit `--output` to print the SDF preview. Pass `-` to `inspect-drone` to read a preview from stdin. The inventory reports declared types, links, topics, frames, poses, and rates. Resolve any reported SDF includes and inspect the included models before concluding that a sensor is absent. Confirm required ROS topics against the bridge configuration and identify any values that Gazebo or the bridge supplies at runtime.
@@ -49,7 +51,11 @@ For read-only planning, omit `--output` to print the SDF preview. Pass `-` to `i
 
 Generate missing files during execution under `agent/athena/fixtures/<scenario-id>/` in the host ROS workspace mounted at `/home/ws`. Stage any selected SDF from outside the mount in that directory and make its referenced assets resolvable in the container. Use the corresponding container paths for simulation. If a supplied world lacks required Gazebo systems, collision geometry, or scene objects, add the smallest change that satisfies the scenario in a copy in that same fixture directory. Preserve existing geometry and plugins, and add the Gazebo Sensors system once when the selected drone needs rendering sensors. Check the additions, spawn pose, and flight clearance, then validate the completed copy with `gz sdf -k` in the development container.
 
-Use `build_world.objects` for preset furniture and pillars in an empty configurator room. Use `build_world.model_includes` to add custom models, including to populated worlds. For a workspace model, place its `model.config`, `model.sdf`, and assets under `/home/ws/models/<name>/` and use `model://<name>`. Save the world copy beside its base when it references relative assets. Custom model placements use explicit ENU positions in metres and roll, pitch, and yaw in radians. The preset room footprint checks apply to `objects`.
+Athena adds its generated fixture and runtime paths to the checkout's local Git exclusions, including fixture directories created before the first run.
+
+When `build_world` copies a scene to another directory, it writes explicit paths for resources resolved beside the source SDF. Keep those resources in place when running the generated scene.
+
+Use `build_world.objects` for preset furniture and pillars in an empty configurator room. Use `build_world.model_includes` to add custom models, including to populated worlds. For a workspace model, place its `model.config`, `model.sdf`, and assets under `/home/ws/models/<name>/` and use `model://<name>`. Custom model placements use explicit ENU positions in metres and roll, pitch, and yaw in radians. The preset room footprint checks apply to `objects`.
 
 This `model_includes` entry places the bundled AprilTag 36h11 ID 0 at one metre height. The black-edged marker is 0.24 m across on a 0.30 m white square. The visible face points along local +Z, so the pitch here faces it along world +X.
 

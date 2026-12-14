@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from workspace import (
     resolve_workspace,
     restore_px4_msgs,
     save_px4_msgs,
+    save_replay_px4_msgs,
     stage_dependencies,
     workspace_lock,
 )
@@ -84,6 +86,21 @@ def test_stages_all_three_manifests_and_reuses_shared_entries(tmp_path) -> None:
     with pytest.raises(ValueError, match="files were preserved"):
         stage_dependencies(platform, workspace, "aaa")
     assert (workspace / paths[1] / "code.py").read_text() == "locally edited"
+
+
+def test_precreated_athena_fixtures_and_results_do_not_dirty_the_checkout(tmp_path) -> None:
+    _commit(tmp_path)
+    athena = tmp_path / "agent/athena"
+    fixture = athena / "fixtures/hover/world.sdf"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text('<sdf version="1.8"><world name="environment"/></sdf>')
+    with workspace_lock(tmp_path):
+        assert git(tmp_path, "status", "--porcelain", "--untracked-files=all") == ""
+        prepare_directories(tmp_path)
+        (athena / "INDEX.md").touch()
+        (athena / "tests").mkdir()
+        (athena / "tests/hover.py").touch()
+    assert git(tmp_path, "status", "--porcelain", "--untracked-files=all") == "?? agent/athena/tests/hover.py"
 
 
 def test_conflicting_pins_fail_before_staging(tmp_path) -> None:
@@ -183,6 +200,17 @@ def test_px4_msgs_build_is_cached_and_restored_with_its_timestamps(tmp_path, mon
     stage_dependencies(platform, fresh, "px4")
     assert not restore_px4_msgs(fresh, cache)
 
+    replay = tmp_path / "replay"
+    (replay / "src").mkdir(parents=True)
+    assert restore_px4_msgs(replay, cache, source_only=True)
+    assert git(replay / "src/vendor/px4_msgs", "rev-parse", "HEAD") == sha
+    assert not (replay / "build").exists()
+    assert not (replay / "install").exists()
+    # A later build in the replay workspace still reuses the cached build.
+    assert restore_px4_msgs(replay, cache)
+    assert (replay / "build/px4_msgs/generated.cpp").stat().st_mtime == 1_000_000
+    assert not restore_px4_msgs(replay, cache)
+
 
 def test_px4_msgs_cache_is_not_saved_from_an_incomplete_build(tmp_path) -> None:
     workspace = tmp_path / "task"
@@ -191,3 +219,47 @@ def test_px4_msgs_cache_is_not_saved_from_an_incomplete_build(tmp_path) -> None:
     cache = tmp_path / "cache/entry"
     assert not save_px4_msgs(workspace, cache)
     assert not cache.exists()
+
+
+@pytest.mark.parametrize("pinned_cache", ["shared", "replay", None])
+def test_test_runner_selects_only_the_cache_for_the_platform_pin(tmp_path, monkeypatch, pinned_cache) -> None:
+    platform = tmp_path / "platform"
+    _manifest(platform, "groundstation.repos", {"src/vendor/px4_msgs": _pin(tmp_path, "a" * 40)})
+    monkeypatch.setenv("ATHENA_PLATFORM_ROOT", str(platform))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    image_id = "sha256:0123456789abcdef"
+    expected = px4_msgs_cache(platform, image_id)
+    obsolete = expected.with_name("000000000001-0123456789ab-replay")
+    for cache in [obsolete, expected] if pinned_cache == "shared" else [obsolete]:
+        setup = cache / "install/px4_msgs/share/px4_msgs/local_setup.bash"
+        setup.parent.mkdir(parents=True)
+        setup.touch()
+    if pinned_cache == "replay":
+        workspace = tmp_path / "workspace"
+        install = "agent/athena/simulation/test-run/workspace_install"
+        setup = workspace / install / "px4_msgs/share/px4_msgs/local_setup.bash"
+        setup.parent.mkdir(parents=True)
+        setup.write_text("# Replay-built setup")
+        save_replay_px4_msgs(workspace, expected, f"/home/ws/{install}")
+        assert not expected.exists()
+        expected = expected.with_name(expected.name + "-replay")
+        assert (expected / "install/px4_msgs/share/px4_msgs/local_setup.bash").read_text() == setup.read_text()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    docker = bin_dir / "docker"
+    docker.write_text(f'#!/bin/sh\nif [ "$1" = image ]; then echo {image_id}; else printf "%s\\n" "$@"; fi\n')
+    uv = bin_dir / "uv"
+    uv.write_text(f'#!/bin/sh\nshift 3\nexec "{sys.executable}" "$@"\n')
+    for executable in (docker, uv):
+        executable.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    script = Path(__file__).resolve().parents[1] / "scripts/run_tests.sh"
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, check=False)
+    if pinned_cache:
+        assert result.returncode == 0, result.stderr
+        assert f"{expected}:/px4cache:ro" in result.stdout.splitlines()
+    else:
+        assert result.returncode == 1
+        assert str(expected) in result.stderr
+        assert not result.stdout

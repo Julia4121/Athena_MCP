@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import time
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -24,14 +25,41 @@ def stop_group(process: subprocess.Popen, *, grace: float = 8.0) -> int:
     """
 
     _signal_group(process.pid, signal.SIGTERM)
-    try:
-        return process.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        process.poll()  # Reap the leader, which can exit before its children.
+        if not _group_active(process.pid):
+            return process.wait()
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    if _group_active(process.pid):
         _signal_group(process.pid, signal.SIGKILL)
-        return process.wait()
+    process.wait()
+    _wait_for_groups([process.pid], 2)
+    return process.returncode
 
 
-def pid_active(pid: int) -> bool:
+def _group_active(pgid: int) -> bool:
+    """Check Linux process-group membership, excluding zombies."""
+
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        with suppress(FileNotFoundError, ProcessLookupError, PermissionError):
+            fields = path.read_text(errors="replace").rpartition(")")[2].split(maxsplit=3)
+            if len(fields) >= 3 and fields[0] != "Z" and fields[2] == str(pgid):
+                return True
+    return False
+
+
+def _wait_for_groups(groups: list[int], grace: float) -> None:
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and any(_group_active(group) for group in groups):
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+
+def _pid_active(pid: int) -> bool:
     """Whether a process exists and is not a zombie."""
 
     try:
@@ -41,18 +69,34 @@ def pid_active(pid: int) -> bool:
     return raw.rsplit(")", 1)[1].split()[0] != "Z"
 
 
+def _active(pid: int) -> bool:
+    # A recorded PID need not lead a group (a ros2 launch Node shares the launch's group).
+    return _group_active(pid) or _pid_active(pid)
+
+
+def _signal(pid: int, signal_number: int) -> None:
+    _signal_group(pid, signal_number)
+    with suppress(ProcessLookupError):
+        os.kill(pid, signal_number)
+
+
 def stop_groups(pids: dict[str, int], *, grace: float = 5.0) -> dict[str, bool]:
-    """Stop process groups that this process did not start; return which leaders remain."""
+    """Stop groups started elsewhere and report which groups or processes remain active."""
 
     for pid in pids.values():
-        _signal_group(pid, signal.SIGTERM)
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline and any(pid_active(pid) for pid in pids.values()):
-        time.sleep(0.1)
+        _signal(pid, signal.SIGTERM)
+    _wait_until_stopped(list(pids.values()), grace)
     for pid in pids.values():
-        if pid_active(pid):
-            _signal_group(pid, signal.SIGKILL)
-    return {name: pid_active(pid) for name, pid in pids.items()}
+        if _active(pid):
+            _signal(pid, signal.SIGKILL)
+    _wait_until_stopped(list(pids.values()), 2)
+    return {name: _active(pid) for name, pid in pids.items()}
+
+
+def _wait_until_stopped(pids: list[int], grace: float) -> None:
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and any(_active(pid) for pid in pids):
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
 
 
 def tail(path: Path, limit: int = 4000) -> str:

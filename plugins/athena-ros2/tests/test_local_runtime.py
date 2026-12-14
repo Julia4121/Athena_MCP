@@ -1,5 +1,7 @@
 """Run Athena tools in-process when the caller's image already provides ROS, Gazebo, and PX4."""
 
+import json
+
 import anyio
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -61,3 +63,25 @@ def test_dev_exec_can_import_bundled_sim_bringup(monkeypatch):
         "/home/ws/extra", str(server.BUNDLED_SCAFFOLD), str(server.BUNDLED_SCAFFOLD.parent / "atlas_bringup"),
     ]
     assert (server.BUNDLED_SCAFFOLD / "sim_bringup" / "checks.py").is_file()
+
+
+def test_simulation_tool_startup_timeout_leaves_an_evaluation(monkeypatch, tmp_path):
+    registered = []
+    monkeypatch.delenv("ATHENA_LOCAL_RUNTIME", raising=False)
+    monkeypatch.setenv("ATHENA_WORKSPACE", str(tmp_path))
+    monkeypatch.setattr(server.mcp, "add_tool", registered.append)
+    monkeypatch.setitem(server.WORKER_TOOLS, "run_simulation_test", server.run_simulation_test)
+    monkeypatch.setattr(server, "runtimes", {})
+
+    def fail_to_start(**_):
+        raise TimeoutError("Simulation container startup expired")
+
+    monkeypatch.setattr(server, "DevelopmentContainer", fail_to_start)
+    server.development_tool(server.run_simulation_test)
+    with pytest.raises(ToolError, match="startup expired"):
+        anyio.run(lambda: registered[0]("test.sdf", server.SpawnPose(x_m=0, y_m=0, z_m=0), ["true"]))
+    log = next(tmp_path.glob("agent/evaluation/*/events.jsonl"))
+    events = [json.loads(line) for line in log.read_text().splitlines()]
+    assert events[-1]["outcome"] == "timeout"
+    assert "simulation" in events[-1]["phase_seconds"]
+    assert all(row["event"] != "artifact" for row in events)

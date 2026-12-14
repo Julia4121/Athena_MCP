@@ -21,7 +21,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -29,8 +29,15 @@ from urllib.request import Request, urlopen
 
 from atlas_stage import read_scenario, stage_atlas
 from development_container import IMAGE, DevelopmentContainer
+from evaluation_log import EvaluationLog, measured, record_observed_waits
 from processes import stop_group, tail
-from runs import SHORT_ID, folder_name, update_index
+from runs import (
+    JOB_WORKER_LOCK,
+    SHORT_ID,
+    folder_name,
+    observed_job_status,
+    update_index,
+)
 from scaffold.atlas_bringup.atlas_bringup.config import (
     DEFAULT_FENCE_PROFILE,
     FENCE_CONFIG_NAME,
@@ -49,6 +56,7 @@ from scaffold.atlas_bringup.atlas_bringup.fence import (
 from scaffold.atlas_bringup.atlas_bringup.portable_maneuvers import waypoint_north_east
 from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
     SCENARIO_PASS_NAME,
+    atlas_flight_code_digest,
     portable_digest,
     verify_scenario_pass,
 )
@@ -91,6 +99,7 @@ BRIDGE_URL = "http://127.0.0.1:8765"
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=5")
 PI_WORKSPACE = "~/drone-platform/workspace"
 PI_TEST_RUNS = PurePosixPath("/home/pi/drone-platform/test-runs")
+BENCH_READY_FILE = "arming-watch-ready.flag"
 PI_ROS_SETUP = "source /opt/ros/jazzy/setup.bash && source $HOME/drone-platform/workspace/install/setup.bash"
 CONTAINER_ROS_SETUP = "source /opt/ros/jazzy/setup.bash && source /home/ws/install/setup.bash"
 # Job kinds and the result each must hold before a later job may use it.
@@ -105,7 +114,7 @@ FENCE_MODULE = Path(__file__).resolve().parent / "scaffold/atlas_bringup/atlas_b
 REQUIRED_DEPLOYMENT_INPUTS = ("repository_path", "package_name", "source_sha", "platform_sha", "simulation_result_path")
 DEPLOYMENT_INPUTS = (
     *REQUIRED_DEPLOYMENT_INPUTS,
-    "scenario_id", "pi_launch_file", "pi_launch_arguments", "environment_launch_arguments",
+    "world_sha256", "scenario_id", "pi_launch_file", "pi_launch_arguments", "environment_launch_arguments",
 )
 
 
@@ -350,6 +359,7 @@ class SimulationEvidence:
     scenario_id: str
     launch_file: str
     launch_arguments: dict[str, str]
+    proof_sha256: str | None = None
 
 
 def _verified_simulation(
@@ -395,13 +405,18 @@ def _verified_simulation(
         raise ValueError("Simulation must record the installed launch of the deployed ROS package")
     if launch.get("package") != package:
         raise ValueError("Simulation launched a different ROS package than the requested deployment")
-    proof = _replay_proof(result_path, inputs)
-    if proof.get("status") != "passed" or proof.get("scenario_id") != scenario_id:
+    proof_data = _replay_proof_bytes(result_path, inputs)
+    proof = json.loads(proof_data)
+    if not isinstance(proof, dict) or proof.get("status") != "passed" or proof.get("scenario_id") != scenario_id:
         raise ValueError("The simulation did not record a passing replay of its AAA scenario")
     arguments = launch.get("arguments", {})
     if not isinstance(arguments, dict) or any(not name or not isinstance(value, str) for name, value in arguments.items()):
         raise ValueError("Simulation launch arguments must map names to strings")
-    return SimulationEvidence(str(result_path), hashlib.sha256(data).hexdigest(), scenario_id, launch_file, arguments)
+    _require_fresh_application(result)
+    return SimulationEvidence(
+        str(result_path), hashlib.sha256(data).hexdigest(), scenario_id, launch_file, arguments,
+        hashlib.sha256(proof_data).hexdigest(),
+    )
 
 
 def _launch_arguments(arguments: list[str]) -> dict[str, str]:
@@ -435,9 +450,22 @@ def _planned_pi_launch(evidence: SimulationEvidence, request: dict) -> list[str]
     return arguments
 
 
-def _require_simulation_digest(path: Path, evidence: SimulationEvidence) -> None:
-    if path != Path(evidence.path) or hashlib.sha256(path.read_bytes()).hexdigest() != evidence.sha256:
+def _require_fresh_application(result: dict) -> None:
+    if not (result.get("artifacts") or {}).get("workspace_install"):
+        raise ValueError("Replay the AAA scenario with a clean workspace install before using it as evidence.")
+
+
+def _require_simulation_digest(path: Path, evidence: SimulationEvidence) -> dict:
+    data = path.read_bytes()
+    if path != Path(evidence.path) or hashlib.sha256(data).hexdigest() != evidence.sha256:
         raise ValueError("The passing simulation result changed. Validate the current result in deployment preflight again.")
+    if evidence.proof_sha256 is not None:
+        proof_path = path.with_name(SCENARIO_PASS_NAME)
+        if not proof_path.is_file() or hashlib.sha256(proof_path.read_bytes()).hexdigest() != evidence.proof_sha256:
+            raise ValueError("The Atlas replay proof changed. Run deployment preflight again.")
+    result = json.loads(data)
+    _require_fresh_application(result)
+    return result
 
 
 @dataclass(frozen=True)
@@ -675,6 +703,11 @@ def _validate_deployment(settings: Settings, request: dict, preflight: dict | No
         raise ValueError("The feature checkout origin differs from the platform pin")
     if _published_main(checkout) != source_sha:
         raise ValueError("Publish the feature main commit before Pi deployment")
+    if preflight is None:
+        _validate_replay(replace(settings, platform=platform), checkout, source_sha, package, simulation,
+                         request.get("world_sha256"))
+    elif simulation.proof_sha256 is None:
+        raise ValueError("The deployment preflight needs a verified Atlas replay proof. Run preflight again.")
     return ValidatedDeployment(platform, checkout, platform_url, source_url, simulation, launch_arguments)
 
 
@@ -978,8 +1011,8 @@ def _fence_configuration(settings: Settings, profile: str) -> dict:
     ]))
 
 
-def _replay_proof(result_path: Path, inputs: dict) -> dict:
-    """Return the scenario pass of a simulation that replayed the Atlas scenario."""
+def _replay_proof_bytes(result_path: Path, inputs: dict) -> bytes:
+    """Read the proof from a run that executed the Atlas replay command."""
 
     test_argv = inputs.get("test_argv")
     if not isinstance(test_argv, list) or test_argv[1:3] != list(SCENARIO_REPLAY_COMMAND):
@@ -990,7 +1023,33 @@ def _replay_proof(result_path: Path, inputs: dict) -> dict:
     proof_path = result_path.with_name(SCENARIO_PASS_NAME)
     if not proof_path.is_file():
         raise ValueError("The simulation run did not produce an Atlas scenario pass")
-    return json.loads(proof_path.read_text(encoding="utf-8"))
+    return proof_path.read_bytes()
+
+
+def _replay_proof(result_path: Path, inputs: dict) -> dict:
+    return json.loads(_replay_proof_bytes(result_path, inputs))
+
+
+def _validate_replay(settings: Settings, checkout: Path, sha: str, package: str,
+                     evidence: SimulationEvidence, world_sha256: str | None) -> None:
+    if not isinstance(world_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", world_sha256):
+        raise ValueError("Specify the SHA-256 of the agreed Gazebo world in world_sha256")
+    result_path = Path(evidence.path)
+    result = _require_simulation_digest(result_path, evidence)
+    inputs = result["inputs"]
+    if inputs.get("world_sha256") != world_sha256:
+        raise ValueError("The simulation used a different Gazebo world than the agreed world")
+    proof = _replay_proof(result_path, inputs)
+    profile = proof.get("fence_profile")
+    if profile not in FENCE_PROFILES:
+        raise ValueError("The Atlas replay did not record a valid AAA fence profile")
+    fence = _fence_configuration(settings, profile)
+    with tempfile.TemporaryDirectory(prefix="athena-replay-") as staging:
+        staged, manifest = stage_atlas(Path(staging), checkout, sha, evidence.scenario_id, package)
+        scenario = read_scenario(manifest, evidence.scenario_id, package)
+        module_path = staged / "atlas_bringup/scenarios" / f"{evidence.scenario_id}.py"
+        source = module_path.read_text(encoding="utf-8") if module_path.is_file() else None
+        _scenario_pass(settings, scenario, source, evidence.path, fence)
 
 
 def _scenario_pass(
@@ -1019,6 +1078,17 @@ def _scenario_pass(
     verify_scenario_pass(scenario, module_source, proof)
     if proof.get("fence_profile") != fence["profile"]:
         raise ValueError("The scenario simulation used a different AAA fence profile")
+    if proof.get("fence") != fence:
+        raise ValueError("The scenario simulation used a different saved AAA fence. Replay with the current plan.")
+    world_sha256 = inputs.get("world_sha256")
+    if (
+        not isinstance(world_sha256, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", world_sha256)
+        or proof.get("world_sha256") != world_sha256
+    ):
+        raise ValueError("The Atlas replay proof does not match the Gazebo world in the result")
+    if used.get("COM_RC_IN_MODE") != 1:
+        raise ValueError("The AAA replay requires COM_RC_IN_MODE=1")
     spawn = inputs.get("spawn_pose", {})
     x, y, yaw = fence["takeoff_pose"]
     if not all(isinstance(spawn.get(key), (int, float)) and math.isfinite(spawn[key]) for key in ("x_m", "y_m", "yaw_rad")):
@@ -1255,6 +1325,7 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
         "manifest": str(manifest),
         "atlas_setup": str(atlas_setup),
         "bringup_digest": bringup_digest,
+        "atlas_flight_code_digest": atlas_flight_code_digest(package / "atlas_bringup"),
         "install_digest": install_digest,
         "bringup_build_log": str(build_log),
         "bringup_build_reused": reused,
@@ -1280,8 +1351,11 @@ def _start_pi_launch(
         raise ValueError(f"Unknown arming watch {arm_watch!r}")
     supervisor = f"{remote_dir}/{FEATURE_SUPERVISOR.name}"
     content = base64.b64encode(FEATURE_SUPERVISOR.read_bytes()).decode()
+    flags = [ARM_WATCH_FLAGS[arm_watch]]
+    if arm_watch == ARM_WATCH_ALWAYS:
+        flags.extend(["--ready-file", str(remote_dir / BENCH_READY_FILE)])
     ros = f"{PI_ROS_SETUP} && exec " + shlex.join([
-        "python3", supervisor, ARM_WATCH_FLAGS[arm_watch], "--",
+        "python3", supervisor, *flags, "--",
         "ros2", "launch", package, launch_file, *arguments,
     ])
     command = (
@@ -1340,12 +1414,13 @@ def _supervisor_kill(log: Path) -> str | None:
 
 def _pi_publisher_probe(
     expected: dict[str, str | None], *, pid: int | None = None, baseline: dict | None = None,
-    timeout: int = 2, observe_seconds: int = 0,
+    timeout: int = 2, observe_seconds: int = 0, supervisor_ready_file: str | None = None,
 ) -> dict:
     script = Path(__file__).with_name("bench_probe.py").read_text(encoding="utf-8")
     query = json.dumps({
         "expected": expected, "pid": pid, "baseline": baseline or {},
         "timeout": timeout, "observe_seconds": observe_seconds,
+        "supervisor_ready_file": supervisor_ready_file,
     })
     command = f"{PI_ROS_SETUP} && exec " + shlex.join(["python3", "-c", script, query])
     return json.loads(_ssh(AAA_PI, "bash -lc " + shlex.quote(command), timeout=timeout + 15))
@@ -1389,18 +1464,27 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     publishers: dict = {}
     disarmed = False
     stopped = False
+    supervisor_ready = False
     local_log = job_dir / "pi_check.log"
     log_copied = False
     try:
         _set_job_phase(job_dir, "checking_ros_topics")
         readiness = _pi_publisher_probe(
             expected, pid=pid, baseline=baseline, timeout=duration, observe_seconds=observe_seconds,
+            supervisor_ready_file=str(PurePosixPath(remote_log).with_name(BENCH_READY_FILE)),
         )
         publishers = readiness["publishers"]
-        if not readiness["ready"]:
-            if readiness["missing"]:
-                raise RuntimeError(f"Expected new Pi publishers were absent: {readiness['missing']}")
-            raise RuntimeError(f"Pi launch readiness did not persist for {observe_seconds} seconds")
+        supervisor_ready = readiness.get("supervisor_ready") is True
+        problems = []
+        # Missing publishers come first: a feature that failed to start is the likelier cause.
+        if readiness.get("missing"):
+            problems.append(f"Expected new Pi publishers were absent: {readiness['missing']}")
+        if not supervisor_ready:
+            problems.append("The feature supervisor did not confirm a disarmed PX4 status during the bench check")
+        if not problems and not readiness["ready"]:
+            problems.append(f"Pi launch readiness did not persist for {observe_seconds} seconds")
+        if problems:
+            raise RuntimeError("; ".join(problems))
     except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
         error = f"{type(exc).__name__}: {exc}"
     _set_job_phase(job_dir, "verifying_shutdown")
@@ -1449,6 +1533,7 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
         "pi_launch_stopped": stopped,
         "armed_during_check": supervisor_kill == ARMED_REASON,
         "supervisor_kill": supervisor_kill,
+        "supervisor_ready": supervisor_ready,
         "error": error,
     }
     _write_json(job_dir / "outcome.json", outcome)
@@ -1486,6 +1571,8 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         raise ValueError("The Pi check belongs to another deployment than the AAA preparation")
     if prepared.get("source_sha") != deployed["source_sha"]:
         raise ValueError("AAA preparation belongs to a different feature revision")
+    if prepared.get("atlas_flight_code_digest") != atlas_flight_code_digest():
+        raise ValueError("AAA preparation belongs to a different Atlas version. Prepare AAA again.")
     profile = prepared.get("fence_profile")
     run_id = str(prepared["run_id"])
     scenario_id = prepared["scenario_id"]
@@ -1505,6 +1592,7 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     if profile not in FENCE_PROFILES or fence != _fence_configuration(settings, profile):
         raise ValueError("Platform fence differs from the prepared fence; prepare AAA again")
     vicon = _verify_vicon_selection(settings, prepared.get("vicon"))
+    _deployment_simulation(settings, deployed)
     package = checked["package_name"]
     launch_file = checked["pi_launch_file"]
     launch_arguments = checked["pi_launch_arguments"]
@@ -1632,7 +1720,11 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     return outcome
 
 
-def _await_battery_change(run_id: str, percent: float) -> None:
+class _BatteryChangeCancelled(RuntimeError):
+    pass
+
+
+def _await_battery_change(run_id: str, percent: float, evaluation: EvaluationLog | None = None) -> None:
     endpoint = DASHBOARD_URL + "/api/atlas/operator-prompt"
     prompt = {
         "action": "request", "kind": "battery_change", "run_id": run_id, "id": uuid.uuid4().hex,
@@ -1643,17 +1735,21 @@ def _await_battery_change(run_id: str, percent: float) -> None:
                          headers={"Content-Type": "application/json"}, method="POST"), timeout=5) as response:
         if json.load(response).get("accepted") is not True:
             raise RuntimeError("Atlas dashboard did not accept the battery change prompt")
-    deadline = time.monotonic() + 900
-    while time.monotonic() < deadline:
-        status = _get_json(endpoint)
-        if status.get("run_id") != run_id or status.get("id") != prompt["id"]:
-            raise RuntimeError("The Atlas battery change prompt was superseded")
-        if status.get("answer") == "Battery changed":
-            return
-        if status.get("answer") == "Cancel run":
-            raise RuntimeError("The operator cancelled the battery change and flight")
-        time.sleep(1)
-    raise TimeoutError("The operator did not confirm the Atlas battery change")
+    with measured(evaluation, "battery_change", kind="wait", phase="aaa", interval_id=prompt["id"]) as wait:
+        deadline = time.monotonic() + 900
+        while time.monotonic() < deadline:
+            status = _get_json(endpoint)
+            if status.get("run_id") != run_id or status.get("id") != prompt["id"]:
+                raise RuntimeError("The Atlas battery change prompt was superseded")
+            if status.get("answer") == "Battery changed":
+                return
+            if status.get("answer") == "Cancel run":
+                wait["outcome"] = "cancelled"
+                break
+            time.sleep(1)
+        else:
+            raise TimeoutError("The operator did not confirm the Atlas battery change")
+    raise _BatteryChangeCancelled("The operator cancelled the battery change and flight")
 
 
 def _wait_for_pi_disarm(settings: Settings) -> None:
@@ -1669,7 +1765,9 @@ def _wait_for_pi_disarm(settings: Settings) -> None:
     raise TimeoutError("PX4 disarm could not be verified after the battery change")
 
 
-def _flight_with_battery_recovery(settings: Settings, job_dir: Path, request: dict) -> dict:
+def _flight_with_battery_recovery(
+    settings: Settings, job_dir: Path, request: dict, evaluation: EvaluationLog | None = None,
+) -> dict:
     attempt_dir = job_dir
     battery_changes = []
     while True:
@@ -1692,7 +1790,10 @@ def _flight_with_battery_recovery(settings: Settings, job_dir: Path, request: di
         battery_changes.append({"battery_percent": percent, "artifact_dir": outcome["artifact_dir"]})
         _write_json(job_dir / "outcome.json", {**outcome, "battery_changes": battery_changes})
         _set_job_phase(job_dir, "battery_change", battery_percent=percent)
-        _await_battery_change(outcome["run_id"], percent)
+        if evaluation:
+            _await_battery_change(outcome["run_id"], percent, evaluation=evaluation)
+        else:
+            _await_battery_change(outcome["run_id"], percent)
         _set_job_phase(job_dir, "battery_recovery", battery_percent=None, started_at=time.time())
         _wait_for_pi_disarm(settings)
         prepared = _job_result(settings, request, "prepare")
@@ -1732,27 +1833,69 @@ def _job_label(settings: Settings, payload: dict) -> str | None:
     return None
 
 
+def _job_evaluation(settings: Settings, payload: dict) -> tuple[EvaluationLog, bool]:
+    """Follow the deployment request or the replay result to its evaluation."""
+    evaluation_id = None
+    try:
+        if simulation := payload.get("simulation_result_path"):
+            result = json.loads(_simulation_result_path(settings, simulation).read_text(encoding="utf-8"))
+            evaluation_id = result.get("evaluation_id")
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    evaluation = EvaluationLog.existing(settings.workspace, evaluation_id)
+    if evaluation is not None and not evaluation.finished():
+        return evaluation, False
+    for key in ("deploy_job_id", "prepare_job_id", "check_job_id"):
+        if predecessor := payload.get(key):
+            with suppress(OSError, ValueError, TypeError, AttributeError):
+                request = json.loads((_job_dir(settings, predecessor) / "request.json").read_text(encoding="utf-8"))
+                evaluation = EvaluationLog.existing(settings.workspace, request.get("evaluation_id"))
+                if evaluation and not evaluation.finished():
+                    return evaluation, request.get("standalone_evaluation") is True
+    evaluation = EvaluationLog.start(settings.workspace, "athena_aaa")
+    for phase in ("planning", "ros_coding"):
+        evaluation.mark("phase_skipped", phase=phase, outcome="skipped")
+    return evaluation, True
+
+
 def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[str, str]:
     if kind not in JOB_KINDS:
         raise ValueError(f"Unknown AAA job kind: {kind}")
     settings = Settings.from_env(project_dir)
     with workspace_lock(settings.workspace):
         settings.jobs.mkdir(parents=True, exist_ok=True)
-    job_id = uuid.uuid4().hex
-    label = _job_label(settings, payload)
-    job_dir = settings.jobs / folder_name(kind, label, job_id)
-    job_dir.mkdir()
-    request = {"job_id": job_id, "kind": kind, "label": label, "payload": payload, "workspace": str(settings.workspace)}
-    request_path = job_dir / "request.json"
-    _write_json(request_path, request)
-    _write_json(job_dir / "status.json", {"job_id": job_id, "kind": kind, "state": "queued"})
-    update_index(settings.workspace)
-    with (job_dir / "worker.log").open("ab") as log:
-        subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--run-job", str(request_path)],
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-        )
-    return {"job_id": job_id, "status_path": str(job_dir / "status.json")}
+        job_id = uuid.uuid4().hex
+        label = _job_label(settings, payload)
+        started = datetime.now().astimezone()
+        job_dir = settings.jobs / folder_name(kind, label, job_id, started)
+        job_dir.mkdir()
+        evaluation, standalone = _job_evaluation(settings, payload)
+        request = {"job_id": job_id, "kind": kind, "label": label, "started_at": started.timestamp(),
+                   "payload": payload, "workspace": str(settings.workspace),
+                   "evaluation_id": evaluation.id, "standalone_evaluation": standalone}
+        request_path = job_dir / "request.json"
+        _write_json(request_path, request)
+        _write_json(job_dir / "status.json", {"job_id": job_id, "kind": kind, "state": "queued"})
+        update_index(settings.workspace)
+    evaluation.mark("operation_started", interval_id=job_id, phase="aaa", job=kind)
+    if standalone:
+        evaluation.mark("phase_started", interval_id="aaa", phase="aaa")
+    try:
+        with (job_dir / "worker.log").open("ab") as log:
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "--run-job", str(request_path)],
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+    except OSError:
+        evaluation.mark("operation_finished", interval_id=job_id, phase="aaa", job=kind, outcome="failed")
+        if standalone and kind == "flight":
+            evaluation.mark("phase_finished", interval_id="aaa", phase="aaa", outcome="failed")
+            evaluation.finish("failed")
+        raise
+    return {
+        "job_id": job_id, "status_path": str(job_dir / "status.json"),
+        "evaluation_id": evaluation.id, "evaluation_log": evaluation.relative_path,
+    }
 
 
 def _set_job_phase(job_dir: Path, phase: str, **details: object) -> None:
@@ -1831,9 +1974,10 @@ def read_job(
     baseline = after_revision
     timed_out = False
     while True:
-        status = json.loads(status_path.read_text(encoding="utf-8"))
+        status = observed_job_status(status_path, json.loads(status_path.read_text(encoding="utf-8")))
         status.setdefault("phase", status["state"])
-        _dashboard_status(status, 0.5 if wait_seconds else 2)
+        if status["phase"] != "worker_interrupted":
+            _dashboard_status(status, 0.5 if wait_seconds else 2)
         # Keep the revision stable while telemetry and log lines are changing.
         progress = {key: status.get(key) for key in (
             "job_id", "state", "phase", "active_step_id", "operator_action",
@@ -1879,6 +2023,37 @@ def current_preparation() -> Path:
     return _aaa_runtime_directory() / "prepared.json"
 
 
+def _link_job_result(
+    evaluation: EvaluationLog, settings: Settings, job_dir: Path, kind: str, job_id: str, outcome: str,
+    result: dict,
+) -> None:
+    simulation = None
+    with suppress(OSError, ValueError, TypeError, AttributeError):
+        if raw_path := result.get("simulation_result"):
+            simulation = evaluation.ref(_simulation_result_path(settings, raw_path))
+            evaluation.artifact("simulation", simulation, role="aaa_rehearsal", job_id=job_id)
+    evaluation.artifact(
+        "aaa", job_dir / "status.json", role="aaa_job_status", job=kind, job_id=job_id,
+        outcome=outcome, simulation_result=simulation,
+    )
+    if kind != "flight":
+        return
+    for folder in (job_dir, *sorted(job_dir.glob("resume-*"))):
+        flight_path = folder / "flight" / "result.json"
+        with suppress(OSError, ValueError, TypeError, AttributeError):
+            flight_result = json.loads(flight_path.read_text(encoding="utf-8"))
+            evaluation.artifact(
+                "aaa", flight_path, role="aaa_result", job_id=job_id,
+                outcome=flight_result.get("status"), simulation_result=simulation,
+                source_revision=result.get("deployed_source_sha"), scenario_id=flight_result.get("scenario_id"),
+            )
+            record_observed_waits(evaluation, flight_result.get("operator_waits") or [], evaluation.ref(flight_path))
+    if (job_dir / "outcome.json").is_file():
+        evaluation.artifact(
+            "aaa", job_dir / "outcome.json", role="aaa_outcome", job_id=job_id, simulation_result=simulation,
+        )
+
+
 def run_job(request_path: Path) -> None:
     job_dir = request_path.parent
     request = json.loads(request_path.read_text(encoding="utf-8"))
@@ -1886,17 +2061,34 @@ def run_job(request_path: Path) -> None:
     kind = request["kind"]
     payload = request["payload"]
     status_path = job_dir / "status.json"
-    try:
-        settings = Settings.from_env(workspace=Path(request["workspace"]).resolve())
-        if job_dir.resolve() != _job_dir(settings, job_id).resolve():
-            raise ValueError("AAA job does not belong to the requested workspace")
-        runtime = _aaa_runtime_directory()
-        runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with hardware_lease().open("a") as lease:
+    workspace = Path(request["workspace"]).resolve()
+    evaluation = EvaluationLog.existing(workspace, request.get("evaluation_id"))
+    standalone = request.get("standalone_evaluation") is True
+    result: dict = {}
+    outcome = "inconclusive"
+    settings = None
+    if evaluation:
+        evaluation.mark("operation_started", interval_id=job_id, phase="aaa", job=kind)
+        if standalone:
+            evaluation.mark("phase_started", interval_id="aaa", phase="aaa")
+    with ExitStack() as stack:
+        try:
+            settings = Settings.from_env(workspace=workspace)
+            if job_dir.resolve() != _job_dir(settings, job_id).resolve():
+                raise ValueError("AAA job does not belong to the requested workspace")
+            runtime = _aaa_runtime_directory()
+            runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # Finalization uses the same lease. Keep it through the terminal status write.
+            lease = stack.enter_context(hardware_lease().open("a"))
             try:
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise RuntimeError("Another Athena job is using the physical AAA setup.") from exc
+                raise RuntimeError(
+                    "Another Athena job, or finalize_runs, holds the physical AAA setup lease. Retry when it ends."
+                ) from exc
+            # Status readers use this job's lock even when another job owns the hardware lease.
+            worker = stack.enter_context((job_dir / JOB_WORKER_LOCK).open("a"))
+            fcntl.flock(worker, fcntl.LOCK_EX)
             _write_json(status_path, {
                 "job_id": job_id, "kind": kind, "state": "running", "started_at": time.time(),
                 "run_id": job_id if kind == "prepare" else payload.get("prepare_job_id"),
@@ -1918,22 +2110,43 @@ def run_job(request_path: Path) -> None:
                 if not prepared.is_file() or json.loads(prepared.read_text(encoding="utf-8")) != expected:
                     raise ValueError("Use the current AAA preparation job for this workspace.")
                 with workspace_lock(settings.workspace):
-                    result = _flight_with_battery_recovery(settings, job_dir, payload)
+                    if evaluation:
+                        result = _flight_with_battery_recovery(settings, job_dir, payload, evaluation=evaluation)
+                    else:
+                        result = _flight_with_battery_recovery(settings, job_dir, payload)
             else:
                 raise ValueError(f"Unknown AAA job kind: {kind}")
             _write_json(status_path, {"job_id": job_id, "kind": kind, "state": "succeeded", "result": result})
-        update_index(settings.workspace)
-    except Exception as exc:
-        status = {
-            "job_id": job_id, "kind": kind, "state": "failed",
-            "error": f"{type(exc).__name__}: {exc}",
-        }
-        outcome = job_dir / "outcome.json"
-        if outcome.is_file():
-            status["outcome"] = json.loads(outcome.read_text(encoding="utf-8"))
-        _write_json(status_path, status)
-        update_index(Path(request["workspace"]))
-        raise
+            outcome = "passed"
+        except Exception as exc:
+            if isinstance(exc, _BatteryChangeCancelled):
+                outcome = "cancelled"
+            elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                outcome = "timeout"
+            else:
+                outcome = "failed"
+            status = {
+                "job_id": job_id, "kind": kind, "state": "failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            outcome_path = job_dir / "outcome.json"
+            if outcome_path.is_file():
+                status["outcome"] = result = json.loads(outcome_path.read_text(encoding="utf-8"))
+                if result.get("runner_result", {}).get("status") == "cancelled":
+                    outcome = "cancelled"
+            _write_json(status_path, status)
+            raise
+        finally:
+            update_index(workspace)
+            if evaluation:
+                evaluation.mark("operation_finished", interval_id=job_id, phase="aaa", job=kind, outcome=outcome)
+                if settings:
+                    _link_job_result(evaluation, settings, job_dir, kind, job_id, outcome, result)
+                # Only the flight ends a standalone attempt. A failed deploy, prepare, or check can be
+                # retried, and the retry rejoins this evaluation through its predecessor job.
+                if standalone and kind == "flight":
+                    evaluation.mark("phase_finished", interval_id="aaa", phase="aaa", outcome=outcome)
+                    evaluation.finish(outcome)
 
 
 def main() -> None:

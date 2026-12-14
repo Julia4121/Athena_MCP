@@ -23,6 +23,7 @@ from typing import Any
 from urllib.request import urlopen
 
 import rclpy
+import yaml
 from geometry_msgs.msg import PoseStamped
 from px4_msgs.msg import (
     BatteryStatus,
@@ -746,7 +747,7 @@ def _start_recorder(
             "record",
             "--output",
             str(artifact_dir / "rosbag"),
-            *_recording_topics(manifest, pose_topic),
+            "--topics", *_recording_topics(manifest, pose_topic),
         ],
         stdout=log,
         stderr=subprocess.STDOUT,
@@ -776,6 +777,42 @@ def _stop_process(process: subprocess.Popen[Any] | None, timeout: float = 8) -> 
         except ProcessLookupError:
             return
         process.wait(timeout=3)
+
+
+def _finish_recording(process: subprocess.Popen[str], artifact_dir: Path) -> Path:
+    """Stop the recorder after landing and verify it wrote core flight telemetry."""
+
+    if process.poll() is not None:
+        raise RuntimeError("Rosbag exited before the flight ended. Inspect rosbag.log.")
+    _stop_process(process)
+    bag = artifact_dir / "rosbag"
+    try:
+        metadata = yaml.safe_load((bag / "metadata.yaml").read_text())["rosbag2_bagfile_information"]
+        files = metadata["relative_file_paths"]
+        recorded = {
+            item["topic_metadata"]["name"] for item in metadata["topics_with_message_count"]
+            if item["message_count"] > 0
+        }
+        required = {
+            px4_topic_for_message("/fmu/out/vehicle_status", VehicleStatus),
+            px4_topic_for_message("/fmu/out/vehicle_land_detected", VehicleLandDetected),
+            px4_topic_for_message("/fmu/out/vehicle_local_position", VehicleLocalPosition),
+        }
+        if not files or not all((bag / name).stat().st_size > 0 for name in files) or required - recorded:
+            raise ValueError("Missing bag files or core PX4 samples")
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise RuntimeError(f"Rosbag could not be verified: {exc}. Inspect rosbag.log.") from exc
+    return bag
+
+
+def _flight_evidence_issue(result: dict[str, Any], recorder: subprocess.Popen[str], artifact_dir: Path) -> str | None:
+    try:
+        result["bag"] = str(_finish_recording(recorder, artifact_dir))
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+    if not result["airborne_observed"]:
+        return "PX4 never reported an airborne state after arming."
+    return None
 
 
 def _land_and_wait(
@@ -1140,8 +1177,10 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
         "attempt": args.attempt,
         "status": "pending",
         "flight_started": False,
+        "airborne_observed": False,
         "landing_confirmed": False,
         "artifact_dir": str(artifact_dir),
+        "operator_waits": [],
     }
     with _supervisor(args.vicon_pose_topic) as node:
         node.fence_profile = fence["profile"]
@@ -1152,7 +1191,7 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
             manifest["scenarios"], args.run_id, node.publish
         )
 
-        def request_confirmation() -> str:
+        def request_confirmation() -> tuple[str, int]:
             """Show a fresh approval request and wait for live readiness."""
 
             nonce = reporter.request_scenario_confirmation(args.scenario_id)
@@ -1161,7 +1200,7 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
             _wait_ready(
                 node, args.run_id, args.scenario_id, args.bridge_url, artifact_dir, child
             )
-            return nonce
+            return nonce, time.time_ns()
 
         recorder: subprocess.Popen[str] | None = None
         child: subprocess.Popen[str] | None = None
@@ -1176,15 +1215,24 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
                     )
                 time.sleep(0.1)
             child = _start_child(args.scenario_id, args.manifest, artifact_dir, args.run_id, node.pose_topic)
-            nonce = request_confirmation()
+            nonce, approval_started_ns = request_confirmation()
             recorder = _start_recorder(manifest, artifact_dir, node.pose_topic)
             while not result["flight_started"]:
-                _wait_for_approval(
-                    node, reporter, args.scenario_id, args.bridge_url, nonce, child
-                )
+                approval = "failed"
+                try:
+                    _wait_for_approval(node, reporter, args.scenario_id, args.bridge_url, nonce, child)
+                    approval = "complete"
+                except _Cancelled:
+                    approval = "cancelled"
+                    raise
+                finally:
+                    result["operator_waits"].append({
+                        "wait": "dashboard_approval", "started_ns": approval_started_ns,
+                        "finished_ns": time.time_ns(), "outcome": approval,
+                    })
                 checked = _checked_before_arming(node)
                 if checked is None:
-                    nonce = request_confirmation()
+                    nonce, approval_started_ns = request_confirmation()
                     continue
                 result["preflight"] = _preflight_record(node, *checked, nonce)
                 result["preflight"]["fence"] = fence
@@ -1192,17 +1240,25 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
                 _check_prearm(node, child)
                 battery_percent = node.monitor.battery_percent()
                 if battery_percent is None or node.monitor.prearm_issue():
-                    nonce = request_confirmation()
+                    nonce, approval_started_ns = request_confirmation()
                     continue
+                if recorder.poll() is not None:
+                    raise RuntimeError("Rosbag exited before arming. Inspect rosbag.log.")
                 arm_requested_at = time.monotonic()
                 node.command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0)
                 reporter.arm_requested()
+                arming_wait_started_ns = time.time_ns()
                 arm_deadline = time.monotonic() + RUNNER_ARM_AUTH_TIMEOUT_SECONDS
                 while (
                     time.monotonic() < arm_deadline
                     and node.monitor.armed_seen_at < arm_requested_at
                 ):
                     time.sleep(0.1)
+                result["operator_waits"].append({
+                    "wait": "arming_acknowledgment", "started_ns": arming_wait_started_ns,
+                    "finished_ns": time.time_ns(),
+                    "outcome": "complete" if node.monitor.armed_seen_at >= arm_requested_at else "timeout",
+                })
                 if node.monitor.armed_seen_at >= arm_requested_at:
                     if not node.armed():
                         return _fail_in_flight(
@@ -1227,15 +1283,20 @@ def run_attempt(args: argparse.Namespace) -> dict[str, Any]:
                     _land_and_wait(node, reporter, "Arm status uncertain after SH timeout", artifact_dir, child)
                     raise RuntimeError("Arm status was uncertain after the SH timeout")
                 _battery_refusal(node)
-                nonce = request_confirmation()
+                nonce, approval_started_ns = request_confirmation()
             reporter.start_scenario(args.scenario_id)
             (artifact_dir / "start.flag").touch()
             error = _watch_child(node, reporter, scenario, child, artifact_dir)
             if error:
                 return _fail_in_flight(node, reporter, result, error, artifact_dir, child)
             _land_and_wait(node, reporter, None, artifact_dir, child)
-            result["status"] = "passed"
             result["landing_confirmed"] = True
+            result["airborne_observed"] = node.monitor.airborne_seen_at >= arm_requested_at
+            if evidence_issue := _flight_evidence_issue(result, recorder, artifact_dir):
+                result.update(status="failed", error=evidence_issue)
+                reporter.finish_scenario(succeeded=False, message=evidence_issue)
+                return result
+            result["status"] = "passed"
             reporter.finish_scenario(succeeded=True)
             return result
         except BatteryChangeRequired as exc:

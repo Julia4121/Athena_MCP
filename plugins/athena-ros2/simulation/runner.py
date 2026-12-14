@@ -14,14 +14,19 @@ import subprocess
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 
 from atlas_stage import atlas_build_args, stage_atlas
+from evaluation_log import EvaluationLog
 from processes import stop_group, stop_groups, tail
-from runs import folder_name, update_index
-from scaffold.sim_bringup.sim_bringup.feature_supervisor import ARM_WATCH_FLAGS, ARM_WATCH_WITHOUT_ATLAS
+from runs import folder_name, simulation_passed, update_index
+from scaffold.sim_bringup.sim_bringup.feature_supervisor import (
+    ARM_WATCH_FLAGS,
+    ARM_WATCH_WITHOUT_ATLAS,
+)
 from simulation import config
 from simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
 from simulation.evidence import (
@@ -73,7 +78,7 @@ class ApplicationLaunch(BaseModel):
 
 
 def _validate_application_launch(
-    application: ApplicationLaunch, workspace: Path, environment: dict[str, str]
+    application: ApplicationLaunch, workspace: Path, environment: dict[str, str], *, workspace_install: Path | None = None,
 ) -> None:
     """Catch package installation mistakes before Gazebo and PX4 start."""
 
@@ -86,7 +91,10 @@ def _validate_application_launch(
     if prefix.returncode:
         raise ValueError(f"Application package {application.package!r} is not installed in the ROS workspace.")
     installed_prefix = Path(prefix.stdout.strip()).resolve()
-    if not installed_prefix.is_relative_to((workspace / "install").resolve()):
+    if workspace_install is not None:
+        if not installed_prefix.is_relative_to(workspace_install.resolve()):
+            raise ValueError(f"Application package {application.package!r} did not resolve to this run's fresh install.")
+    elif not installed_prefix.is_relative_to((workspace / "install").resolve()):
         raise ValueError(f"Application package {application.package!r} is not installed in this workspace.")
     launch_file = installed_prefix / "share" / application.package / "launch" / application.file
     if not launch_file.is_file():
@@ -104,7 +112,7 @@ def _join_paths(*values: str | Path | None) -> str:
     return os.pathsep.join(parts)
 
 
-def ros_runtime_environment(workspace: Path | None = None) -> dict[str, str]:
+def ros_runtime_environment(workspace: Path | None = None, *, clean_ros: bool = False) -> dict[str, str]:
     """Keep the MCP's Python venv out of ROS subprocesses and expose bundled models.
 
     `gz sim` resolves model:// URIs through GZ_SIM_RESOURCE_PATH, while
@@ -113,6 +121,24 @@ def ros_runtime_environment(workspace: Path | None = None) -> dict[str, str]:
 
     environment = os.environ.copy()
     gazebo_model_paths(environment, workspace)
+    if clean_ros:
+        prefixes = [
+            Path(prefix) for name in ("AMENT_PREFIX_PATH", "COLCON_PREFIX_PATH")
+            for prefix in environment.get(name, "").split(os.pathsep) if prefix
+        ]
+        if workspace is not None:
+            prefixes.append(workspace / "install")
+        environment["PATH"] = os.pathsep.join(
+            part for part in environment.get("PATH", "").split(os.pathsep)
+            if part and not any(Path(part).is_relative_to(prefix) for prefix in prefixes)
+        )
+        # The ROS base setup repopulates these without any inherited workspace hooks.
+        for name in (
+            "AMENT_PREFIX_PATH", "AMENT_CURRENT_PREFIX", "COLCON_PREFIX_PATH", "COLCON_CURRENT_PREFIX",
+            "CMAKE_PREFIX_PATH", "ROS_PACKAGE_PATH", "PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH",
+            "PKG_CONFIG_PATH", "CPATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH",
+        ):
+            environment.pop(name, None)
     virtual_env = environment.pop("VIRTUAL_ENV", None)
     environment.pop("UV_PROJECT_ENVIRONMENT", None)
     if virtual_env:
@@ -357,12 +383,7 @@ SIMULATION_HANDOFF = (
 
 
 def _flight_passed(result: dict) -> bool:
-    return (
-        result.get("inputs", {}).get("test_kind") == "flight"
-        and result.get("test_exit_code") == 0
-        and not result.get("diagnostics")
-        and not (result.get("flight_completion") or {}).get("recovery_attempted")
-    )
+    return result.get("inputs", {}).get("test_kind") == "flight" and simulation_passed(result)
 
 
 def _validate_px4_parameters(values: dict[str, int | float] | None) -> dict[str, int | float]:
@@ -581,7 +602,7 @@ def _source_revision(workspace: Path, source_repository_path: str | None) -> dic
     return {"repository_path": str(source), "sha": git(source, "rev-parse", "HEAD"), "dirty": bool(status)}
 
 
-def _require_application_in_source(source_repository_path: str, package: str) -> None:
+def _require_application_in_source(source_repository_path: str, package: str) -> Path:
     source = Path(source_repository_path).expanduser().resolve()
     # Check the feature's files. A dependency checkout or staged harness can sit inside the workspace Git root.
     files = git(source, "ls-files", "--cached", "--others", "--exclude-standard", "-z",
@@ -591,7 +612,7 @@ def _require_application_in_source(source_repository_path: str, package: str) ->
         if not manifest.is_file() or not manifest.resolve().is_relative_to(source):
             continue
         if ET.parse(manifest).getroot().findtext("name") == package:
-            return
+            return manifest.parent
     raise ValueError(f"The application package {package} is not in {source}")
 
 
@@ -614,6 +635,7 @@ class _Run:
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.logs: list = []
         self.env: dict[str, str] | None = None
+        self.workspace_install: Path | None = None
         self._phase_started = time.monotonic()
 
     def close_phase(self) -> None:
@@ -653,16 +675,12 @@ def _check_inputs(
     drone = _resolve_drone_sdf(drone_model, drone_sdf)
     parameters = _validate_px4_parameters(px4_parameters)
     if drone_model == "dev_drone":
-        # An AAA replay also uses AAA's Vicon-only estimator settings.
-        aaa_estimator = aaa_vision_parameters() if aaa else {}
+        aaa_parameters = {**aaa_vision_parameters(), "COM_RC_IN_MODE": 1} if aaa else {}
         if conflicts := sorted(
-            name for name, value in parameters.items() if name in aaa_estimator and value != aaa_estimator[name]
+            name for name, value in parameters.items() if name in aaa_parameters and value != aaa_parameters[name]
         ):
-            raise ValueError(
-                "An AAA replay flies PX4 with AAA's Vicon-only estimator settings; px4_parameters "
-                "must not change " + ", ".join(conflicts) + "."
-            )
-        parameters = {**config.DEV_DRONE_PX4_PARAMETERS, **aaa_estimator, **parameters}
+            raise ValueError("An AAA replay must not change " + ", ".join(conflicts) + ".")
+        parameters = {**config.DEV_DRONE_PX4_PARAMETERS, **aaa_parameters, **parameters}
     _preflight(drone, world, timeout_seconds)
     return drone, parameters
 
@@ -696,41 +714,62 @@ def _prepare_sdfs(run: _Run, drone: Path, world: Path, disable_rendering_sensors
     return effective_drone, effective_world
 
 
-def _build_application(run: _Run, application_launch: ApplicationLaunch | None, aaa: bool = False) -> dict[str, str]:
+def _build_application(
+    run: _Run, application_launch: ApplicationLaunch | None, aaa: bool = False, *,
+    clean: bool = False, application_source: Path | None = None,
+) -> dict[str, str]:
     """Build the application, px4_msgs when present, and for AAA the Vicon bridge; return the ROS environment."""
 
     workspace = run.workspace
-    base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
+    setup = _ros_setup_files(workspace)
+    initial = ros_runtime_environment(workspace if clean else None, clean_ros=clean)
+    base_env = _source_env(setup[:1] if clean else setup, initial)
+    build_env = base_env
+    discovered = list(ros_packages(workspace))
+    if application_source is not None and not any(path.parent == application_source for path, _ in discovered):
+        raise ValueError(f"The application's source package is not discoverable by colcon: {application_source}")
     packages = [application_launch.package] if application_launch else []
     if aaa:
         packages.append(VICON_BRIDGE_PACKAGE)
-    if "px4_msgs" not in packages and any(package.findtext("name") == "px4_msgs" for _, package in ros_packages(workspace)):
+    if (application_launch or not clean) and "px4_msgs" not in packages and any(
+        package.findtext("name") == "px4_msgs" for _, package in discovered
+    ):
         packages.append("px4_msgs")
-    if packages:
+    # Without a named application, a revision-backed test can launch any workspace package itself.
+    if packages or clean:
         run.enter_phase("application_build")
-        built = subprocess.run(
-            [
-                "colcon", "--log-base", str(run.run_dir / "application_colcon_logs"),
-                "build", *colcon_sources(workspace), "--packages-up-to", *packages,
-            ],
-            cwd=workspace, env=base_env, capture_output=True, text=True,
-            timeout=600, check=False,
-        )
+        build_args = colcon_sources(workspace)
+        if packages:
+            build_args.extend(["--packages-up-to", *packages])
+        if clean:
+            install = run.run_dir / "workspace_install"
+            build_args.extend(["--build-base", str(run.run_dir / "workspace_build"), "--install-base", str(install)])
         log = run.run_dir / "application_build.log"
-        log.write_text(built.stdout + built.stderr, encoding="utf-8")
         run.result["artifacts"]["application_build_log"] = str(log)
+        with log.open("wb") as output:
+            built = subprocess.run(
+                ["colcon", "--log-base", str(run.run_dir / "application_colcon_logs"), "build", *build_args],
+                cwd=workspace, env=base_env, stdout=output, stderr=subprocess.STDOUT, timeout=600, check=False,
+            )
         if built.returncode:
-            raise RuntimeError(f"Application colcon build exited {built.returncode}; see application_build.log.")
-        base_env = _source_env(_ros_setup_files(workspace), ros_runtime_environment())
+            raise RuntimeError(f"Application colcon build exited {built.returncode}. See {log.name}.")
+        if clean:
+            build_env = _source_env([install / "local_setup.bash"], base_env)
+            run.workspace_install = install
+            run.result["artifacts"]["workspace_install"] = str(install)
+        else:
+            base_env = build_env = _source_env(_ros_setup_files(workspace), initial)
     px4_msgs = subprocess.run(
-        ["ros2", "pkg", "prefix", "px4_msgs"], env=base_env,
+        ["ros2", "pkg", "prefix", "px4_msgs"], env=build_env,
         capture_output=True, text=True, timeout=10, check=False,
     )
     if px4_msgs.returncode:
         raise RuntimeError("px4_msgs is unavailable in the ROS workspace; build it with colcon before running a PX4 test.")
+    run.result["px4_msgs_ready"] = True
     if application_launch is not None:
         run.enter_phase("application_preflight")
-        _validate_application_launch(application_launch, workspace, base_env)
+        _validate_application_launch(application_launch, workspace, build_env, workspace_install=run.workspace_install)
+    # Keep run-specific prefixes out of the shared scaffold builds.
     return base_env
 
 
@@ -765,7 +804,11 @@ def _scaffold_install(run: _Run, base_env: dict[str, str]) -> Path:
 
 
 def _run_environment(run: _Run, base_env: dict[str, str], scaffold: Path, drone: Path, world: Path) -> dict[str, str]:
-    environment = _source_env([*_ros_setup_files(run.workspace), scaffold / "setup.bash"], base_env)
+    if run.workspace_install is not None:
+        setup = [run.workspace_install / "local_setup.bash", scaffold / "local_setup.bash"]
+    else:
+        setup = [*_ros_setup_files(run.workspace), scaffold / "setup.bash"]
+    environment = _source_env(setup, base_env)
     gazebo_model_paths(environment, run.workspace, drone.parent.parent, drone.parent, world.parent)
     environment["GZ_PARTITION"] = "athena_" + run.result["run_id"].replace("-", "_")
     environment["ATHENA_SIMULATION_RUN_DIR"] = str(run.run_dir)
@@ -823,6 +866,7 @@ def _start_recording(run: _Run, drone: Path, record_topics: list[str] | None) ->
     contacts = contact_topics(drone)
     topics, missing = select_topics(available, record_topics or [])
     result["recording"] = {"ready": False, "topics": topics, "not_discovered_at_start": missing}
+    result["recording"]["contacts"] = {"topics": contacts, "complete": False}
     status_topic = next((topic for topic in topics if topic.startswith("/fmu/out/vehicle_status")), None)
     if status_topic is None:
         raise RuntimeError("PX4 vehicle status topic is unavailable for recorder readiness.")
@@ -836,7 +880,8 @@ def _start_recording(run: _Run, drone: Path, record_topics: list[str] | None) ->
     ready = run.run_dir / "contact_monitor_ready.json"
     monitor = run.start("contact_monitor", [
         "ros2", "run", "sim_bringup", "contact_monitor", "--output", str(run.run_dir / "contacts.jsonl"),
-        "--ready-file", str(ready), *[part for topic in contacts for part in ("--topic", topic)],
+        "--ready-file", str(ready), "--complete-file", str(run.run_dir / "contact_monitor_complete.flag"),
+        *[part for topic in contacts for part in ("--topic", topic)],
     ])
     result["artifacts"]["contacts"] = str(run.run_dir / "contacts.jsonl")
     deadline = time.monotonic() + 15
@@ -999,7 +1044,7 @@ def _run_test_command(run: _Run, test_argv: list[str], timeout_seconds: int) -> 
             result["test_exit_code"] = test_code
             run.enter_phase("test_finished")
             return
-        for name in ("bringup", "vicon_bridge", "vicon_relay", "application"):
+        for name in ("bringup", "vicon_bridge", "vicon_relay", "application", "bag", "contact_monitor"):
             if name in run.processes and (code := run.processes[name].poll()) is not None:
                 raise RuntimeError(f"{name} exited while the test was running ({code}).")
         if time.monotonic() >= deadline:
@@ -1027,6 +1072,16 @@ def _stop_processes(run: _Run, test_kind: config.TestKind) -> None:
         if name not in cleanup_codes:
             cleanup_codes[name] = stop_group(process, grace=config.SHUTDOWN_GRACE_SECONDS)
     result["cleanup_exit_codes"] = dict(reversed(list(cleanup_codes.items())))
+    if coverage := result["recording"].get("contacts"):
+        coverage["complete"] = (
+            "contact_monitor" in run.processes
+            and result["process_exit_codes"]["contact_monitor"] is None
+            # ros2 run can exit on SIGTERM before the monitor flushes its output.
+            and (run.run_dir / "contact_monitor_complete.flag").is_file()
+            and (run.run_dir / "contacts.jsonl").is_file()
+        )
+        if test_kind == "flight" and not coverage["complete"]:
+            result["diagnostics"].append("Collision coverage is incomplete. Check the drone's contact sensors and contact_monitor.log.")
     remaining = _cleanup_bringup_children(run.status_path)
     result["cleanup_remaining_processes"] = remaining
     if any(remaining.values()):
@@ -1098,6 +1153,7 @@ def run_test(
     test_kind: config.TestKind = "flight",
     headed: bool = False,
     aaa_scenario_id: str | None = None,
+    evaluation_id: str | None = None,
 ) -> dict[str, object]:
     """Return observed execution facts and artifacts, without a causal verdict."""
 
@@ -1108,12 +1164,14 @@ def run_test(
     run_root = workspace / "agent" / "athena" / "simulation"
     run_root.mkdir(parents=True, exist_ok=True)
     subject = aaa_scenario_id or (application_launch.package if application_launch else None)
-    run_id = folder_name("sim", subject, uuid.uuid4().hex)
+    started = datetime.now().astimezone()
+    run_id = folder_name("sim", subject, uuid.uuid4().hex, started)
     run_dir = run_root / run_id
     run_dir.mkdir()
     update_index(workspace)
     result: dict[str, object] = {
         "run_id": run_id,
+        "started_at": started.timestamp(),
         "artifact_dir": str(run_dir),
         "last_phase": "preflight",
         "phase_seconds": {},
@@ -1126,8 +1184,18 @@ def run_test(
         "recording": {"ready": False, "topics": [], "not_discovered_at_start": []},
         "artifacts": {"result": str(run_dir / "result.json")},
     }
+    evaluation = EvaluationLog.existing(workspace, evaluation_id)
+    standalone = evaluation is None
+    if standalone:
+        evaluation = EvaluationLog.start(workspace, "athena_simulation")
+        for phase in ("planning", "ros_coding", "aaa"):
+            evaluation.mark("phase_skipped", phase=phase, outcome="skipped")
+    result["evaluation_id"] = evaluation.id
+    result["evaluation_log"] = evaluation.relative_path
+    evaluation.mark("phase_started", interval_id=run_id, phase="simulation", operation="gazebo_runner", scenario_id=aaa_scenario_id)
     run = _Run(workspace, run_dir, result)
     lock = None
+    interrupted = False
     try:
         drone, parameters = _check_inputs(
             workspace, drone_model, drone_sdf, world, test_argv, timeout_seconds,
@@ -1138,8 +1206,10 @@ def run_test(
             not revision or revision["dirty"] or application_launch is None or drone_model != "dev_drone"
         ):
             raise ValueError("aaa_scenario_id requires a clean source repository, application launch, and Dev drone.")
-        if source_repository_path is not None and application_launch is not None:
+        application_source = (
             _require_application_in_source(source_repository_path, application_launch.package)
+            if source_repository_path is not None and application_launch is not None else None
+        )
         lock = _acquire_simulation_lock()
         result["inputs"] = {
             "drone_model": drone_model,
@@ -1160,13 +1230,16 @@ def run_test(
         if aaa_scenario_id is not None:
             result["inputs"]["aaa_scenario_id"] = aaa_scenario_id
         effective_drone, effective_world = _prepare_sdfs(run, drone, world, disable_rendering_sensors)
-        base_env = _build_application(run, application_launch, aaa_scenario_id is not None)
+        base_env = _build_application(run, application_launch, aaa_scenario_id is not None,
+                                      clean=revision is not None, application_source=application_source)
         atlas = (
             _build_simulation_atlas(run, base_env, revision, aaa_scenario_id, application_launch)
             if aaa_scenario_id is not None else None
         )
         scaffold = _scaffold_install(run, base_env)
         run.env = _run_environment(run, base_env, scaffold, drone, world)
+        if atlas is not None:
+            run.env["ATHENA_REPLAY_WORLD_SHA256"] = result["inputs"]["world_sha256"]
         _start_bringup(run, effective_drone, effective_world, spawn_pose, parameters, headed)
         if atlas is not None:
             _start_vicon_relay(run)
@@ -1177,16 +1250,37 @@ def run_test(
         if atlas is not None:
             _check_atlas_startup(run, *atlas, aaa_scenario_id)
         _run_test_command(run, test_argv, timeout_seconds)
+        if atlas is not None and _sha256(world) != result["inputs"]["world_sha256"]:
+            result["diagnostics"].append("The Gazebo world changed during the AAA replay.")
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired, TimeoutError) as exc:
         result["diagnostics"].append(f"{type(exc).__name__}: {exc}")
         if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
             result["timed_out"] = True
             result["timeout_phase"] = result["last_phase"]
+    except BaseException:
+        interrupted = True
+        raise
     finally:
         try:
             _finalize(run, test_kind, source_repository_path)
+        except BaseException:
+            interrupted = True
+            raise
         finally:
             if lock is not None:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
                 lock.close()
+            outcome = (
+                "inconclusive" if interrupted else "timeout" if result["timed_out"]
+                else "passed" if simulation_passed(result) else "failed"
+            )
+            evaluation.mark("phase_finished", interval_id=run_id, phase="simulation", operation="gazebo_runner", outcome=outcome)
+            if (run_dir / "result.json").is_file():
+                revision = result.get("source_revision") or {}
+                evaluation.artifact(
+                    "simulation", run_dir / "result.json", role="simulation_result", run_id=run_id,
+                    scenario_id=aaa_scenario_id, outcome=outcome, source_revision=revision.get("sha"),
+                )
+            if standalone:
+                evaluation.finish(outcome)
     return result

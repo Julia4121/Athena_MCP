@@ -5,6 +5,8 @@ description: Validate an Athena ROS 2 feature in Gazebo and PX4 SITL, including 
 
 # ROS 2 Gazebo testing
 
+Pass the task's `evaluation_id` to each `run_simulation_test` call. The tool logs the simulation interval and result. If starting directly with Gazebo, begin an evaluation before test preparation if there are setup decisions to time. Use `wait_started` and `wait_finished` around operator choices. Close a Gazebo-only task with its observed outcome and mark AAA skipped.
+
 Use the agreed acceptance checklist and delivered ROS code. Pass the host folder Codex launched in as `project_dir` to Athena tools. The workspace mounts at `/home/ws`.
 
 ## Choose the run

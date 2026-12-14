@@ -19,8 +19,7 @@ kills the feature too: without Atlas nothing can take over from it.
 
 With ``--kill-on-arm`` (the grounded Pi check, where no Atlas runs) the script
 also watches PX4's ``vehicle_status`` and kills the feature as soon as PX4
-reports armed, or if no status arrives within ``STATUS_TIMEOUT_SECONDS``:
-it cannot watch arming without it.
+reports armed, or if status is absent for more than ``STATUS_TIMEOUT_SECONDS``.
 
 ``--kill-on-arm-without-atlas`` (AAA flights and their Gazebo replays) watches
 arming the same way, but only while no Atlas session is attached: from the
@@ -47,6 +46,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from pathlib import Path
 
 # Atlas's side of this protocol is in atlas_bringup/feature_guard.py
 # (FEATURE_SUPERVISOR_TOPIC, SUPERVISOR_*); tests/test_feature_supervisor.py
@@ -85,6 +85,7 @@ class Supervisor:
 
     def __init__(
         self, command: Sequence[str], *, watchdog_seconds: float = WATCHDOG_SECONDS, arm_watch: str | None = None,
+        ready_file: Path | None = None,
     ) -> None:
         if not command:
             raise ValueError("feature_supervisor needs the command to run.")
@@ -93,12 +94,13 @@ class Supervisor:
         self.command = list(command)
         self.watchdog_seconds = watchdog_seconds
         self.arm_watch = arm_watch
+        self.ready_file = ready_file
         # An Atlas session is attached from its first heartbeat until it releases the feature.
         self.attached = False
         self.process: subprocess.Popen[bytes] | None = None
         self.killed: str | None = None
         self.started_at: float | None = None
-        self.status_seen = False
+        self._last_status: float | None = None
         self._last_heartbeat: float | None = None
         self._lock = threading.Lock()
 
@@ -112,21 +114,30 @@ class Supervisor:
 
         if self.arm_watch is None:
             return
-        if not self.status_seen:
-            self.status_seen = True
+        first_status = self._last_status is None
+        if first_status:
             self._log(f"PX4 status received; the drone is {'armed' if armed else 'disarmed'}.")
         with self._lock:
+            self._last_status = time.monotonic()
             watching = self.arm_watch == ARM_WATCH_ALWAYS or not self.attached
         if armed and watching:
             self.kill(ARMED_REASON)
+        elif first_status and not armed and self.ready_file is not None:
+            self.ready_file.touch()
 
     def check_status(self, now: float | None = None) -> None:
         """Without PX4's status the arming watch is blind, so the feature may not run."""
 
-        if self.arm_watch is None or self.status_seen or self.started_at is None:
+        if self.arm_watch is None or self.started_at is None:
             return
-        if (time.monotonic() if now is None else now) - self.started_at > STATUS_TIMEOUT_SECONDS:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            last_status = self._last_status
+            watching = self.arm_watch == ARM_WATCH_ALWAYS or not self.attached
+        if last_status is None and now - self.started_at > STATUS_TIMEOUT_SECONDS:
             self.kill(f"no PX4 vehicle_status within {STATUS_TIMEOUT_SECONDS:g} s, so arming cannot be watched")
+        elif last_status is not None and watching and now - last_status > STATUS_TIMEOUT_SECONDS:
+            self.kill(f"PX4 vehicle_status stopped for {now - last_status:.1f} s, so arming cannot be watched")
 
     def receive(self, text: str) -> None:
         text = text.strip()
@@ -169,11 +180,18 @@ class Supervisor:
         """Stop the feature gracefully, as Ctrl-C would, then force it."""
 
         process = self.process
-        if process is None or process.poll() is not None:
+        if process is None:
             return
+        deadline = time.monotonic() + GRACEFUL_STOP_SECONDS
         try:
+            # Signal the group even when launch already exited: its children may still run.
             os.killpg(process.pid, signal_number)
             process.wait(timeout=GRACEFUL_STOP_SECONDS)
+            # Launch can exit before its children finish handling the signal. Give them the rest of the grace.
+            while time.monotonic() < deadline:
+                os.killpg(process.pid, 0)  # Raises ProcessLookupError once the group is empty.
+                time.sleep(0.05)
+            os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             return
         except subprocess.TimeoutExpired:
@@ -187,6 +205,7 @@ class Supervisor:
 def _arguments(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--watchdog-seconds", type=float, default=WATCHDOG_SECONDS)
+    parser.add_argument("--ready-file", type=Path, help="mark the first disarmed PX4 status during a bench check")
     watch = parser.add_mutually_exclusive_group()
     watch.add_argument(
         ARM_WATCH_FLAGS[ARM_WATCH_ALWAYS], dest="arm_watch", action="store_const", const=ARM_WATCH_ALWAYS,
@@ -205,13 +224,15 @@ def _arguments(argv: Sequence[str]) -> argparse.Namespace:
         parser.error("give the feature's command after --")
     if not args.watchdog_seconds > 0:
         parser.error("--watchdog-seconds must be positive")
+    if args.ready_file is not None and args.arm_watch != ARM_WATCH_ALWAYS:
+        parser.error("--ready-file requires --kill-on-arm")
     return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _arguments(sys.argv[1:] if argv is None else argv)
     supervisor = Supervisor(
-        args.command, watchdog_seconds=args.watchdog_seconds, arm_watch=args.arm_watch,
+        args.command, watchdog_seconds=args.watchdog_seconds, arm_watch=args.arm_watch, ready_file=args.ready_file,
     )
     stopping = threading.Event()
 
@@ -241,11 +262,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         status_topic = "/fmu/out/vehicle_status" + (f"_v{version}" if version else "")
         # Best effort matches PX4's telemetry publisher.
         status_qos = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST, reliability=ReliabilityPolicy.BEST_EFFORT)
-        node.create_subscription(
-            VehicleStatus, status_topic,
-            lambda message: supervisor.vehicle_status(message.arming_state == VehicleStatus.ARMING_STATE_ARMED),
-            status_qos,
-        )
+
+        def receive_status(message: VehicleStatus) -> None:
+            state = message.arming_state
+            if state in (VehicleStatus.ARMING_STATE_DISARMED, VehicleStatus.ARMING_STATE_ARMED):
+                supervisor.vehicle_status(state == VehicleStatus.ARMING_STATE_ARMED)
+
+        node.create_subscription(VehicleStatus, status_topic, receive_status, status_qos)
         Supervisor._log(
             f"Watching PX4 arming on {status_topic}; the feature is killed if PX4 arms"
             + (" while no Atlas session is attached." if args.arm_watch == ARM_WATCH_WITHOUT_ATLAS else ".")
@@ -261,8 +284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         executor.shutdown()
         node.destroy_node()
         rclpy.try_shutdown()
-        if process.poll() is None:
-            supervisor.stop(signal.SIGTERM)
+        supervisor.stop(signal.SIGTERM)
     code = process.wait()
     if supervisor.killed is not None:
         Supervisor._log(f"The feature was killed ({supervisor.killed}).")

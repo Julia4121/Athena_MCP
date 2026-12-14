@@ -20,7 +20,7 @@ def publishers(node, expected: dict[str, str | None]) -> dict[str, dict[str, str
     return observed
 
 
-def probe(node, expected, baseline, pid, timeout, observe_seconds):
+def probe(node, expected, baseline, pid, timeout, observe_seconds, supervisor_ready_file=None):
     deadline = time.monotonic() + timeout
     ready_since = None
     while True:
@@ -38,13 +38,14 @@ def probe(node, expected, baseline, pid, timeout, observe_seconds):
                 for topic, endpoints in observed.items()
             }
             missing = sorted(topic for topic, names in new.items() if not names)
-            if missing:
+            supervisor_ready = supervisor_ready_file is not None and os.path.isfile(supervisor_ready_file)
+            if missing or not supervisor_ready:
                 ready_since = None
             elif ready_since is None:
                 ready_since = now
             ready = ready_since is not None and now - ready_since >= observe_seconds
             if ready or now >= deadline:
-                return {"ready": ready, "publishers": new, "missing": missing}
+                return {"ready": ready, "publishers": new, "missing": missing, "supervisor_ready": supervisor_ready}
         rclpy.spin_once(node, timeout_sec=min(0.2, deadline - now))
 
 

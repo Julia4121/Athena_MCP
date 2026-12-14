@@ -112,6 +112,7 @@ class FlightSession:
     """
 
     RATE_HZ = 20
+    SITL_JOYSTICK_TIMESTAMP_GRACE_SECONDS = 0.1
     MAX_STICK = 0.5
     POSITION_STICK_MIN = 0.14
     POSITION_ERROR_DEADBAND_M = 0.05
@@ -265,6 +266,7 @@ class FlightSession:
         self._offboard_enabled = False
         self._manual_cycles = 0
         self._published_manual_stamps: deque[int] = deque(maxlen=40)
+        self._last_matched_manual_at: float | None = None
         # The feature guard skips Atlas's own setpoints and commands on the shared /fmu/in topics.
         self._published_setpoint_stamps: deque[int] = deque(maxlen=40)
         self._published_commands: deque[tuple[int, int]] = deque(maxlen=40)
@@ -437,9 +439,10 @@ class FlightSession:
 
     # Joystick --------------------------------------------------------------
 
-    def manual_ready(self) -> bool:
-        entry = self._samples.get("manual")
-        selected, age = (entry[0], time.monotonic() - entry[1]) if entry else (None, None)
+    def manual_ready(self, *, allow_timestamp_grace: bool = False) -> bool:
+        selected, received_at = self._samples.get("manual", (None, None))
+        now = time.monotonic()
+        age = now - received_at if received_at is not None else None
         cycles = self._manual_cycles
         expected_source = self.types["manual"].SOURCE_MAVLINK_0
         # SITL rebases DDS timestamps against its advancing simulation clock.
@@ -464,10 +467,21 @@ class FlightSession:
         elif selected.data_source != expected_source:
             reason = "unexpected_input_source"
         elif offset_us is None or offset_us > tolerance_us:
+            last_match = self._last_matched_manual_at
+            if (
+                allow_timestamp_grace and self._simulation and last_match is not None
+                and now - last_match <= self.SITL_JOYSTICK_TIMESTAMP_GRACE_SECONDS
+            ):
+                self._joystick_feedback_failure = None
+                return True
             reason = "timestamp_mismatch"
         else:
+            # A repeated check of the same feedback must not extend the grace period.
+            self._last_matched_manual_at = received_at
             self._joystick_feedback_failure = None
             return True
+        if reason != "timestamp_mismatch":
+            self._last_matched_manual_at = None
         self._joystick_feedback_failure = {
             "reason": reason,
             "feedback_age_seconds": age,
@@ -1026,7 +1040,7 @@ class FlightSession:
                 "PX4 is disarmed, in failsafe, or control mode is unavailable"
                 f"{self._mode_loss_cause(status, control)}; {self._state()}"
             )
-        if not self.manual_ready():
+        if not self.manual_ready(allow_timestamp_grace=True):
             raise self._joystick_error(RuntimeError("Atlas joystick input is no longer selected"))
         if (
             check_mode
