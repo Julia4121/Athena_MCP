@@ -39,7 +39,9 @@ For an empty configurator room, such as a plan's "empty TripleA room", pass this
 {"environment": "tripleA", "pillars": {"shape": "circular", "radius_m": 0.2, "length_m": 0.4, "width_m": 0.4, "count": 0, "placement": "manual", "positions": []}, "objects": []}
 ```
 
-Use the configurators' manifest format. Drone sensor entries include the sensor ID and its position and rotation in the configurator's coordinate system. The runner requires IMU, magnetometer, and air-pressure sensors. Add the sensors needed for the agreed localization method and scenario. GPS uses NavSat, VIO uses a suitable camera and IMU, and external vision supplies pose from outside the drone SDF. The bundled Dev SDF includes both an RGB camera and NavSat.
+Use the configurators' manifest format. Drone sensor entries include the sensor ID and its position and rotation in the configurator's coordinate system. The runner requires IMU and magnetometer sensors. It also requires an air-pressure sensor unless the run is an AAA replay with barometer fusion disabled (`EKF2_BARO_CTRL=0`). In that replay, simulated Vicon supplies position, height, and yaw through the bridge. If the model has no air-pressure sensor, Athena sets `SYS_HAS_BARO=0` in PX4 SITL so the arming check treats the model as barometer-free.
+
+Add the sensors needed for the agreed localization method and scenario. GPS uses NavSat, VIO uses a suitable camera and IMU, and external vision supplies pose from outside the drone SDF. The bundled Dev SDF includes both an RGB camera and NavSat.
 
 For a `flight` test, use at least one contact sensor with an absolute topic such as `/drone/contact`. The world needs the Gazebo Contact system. A flight passes the collision check only after Athena completes the contact recording.
 

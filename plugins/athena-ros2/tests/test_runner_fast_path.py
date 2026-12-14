@@ -133,7 +133,7 @@ def test_runner_can_use_test_owned_or_separate_application(
     workspace.mkdir()
     lock = tmp_path / "simulation.lock"
     monkeypatch.setattr(runner, "SIMULATION_LOCK_PATH", lock)
-    monkeypatch.setattr(runner, "_preflight", lambda *_args: None)
+    monkeypatch.setattr(runner, "_preflight", lambda *_args, **_kwargs: set())
     monkeypatch.setattr(runner, "_source_revision", lambda *_args: None)
     source_env = Mock(side_effect=lambda *_args: {})
     monkeypatch.setattr(runner, "_source_env", source_env)
@@ -320,7 +320,7 @@ def test_preflight_requires_spherical_coordinates_for_simulated_sensors(tmp_path
 def test_aaa_replay_rejects_px4_parameters_that_change_the_vicon_estimator(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "_require_executable", lambda *_args: None)
     monkeypatch.setattr(runner, "_resolve_drone_sdf", lambda *_args: tmp_path / "drone.sdf")
-    monkeypatch.setattr(runner, "_preflight", lambda *_args: None)
+    monkeypatch.setattr(runner, "_preflight", lambda *_args, **_kwargs: set())
     monkeypatch.setattr(runner, "aaa_vision_parameters", lambda: {"EKF2_EV_CTRL": 15, "EKF2_GPS_CTRL": 0})
 
     def check(parameters, aaa=True):
@@ -336,3 +336,32 @@ def test_aaa_replay_rejects_px4_parameters_that_change_the_vicon_estimator(monke
     assert check({"EKF2_EV_CTRL": 15, "MPC_XY_VEL_MAX": 1.0})["EKF2_GPS_CTRL"] == 0
     assert check({})["COM_RC_IN_MODE"] == 1
     assert check({"EKF2_GPS_CTRL": 7}, aaa=False)["EKF2_GPS_CTRL"] == 7
+
+
+def test_aaa_replay_checks_for_a_barometer_only_when_the_model_has_one(monkeypatch, tmp_path: Path) -> None:
+    _, world = _assets(tmp_path)
+    monkeypatch.setattr(runner, "aaa_vision_parameters", lambda: {"EKF2_BARO_CTRL": 0})
+
+    def check(drone: Path, *, aaa: bool = True, parameters: dict[str, int] | None = None):
+        return runner._check_inputs(
+            tmp_path, "dev_drone", str(drone), world, ["python3"], 10, None, parameters, False, aaa,
+        )[1]
+
+    assert "SYS_HAS_BARO" not in check(DEV_DRONE_SDF)
+
+    model = ET.parse(DEV_DRONE_SDF)
+    link = model.find("./model/link[@name='base_link']")
+    link.remove(link.find("sensor[@type='air_pressure']"))
+    drone = tmp_path / "no_barometer.sdf"
+    model.write(drone, encoding="utf-8")
+    world.write_text(WORLD_SDF.replace('<plugin filename="gz-sim-air-pressure-system"/>', ''), encoding="utf-8")
+
+    assert check(drone)["SYS_HAS_BARO"] == 0
+    with pytest.raises(ValueError, match="requires SYS_HAS_BARO=0"):
+        check(drone, parameters={"SYS_HAS_BARO": 1})
+    with pytest.raises(ValueError, match="missing PX4 sensors: air_pressure"):
+        check(drone, aaa=False)
+
+    monkeypatch.setattr(runner, "aaa_vision_parameters", lambda: {"EKF2_BARO_CTRL": 1})
+    with pytest.raises(ValueError, match="missing PX4 sensors: air_pressure"):
+        check(drone)

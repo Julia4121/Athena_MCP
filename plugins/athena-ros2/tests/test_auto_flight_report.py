@@ -109,7 +109,7 @@ def test_runner_releases_simulation_lock_when_finalization_fails(monkeypatch, tm
     world.write_text("world", encoding="utf-8")
     lock_path = tmp_path / "simulation.lock"
     monkeypatch.setattr(runner, "SIMULATION_LOCK_PATH", lock_path)
-    monkeypatch.setattr(runner, "_preflight", lambda *_args: None)
+    monkeypatch.setattr(runner, "_preflight", lambda *_args, **_kwargs: set())
     monkeypatch.setattr(runner, "_source_revision", lambda *_args: None)
     monkeypatch.setattr(runner, "_effective_drone_sdf", lambda *_args: (drone, False))
 

@@ -330,7 +330,7 @@ def _resolve_drone_sdf(drone_model: config.DroneModel, drone_sdf: str | None) ->
     raise ValueError("drone_sdf is required for the X500-compatible model.")
 
 
-def _preflight(drone: Path, world: Path, timeout_seconds: int) -> None:
+def _preflight(drone: Path, world: Path, timeout_seconds: int, *, allow_missing_barometer: bool = False) -> set[str]:
     if not drone.is_file() or not world.is_file():
         raise ValueError("The selected drone SDF and world_sdf must be existing files in this container.")
     if not 1 <= timeout_seconds <= config.MAX_TEST_TIMEOUT_SECONDS:
@@ -352,7 +352,10 @@ def _preflight(drone: Path, world: Path, timeout_seconds: int) -> None:
     if len(motor_plugins) != 4:
         raise ValueError("The PX4 quadrotor requires four Gazebo motor model plugins in the drone SDF.")
     sensor_types = {(sensor.get("type") or "").lower() for sensor in drone_model.findall(".//sensor")}
-    missing = {"imu", "magnetometer", "air_pressure"} - sensor_types
+    required = {"imu", "magnetometer"}
+    if not allow_missing_barometer:
+        required.add("air_pressure")
+    missing = required - sensor_types
     if missing:
         raise ValueError("The drone SDF is missing PX4 sensors: " + ", ".join(sorted(missing)))
     world_systems = {item.get("filename") for item in world_element.findall("plugin")}
@@ -374,6 +377,7 @@ def _preflight(drone: Path, world: Path, timeout_seconds: int) -> None:
             "The world SDF lacks Gazebo systems for sensors declared in the drone SDF. "
             "Generate the world as described in sdf-inputs.md, or add these inside <world>:\n" + lines
         )
+    return sensor_types
 
 
 SIMULATION_HANDOFF = (
@@ -681,7 +685,13 @@ def _check_inputs(
         ):
             raise ValueError("An AAA replay must not change " + ", ".join(conflicts) + ".")
         parameters = {**config.DEV_DRONE_PX4_PARAMETERS, **aaa_parameters, **parameters}
-    _preflight(drone, world, timeout_seconds)
+    allow_missing_barometer = aaa and drone_model == "dev_drone" and parameters.get("EKF2_BARO_CTRL") == 0
+    sensor_types = _preflight(drone, world, timeout_seconds, allow_missing_barometer=allow_missing_barometer)
+    if allow_missing_barometer and "air_pressure" not in sensor_types:
+        # PX4 checks for barometer data at arming independently of EKF fusion.
+        if parameters.get("SYS_HAS_BARO", 0) != 0:
+            raise ValueError("An AAA replay without an air-pressure sensor requires SYS_HAS_BARO=0.")
+        parameters["SYS_HAS_BARO"] = 0
     return drone, parameters
 
 

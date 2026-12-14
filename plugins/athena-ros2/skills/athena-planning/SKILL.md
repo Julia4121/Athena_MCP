@@ -21,7 +21,11 @@ For a flight, record the ordered takeoff, moves, holds, mode hand-offs, and land
 
 Use blocking cards for SDF choices the user has neither supplied nor delegated, including workspace defaults. Show compatible options with the recommended choice first.
 
-- **Drone.** For an AAA replay, offer the Dev drone or **Configure my drone** for a compatible Dev SDF. Gazebo-only plans may also use an appropriate X500. Identify which sensors the scenario needs.
+- **Drone.** For every AAA replay drone card, show these options in this order and mark **Bundled Dev** as recommended.
+  1. **Bundled Dev** — Use the basic Dev model with an IMU, magnetometer, and contact sensors. Athena provides simulated Vicon pose.
+  2. **Configure my drone** — Choose your own Dev configuration.
+
+  Gazebo-only plans may also use an appropriate X500. Check compatibility and any additional sensors the scenario needs during SDF setup.
 - **World.** Offer up to two suitable presets plus **Configure my environment**. Describe fixtures, counts, and placement. Label an empty room explicitly.
 - **Viewing.** Honor the supplied preference. Otherwise offer **Watch in Gazebo** for every run and retry, or **Run headless**, in the same card set when applicable.
 
