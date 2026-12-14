@@ -11,7 +11,7 @@ import sys
 import tarfile
 import uuid
 from datetime import UTC, datetime
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import Literal
 
@@ -36,6 +36,7 @@ from simulation.runner import (
     run_test,
 )
 from simulation.world import ModelInclude, WorldObject, build_world_file
+from tool_icons import DEVELOPMENT_ICONS, PLANNING_ICONS, SIMULATION_ICONS
 from workspace import (
     CONTAINER_WORKSPACE,
     colcon_sources,
@@ -43,7 +44,7 @@ from workspace import (
     workspace_lock,
 )
 
-mcp = MCPServer("athena-ros2")
+mcp = MCPServer("athena-ros2", title="Athena ROS 2", icons=DEVELOPMENT_ICONS)
 runtimes: dict[Path, DevelopmentContainer] = {}
 WORKER_TOOLS = {}
 
@@ -53,7 +54,7 @@ def local_runtime() -> bool:
     return os.environ.get("ATHENA_LOCAL_RUNTIME") == "1"
 
 
-def development_tool(function):
+def development_tool(function, *, icons=DEVELOPMENT_ICONS):
     signature = inspect.signature(function)
     WORKER_TOOLS[function.__name__] = validate_call(function)
 
@@ -113,7 +114,7 @@ def development_tool(function):
         arguments = to_jsonable_python(arguments)
         return await to_thread.run_sync(runtime.call, function.__name__, arguments)
 
-    mcp.add_tool(call_in_container)
+    mcp.add_tool(call_in_container, icons=icons)
     return function
 
 
@@ -211,7 +212,7 @@ def build_atlas(targets: list[str], scaffold: str | None = None, install: str | 
 WORKER_TOOLS["build_atlas"] = validate_call(build_atlas)
 
 
-@development_tool
+@partial(development_tool, icons=SIMULATION_ICONS)
 def build_world(
     base_world_sdf: str,
     output_world_sdf: str,
@@ -232,7 +233,7 @@ def build_world(
     return build_world_file(CONTAINER_WORKSPACE, base_world_sdf, output_world_sdf, objects, model_includes)
 
 
-@development_tool
+@partial(development_tool, icons=SIMULATION_ICONS)
 def run_simulation_test(
     world_sdf: str,
     spawn_pose: SpawnPose,
@@ -298,8 +299,8 @@ def run_simulation_test(
     )
 
 
-@mcp.tool()
-def evaluation_marker(
+@mcp.tool(icons=PLANNING_ICONS)
+def log_workflow_event(
     event: Literal[
         "begin", "finish", "phase_started", "phase_finished", "phase_skipped", "wait_started", "wait_finished",
     ],
@@ -341,7 +342,7 @@ def evaluation_marker(
     return {"recorded": log.mark(event, interval_id=interval_id, **fields)}
 
 
-@mcp.tool()
+@mcp.tool(icons=PLANNING_ICONS)
 async def finalize_runs(project_dir: str | None = None) -> dict[str, object]:
     """Archive the runs and jobs a finished task no longer needs.
 

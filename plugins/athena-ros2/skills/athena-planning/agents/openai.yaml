@@ -1,0 +1,5 @@
+interface:
+  display_name: "Athena Planning"
+  short_description: "Plan a ROS 2 task and agree on its checks"
+  icon_small: "./assets/icon.svg"
+  icon_large: "./assets/icon.svg"

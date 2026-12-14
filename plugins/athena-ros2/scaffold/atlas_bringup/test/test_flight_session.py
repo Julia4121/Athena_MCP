@@ -205,6 +205,35 @@ def joystick_session(monkeypatch):
         yield session, clock, feedback
 
 
+@pytest.mark.parametrize("offset_us", [-100, -19, 18, 100])
+def test_hardware_joystick_accepts_small_timestamp_offsets(joystick_session, offset_us):
+    session, _, feedback = joystick_session
+    session._simulation = False
+    feedback(1_000_000 + offset_us)
+
+    assert session.manual_ready()
+    session._require_active()
+
+
+@pytest.mark.parametrize(("offset_us", "age", "valid", "source", "reason"), [
+    (101, 0.0, True, ManualControlSetpoint.SOURCE_MAVLINK_0, "timestamp_mismatch"),
+    (19, 1.1, True, ManualControlSetpoint.SOURCE_MAVLINK_0, "feedback_stale"),
+    (19, 0.0, False, ManualControlSetpoint.SOURCE_MAVLINK_0, "feedback_invalid"),
+    (19, 0.0, True, ManualControlSetpoint.SOURCE_RC, "unexpected_input_source"),
+])
+def test_hardware_joystick_rejects_unusable_feedback(joystick_session, offset_us, age, valid, source, reason):
+    session, clock, feedback = joystick_session
+    session._simulation = False
+    feedback(1_000_000)
+    session._require_active()
+
+    feedback(1_000_000 + offset_us, valid=valid, source=source)
+    clock.now += age
+    with pytest.raises(RuntimeError, match="joystick input is no longer selected") as failure:
+        session._require_active()
+    assert failure.value.diagnostic_snapshot["joystick_feedback"]["reason"] == reason
+
+
 def test_active_sitl_flight_tolerates_one_joystick_timestamp_mismatch(joystick_session):
     session, clock, feedback = joystick_session
     feedback(1_000_000)

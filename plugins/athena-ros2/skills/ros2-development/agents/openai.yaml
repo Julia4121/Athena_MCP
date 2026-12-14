@@ -1,0 +1,5 @@
+interface:
+  display_name: "ROS 2 Development"
+  short_description: "Develop and review ROS 2 packages"
+  icon_small: "./assets/icon.svg"
+  icon_large: "./assets/icon.svg"

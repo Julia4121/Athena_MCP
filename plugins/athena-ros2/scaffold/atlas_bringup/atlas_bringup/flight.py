@@ -2,8 +2,8 @@
 
 ``FlightSession`` acts as the pilot over ROS 2. It owns a background executor
 and a 20 Hz steady-clock timer that always sends the joystick stream (and
-Atlas's own Offboard stream when Atlas flies in Offboard), so slow test or
-scenario code can never starve the pilot input. Flight actions block and poll.
+Atlas's own Offboard stream when Atlas flies in Offboard). Flight actions block
+and poll on the caller's thread while the executor services ROS callbacks.
 
 The safety rules come from a ``FlightPolicy``: ``FlightPolicy.AAA`` (the
 default, for AAA flights and their Gazebo replays) or ``FlightPolicy.open()``
@@ -321,10 +321,10 @@ class FlightSession:
         self._guard.start()
         self._spin_thread: threading.Thread | None = None
         if spin:
-            from rclpy.executors import MultiThreadedExecutor
+            from rclpy.executors import SingleThreadedExecutor
 
-            # Session, guard and caller callbacks run on separate threads.
-            self._executor = MultiThreadedExecutor(num_threads=4)
+            # With Fast DDS on Jazzy, multithreaded dispatch can stall the pilot timer.
+            self._executor = SingleThreadedExecutor()
             self._executor.add_node(node)
             self._spin_thread = threading.Thread(
                 target=self._executor.spin, name="atlas-flight-session", daemon=True
@@ -445,8 +445,9 @@ class FlightSession:
         age = now - received_at if received_at is not None else None
         cycles = self._manual_cycles
         expected_source = self.types["manual"].SOURCE_MAVLINK_0
-        # SITL rebases DDS timestamps against its advancing simulation clock.
-        tolerance_us = 20_000 if self._simulation else 0
+        # DDS time synchronization can shift a sample timestamp on its round trip.
+        # SITL needs a wider window because it rebases against the advancing simulation clock.
+        tolerance_us = 20_000 if self._simulation else 100
         offset_us = None
         if selected is not None:
             # The executor publishes concurrently, so match against a stable window.

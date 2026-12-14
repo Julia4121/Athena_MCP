@@ -23,8 +23,9 @@ from aaa_workflow import (
     require_deployment_preflight,
     start_job,
 )
+from tool_icons import AAA_ICONS, PLANNING_ICONS
 
-mcp = MCPServer("athena-aaa")
+mcp = MCPServer("athena-aaa", title="Athena AAA", icons=AAA_ICONS)
 
 
 class GroundSetupConfirmation(BaseModel):
@@ -52,7 +53,11 @@ def _confirmed_ground_setup(ground_setup_confirmed: bool) -> dict[str, bool]:
         raise ToolError(str(exc)) from exc
 
 
-@mcp.tool(title="Confirm Athena ground setup", annotations=ToolAnnotations(read_only_hint=True))
+@mcp.tool(
+    title="Confirm Athena ground setup",
+    icons=PLANNING_ICONS,
+    annotations=ToolAnnotations(read_only_hint=True),
+)
 def confirm_ground_setup(
     operation: Literal["deployment", "bench check"],
     response: Annotated[ElicitationResult[GroundSetupConfirmation], Resolve(_ground_setup_prompt)],
@@ -66,7 +71,7 @@ def confirm_ground_setup(
     return {"ground_setup_confirmed": response.action == "accept" and response.data.confirmed}
 
 
-@mcp.tool()
+@mcp.tool(icons=PLANNING_ICONS)
 def preflight_onboard(
     repository_path: str, package_name: str, source_sha: str, platform_sha: str, simulation_result_path: str,
     world_sha256: str,
@@ -97,7 +102,7 @@ def preflight_onboard(
         raise ToolError(str(exc)) from exc
 
 
-@mcp.tool()
+@mcp.tool(icons=AAA_ICONS)
 def deploy_onboard(
     repository_path: str,
     package_name: str,
@@ -142,7 +147,7 @@ def deploy_onboard(
     return start_job("deploy", {**request, **ground_setup, "preflight_id": preflight_id}, project_dir)
 
 
-@mcp.tool()
+@mcp.tool(icons=PLANNING_ICONS)
 def check_onboard(
     deploy_job_id: str,
     ground_setup_confirmed: bool = False,
@@ -173,7 +178,7 @@ def check_onboard(
     }, project_dir)
 
 
-@mcp.tool()
+@mcp.tool(icons=AAA_ICONS)
 def prepare_aaa(
     deploy_job_id: str,
     scenario_id: str,
@@ -194,7 +199,7 @@ def prepare_aaa(
     }, project_dir)
 
 
-@mcp.tool()
+@mcp.tool(icons=AAA_ICONS)
 def run_aaa_test(prepare_job_id: str, check_job_id: str, project_dir: str | None = None) -> dict[str, str]:
     """Fly the prepared Atlas scenario with the Pi launch from check_onboard.
 
@@ -206,7 +211,7 @@ def run_aaa_test(prepare_job_id: str, check_job_id: str, project_dir: str | None
     return start_job("flight", {"prepare_job_id": prepare_job_id, "check_job_id": check_job_id}, project_dir)
 
 
-@mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+@mcp.tool(icons=AAA_ICONS, annotations=ToolAnnotations(read_only_hint=True))
 async def aaa_status(
     job_id: str, project_dir: str | None = None,
     wait_seconds: Annotated[int, Field(ge=0, le=30)] = 0, after_revision: str | None = None,

@@ -11,7 +11,7 @@ import server
 
 def _register(monkeypatch, calls):
     registered = []
-    monkeypatch.setattr(server.mcp, "add_tool", registered.append)
+    monkeypatch.setattr(server.mcp, "add_tool", lambda tool, **_: registered.append(tool))
 
     def local_probe(value: str = "probe", project_dir: str | None = None) -> dict[str, object]:
         calls.append(value)
@@ -69,7 +69,7 @@ def test_simulation_tool_startup_timeout_leaves_an_evaluation(monkeypatch, tmp_p
     registered = []
     monkeypatch.delenv("ATHENA_LOCAL_RUNTIME", raising=False)
     monkeypatch.setenv("ATHENA_WORKSPACE", str(tmp_path))
-    monkeypatch.setattr(server.mcp, "add_tool", registered.append)
+    monkeypatch.setattr(server.mcp, "add_tool", lambda tool, **_: registered.append(tool))
     monkeypatch.setitem(server.WORKER_TOOLS, "run_simulation_test", server.run_simulation_test)
     monkeypatch.setattr(server, "runtimes", {})
 

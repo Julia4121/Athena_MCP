@@ -1,0 +1,5 @@
+interface:
+  display_name: "Gazebo Testing"
+  short_description: "Validate ROS 2 features in Gazebo and PX4 SITL"
+  icon_small: "./assets/icon.svg"
+  icon_large: "./assets/icon.svg"

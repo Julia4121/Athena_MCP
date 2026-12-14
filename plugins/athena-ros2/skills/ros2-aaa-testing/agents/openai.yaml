@@ -1,0 +1,5 @@
+interface:
+  display_name: "AAA Flight Testing"
+  short_description: "Verify a ROS 2 feature in supervised AAA flight"
+  icon_small: "./assets/icon.svg"
+  icon_large: "./assets/icon.svg"

@@ -2,5 +2,14 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "athena-ros2",
   "version": "0.6.2",
-  "description": "ROS 2 development, PX4 simulation, and supervised AAA flight testing."
+  "description": "ROS 2 development, PX4 simulation, and supervised AAA flight testing.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Athena ROS 2",
+        "composerIcon": "./assets/athena.svg",
+        "logo": "./assets/athena.svg"
+      }
+    }
+  }
 }
