@@ -1,43 +1,25 @@
 # Athena ROS 2 for Codex
 
-Athena is a Codex plugin for developing ROS 2 features, testing them in PX4/Gazebo, and verifying them in supervised AeroAquaArena (AAA) flights. The [flight workflow](plugins/athena-ros2/docs/flight-workflow.md) has the full operator and developer runbook.
+Athena is a Codex plugin for developing ROS 2 features, testing them in PX4/Gazebo, and verifying them in supervised AeroAquaArena (AAA) flights. [Operator and developer runbook](plugins/athena-ros2/docs/flight-workflow.md)
 
 ## Install
 
-Codex and this plugin run on your laptop. Install [Codex](https://developers.openai.com/codex), Python 3.11+, `uv`, Docker, and Git. The `drone_platform` checkout provides the ROS development image and the maintained AAA launcher. The Atlas checkout supplies the dashboard used by the physical AAA workflow.
+Install Codex, Python 3.11+, `uv`, Docker, and Git on your laptop. [Codex installation](https://developers.openai.com/codex)
 
 ### Checkouts and paths
 
-The plugin uses three directories on the laptop:
-
-| Path setting | What it points to | Default |
-| --- | --- | --- |
-| `ATHENA_PLATFORM_ROOT` | The `drone_platform` Git checkout. It contains the shared ROS development container scripts and the AAA launcher. | `~/drone_platform` |
-| `ATHENA_ATLAS_ROOT` | The dashboard checkout for physical AAA. | `~/Projects/agentic.worktrees/atlas` |
-| `ATHENA_WORKSPACE` | Your ROS 2 workspace, where Athena saves builds and test evidence. | The folder Codex was launched in |
-
-If you do not already have the checkouts, clone them to the default locations:
+The clone commands require access to the GitHub repositories. Clone `drone_platform` and build the shared ROS development image. Rebuild the image when its Dockerfile changes.
 
 ```bash
 git clone git@github.com:Julia4121/drone_platform.git "$HOME/drone_platform"
-mkdir -p "$HOME/Projects/agentic.worktrees"
-git clone git@github.com:Julia4121/agentic_ai_thesis.git "$HOME/Projects/agentic.worktrees/atlas"
-```
-
-You need access to the GitHub repositories you clone. For simulation-only use, clone just `drone_platform`. The `agentic_ai_thesis` checkout is only needed for the physical AAA dashboard.
-
-Build the shared ROS development image once, and again when its Dockerfile changes:
-
-```bash
 "$HOME/drone_platform/containers/development/build_image.sh"
 ```
 
-Set any path overrides before launching Codex:
+For supervised AAA flights, also clone the Atlas dashboard.
 
 ```bash
-export ATHENA_PLATFORM_ROOT="$HOME/path/to/drone_platform"
-export ATHENA_ATLAS_ROOT="$HOME/path/to/atlas-checkout"
-export ATHENA_WORKSPACE="$HOME/path/to/ros-workspace"
+mkdir -p "$HOME/Projects/agentic.worktrees"
+git clone git@github.com:Julia4121/agentic_ai_thesis.git "$HOME/Projects/agentic.worktrees/atlas"
 ```
 
 ### Install from Git
@@ -47,20 +29,60 @@ codex plugin marketplace add ssh://git@github.com/Julia4121/Athena_MCP.git
 codex plugin add athena-ros2@athena-mcp
 ```
 
-Restart Codex after installing the plugin. Open Codex from your ROS workspace, or set `ATHENA_WORKSPACE` to the workspace you want to use.
+Restart Codex after installing the plugin.
+
+## Complete `athena.toml` example
+
+Open Codex from your ROS workspace or set `ATHENA_WORKSPACE` before launching it. Save `athena.toml` at the workspace root. Every setting is optional. Adjust the checkout paths to match your machine.
+
+```toml
+github_owner = "octocat"
+
+[paths]
+platform_root = "~/drone_platform"
+atlas_root = "~/Projects/agentic.worktrees/atlas"
+
+[simulation]
+drone_model = "dev_drone"
+headed = false
+background = true
+timeout_seconds = 600
+```
+
+Athena applies explicit tool or CLI arguments first, then environment variables, then `athena.toml`, then its built-in defaults. [Built-in defaults](plugins/athena-ros2/defaults.py)
+
+| TOML key | Environment override | What it controls |
+| --- | --- | --- |
+| `github_owner` | `ATHENA_GITHUB_OWNER` | GitHub username for new private feature repositories. Use `repositories.py feature --owner` to override it for one creation. |
+| `paths.platform_root` | `ATHENA_PLATFORM_ROOT` | `drone_platform` checkout. |
+| `paths.atlas_root` | `ATHENA_ATLAS_ROOT` | Atlas dashboard checkout. |
+| `simulation.drone_model` | `ATHENA_SIMULATION_DRONE_MODEL` | Use `x500` with a compatible `drone_sdf`, or `dev_drone` with the bundled or a custom SDF. |
+| `simulation.headed` | `ATHENA_SIMULATION_HEADED` | Open the Gazebo viewer when `true`. |
+| `simulation.background` | `ATHENA_SIMULATION_BACKGROUND` | Return a job ID for `simulation_status` when `true`. Wait for the result when `false`. |
+| `simulation.timeout_seconds` | `ATHENA_SIMULATION_TIMEOUT_SECONDS` | Time limit for the test command, from 1 to 1800 seconds. |
+
+Checkout paths accept `~` and resolve relative paths from the workspace root. Restart Codex after changing checkout paths so its containers use the new mounts. GitHub and simulation settings apply on the next call. For boolean environment overrides, use `true` or `false`, or `1` or `0`.
+
+Replace `octocat` with your GitHub username and set `GITHUB_TOKEN` in the environment to a token for that account. Git pushes use the repository's configured remote and Git credentials. The `repositories.py` helper selects the workspace with `--workspace` or, if omitted, `ATHENA_WORKSPACE`.
 
 ## Use Athena
 
 Ask Codex to plan your ROS 2 task with Athena. Agree on the behavior, what counts as a pass, and whether you need package checks, Gazebo, or a supervised AAA flight. [Athena planning](plugins/athena-ros2/skills/athena-planning/SKILL.md) · [ROS 2 development](plugins/athena-ros2/skills/ros2-development/SKILL.md)
 
-## Simulation
+### Simulation
 
-Choose a compatible X500 SDF, the bundled Dev drone, or a configured Dev SDF. Supply a world SDF or use the input guide to configure one. Tell Codex whether you want to watch the simulation or run headless. [Gazebo testing](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md) · [Gazebo input setup](plugins/athena-ros2/skills/ros2-gazebo-testing/references/sdf-inputs.md)
+Supply a world SDF or use the input guide to configure one. [Gazebo testing](plugins/athena-ros2/skills/ros2-gazebo-testing/SKILL.md) · [Gazebo input setup](plugins/athena-ros2/skills/ros2-gazebo-testing/references/sdf-inputs.md) · [Model attribution](plugins/athena-ros2/THIRD_PARTY_MODELS.md)
 
-Find each run's recording, logs, and flight report under `agent/athena/simulation/` in your workspace. Run and job folders start with their local start time and name what they tested, and `agent/athena/INDEX.md` lists them all, newest first, with their results and the runs each builds on. When a task is done, ask Codex to finalize the workspace: Athena keeps the proof (the passing AAA flight with the runs it used, and the newest passing simulation) and the current AAA preparation, and packs everything else into one archive under `agent/athena/archive/`. Athena keeps its Python environment and its shared `sim_bringup` and Atlas builds in `agent/athena/cache/`; it rebuilds anything deleted from there when it next needs it. An AAA job prepared before the deletion has to be prepared again. [Model attribution](plugins/athena-ros2/THIRD_PARTY_MODELS.md)
-
-Workflow measurements are in `agent/evaluation/<evaluation-id>/events.jsonl`. Athena's skills carry the ID through planning, development, simulation, and AAA. Standalone simulation tool calls also produce a log. The final event contains wall time, measured phase totals, and time spent waiting for operator responses. Artifact links are relative to the workspace. If Athena archives a linked result, an event gives its archive and member path.
-
-## Supervised AAA flight
+### Supervised AAA flight
 
 Start with a matching Dev-drone replay in Gazebo on the feature revision you plan to fly. Athena asks for ground confirmation before deployment to the Pi and again before the bench check. For flight, the operator approves the scenario in Atlas and pulls SH when prompted. Atlas flies the scripted scenario and records the result. [AAA testing](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md)
+
+## Run artifacts
+
+Find simulation recordings, logs, and flight reports under `agent/athena/simulation/` in your workspace. Run and job folder names include the local start time and what was tested. `agent/athena/INDEX.md` lists results newest first and shows which earlier runs each entry used.
+
+When the task is done, ask Codex to finalize the workspace. Athena keeps the passing AAA flight and the runs it used, the newest passing simulation, and the current AAA preparation. It archives the other runs under `agent/athena/archive/`.
+
+`agent/athena/cache/` holds the Python environment and shared `sim_bringup` and Atlas builds. Athena rebuilds deleted cache entries when it needs them. Repeat any current AAA preparation after clearing the cache.
+
+Workflow measurements are in `agent/evaluation/<evaluation-id>/events.jsonl`. Athena's skills carry the ID through planning, development, simulation, and AAA. Standalone simulation tool calls also produce a log. The final event contains wall time, measured phase totals, and time spent waiting for operator responses. Artifact links are relative to the workspace. If Athena archives a linked result, an event gives its archive and member path.

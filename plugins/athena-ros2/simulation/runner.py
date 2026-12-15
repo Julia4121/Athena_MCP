@@ -19,6 +19,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 
+import defaults
 from atlas_stage import atlas_build_args, stage_atlas
 from evaluation_log import EvaluationLog
 from processes import stop_group, stop_groups, tail
@@ -29,12 +30,14 @@ from scaffold.sim_bringup.sim_bringup.feature_supervisor import (
 )
 from simulation import config
 from simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
+from simulation.dependencies import build_underlay
 from simulation.evidence import (
     contact_topics,
     list_topics_with_status,
     select_topics,
     wait_for_recording,
 )
+from simulation.jobs import job_folder, publish_status
 from simulation.sdf import gazebo_model_paths, write_sdf
 from workspace import cache_dir, colcon_sources, git, is_launch_filename, ros_packages
 
@@ -322,7 +325,7 @@ def _nonvisual_sdfs(drone: Path, world: Path, run_dir: Path) -> tuple[Path, Path
     return effective_drone, effective_world
 
 
-def _resolve_drone_sdf(drone_model: config.DroneModel, drone_sdf: str | None) -> Path:
+def _resolve_drone_sdf(drone_model: defaults.DroneModel, drone_sdf: str | None) -> Path:
     if drone_sdf:
         return Path(drone_sdf).expanduser().resolve()
     if drone_model == "dev_drone":
@@ -333,8 +336,8 @@ def _resolve_drone_sdf(drone_model: config.DroneModel, drone_sdf: str | None) ->
 def _preflight(drone: Path, world: Path, timeout_seconds: int, *, allow_missing_barometer: bool = False) -> set[str]:
     if not drone.is_file() or not world.is_file():
         raise ValueError("The selected drone SDF and world_sdf must be existing files in this container.")
-    if not 1 <= timeout_seconds <= config.MAX_TEST_TIMEOUT_SECONDS:
-        raise ValueError(f"timeout_seconds must be between 1 and {config.MAX_TEST_TIMEOUT_SECONDS}.")
+    if not 1 <= timeout_seconds <= defaults.SIMULATION_MAX_TEST_TIMEOUT_SECONDS:
+        raise ValueError(f"timeout_seconds must be between 1 and {defaults.SIMULATION_MAX_TEST_TIMEOUT_SECONDS}.")
     try:
         drone_model = ET.parse(drone).getroot().find("model")
         world_element = ET.parse(world).getroot().find("world")
@@ -650,6 +653,11 @@ class _Run:
     def enter_phase(self, name: str) -> None:
         self.close_phase()
         self.result["last_phase"] = name
+        self.publish_phase(name)
+
+    def publish_phase(self, name: str) -> None:
+        if (self.run_dir / "status.json").is_file():
+            publish_status(self.run_dir, name)
 
     def start(self, name: str, command: list[str]) -> subprocess.Popen[bytes]:
         """Start a process in its own group, logging to <name>.log in the run directory."""
@@ -663,7 +671,7 @@ class _Run:
 
 
 def _check_inputs(
-    workspace: Path, drone_model: config.DroneModel, drone_sdf: str | None, world: Path,
+    workspace: Path, drone_model: defaults.DroneModel, drone_sdf: str | None, world: Path,
     test_argv: list[str] | None, timeout_seconds: int, record_topics: list[str] | None,
     px4_parameters: dict[str, int | float] | None, headed: bool, aaa: bool = False,
 ) -> tuple[Path, dict[str, int | float]]:
@@ -745,12 +753,33 @@ def _build_application(
         package.findtext("name") == "px4_msgs" for _, package in discovered
     ):
         packages.append("px4_msgs")
+    cached_packages = []
+    if clean and application_launch is not None and (image := initial.get("ATHENA_SIMULATION_IMAGE_ID")):
+        run.enter_phase("dependency_build")
+        try:
+            cached = build_underlay(workspace, run.run_dir, discovered, base_env, image,
+                                    aaa=aaa, application=application_launch.package)
+            if cached:
+                base_env = build_env = _source_env([Path(cached["install"]) / "local_setup.bash"], base_env)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            cached = None
+            with (run.run_dir / "dependency_build.log").open("a", encoding="utf-8") as log:
+                log.write(f"Dependency cache unavailable: {exc}\n")
+        if (run.run_dir / "dependency_build.log").is_file():
+            run.result["artifacts"]["dependency_build_log"] = str(run.run_dir / "dependency_build.log")
+        if cached:
+            cached_packages = cached["packages"]
+            packages = [package for package in packages if package not in cached_packages]
+            run.result["dependency_cache"] = cached
     # Without a named application, a revision-backed test can launch any workspace package itself.
     if packages or clean:
         run.enter_phase("application_build")
         build_args = colcon_sources(workspace)
         if packages:
             build_args.extend(["--packages-up-to", *packages])
+        if cached_packages:
+            # Resolve these packages through the verified underlay during the application build.
+            build_args.extend(["--packages-ignore", *cached_packages])
         if clean:
             install = run.run_dir / "workspace_install"
             build_args.extend(["--build-base", str(run.run_dir / "workspace_build"), "--install-base", str(install)])
@@ -846,7 +875,7 @@ def _start_bringup(
     ])
     result["artifacts"]["process_logs"] = str(run.run_dir / "process_logs")
     result["artifacts"]["startup_status"] = str(run.status_path)
-    deadline = time.monotonic() + config.STARTUP_TIMEOUT_SECONDS
+    deadline = time.monotonic() + defaults.SIMULATION_STARTUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         status = _read_status(run.status_path)
         result["readiness"] = status.get("readiness", {})
@@ -864,6 +893,7 @@ def _start_bringup(
         result["timeout_phase"] = "bringup"
         raise TimeoutError("sim_bringup did not become ready before the startup deadline.")
     if headed:
+        run.publish_phase("viewer")
         # The bringup runs a headless server; attach a GUI client in the same
         # Gazebo partition. Finalization stops it with the other processes.
         run.start("gazebo_gui", ["env", "QT_QPA_PLATFORM=xcb", "QT_X11_NO_MITSHM=1", "gz", "sim", "-g"])
@@ -1065,7 +1095,7 @@ def _run_test_command(run: _Run, test_argv: list[str], timeout_seconds: int) -> 
         time.sleep(0.25)
 
 
-def _stop_processes(run: _Run, test_kind: config.TestKind) -> None:
+def _stop_processes(run: _Run, test_kind: defaults.TestKind) -> None:
     result = run.result
     result["process_exit_codes"] = {name: process.poll() for name, process in run.processes.items()}
     cleanup_codes = {}
@@ -1073,14 +1103,14 @@ def _stop_processes(run: _Run, test_kind: config.TestKind) -> None:
         # Quiesce the controllers before checking PX4, with SITL and the bag still active.
         for name in ("test", "application"):
             if name in run.processes:
-                cleanup_codes[name] = stop_group(run.processes[name], grace=config.SHUTDOWN_GRACE_SECONDS)
+                cleanup_codes[name] = stop_group(run.processes[name], grace=defaults.SIMULATION_SHUTDOWN_GRACE_SECONDS)
         result["flight_completion"] = (
             _observe_flight_end(run.run_dir, run.env, recover=test_kind == "flight")
             if test_kind != "diagnostic" else {}
         )
     for name, process in reversed(list(run.processes.items())):
         if name not in cleanup_codes:
-            cleanup_codes[name] = stop_group(process, grace=config.SHUTDOWN_GRACE_SECONDS)
+            cleanup_codes[name] = stop_group(process, grace=defaults.SIMULATION_SHUTDOWN_GRACE_SECONDS)
     result["cleanup_exit_codes"] = dict(reversed(list(cleanup_codes.items())))
     if coverage := result["recording"].get("contacts"):
         coverage["complete"] = (
@@ -1100,10 +1130,11 @@ def _stop_processes(run: _Run, test_kind: config.TestKind) -> None:
         log.close()
 
 
-def _finalize(run: _Run, test_kind: config.TestKind, source_repository_path: str | None) -> None:
+def _finalize(run: _Run, test_kind: defaults.TestKind, source_repository_path: str | None) -> None:
     """Stop everything, check the evidence, and write result.json once."""
 
     run.close_phase()
+    run.publish_phase("finalization")
     started = time.monotonic()
     result = run.result
     _stop_processes(run, test_kind)
@@ -1153,17 +1184,18 @@ def run_test(
     spawn_pose: SpawnPose,
     application_launch: ApplicationLaunch | None,
     test_argv: list[str] | None,
-    timeout_seconds: int = config.TEST_TIMEOUT_SECONDS,
+    timeout_seconds: int = defaults.SIMULATION_TEST_TIMEOUT_SECONDS,
     record_topics: list[str] | None = None,
     px4_parameters: dict[str, int | float] | None = None,
     source_repository_path: str | None = None,
-    disable_rendering_sensors: bool = False,
+    disable_rendering_sensors: bool = defaults.SIMULATION_DISABLE_RENDERING_SENSORS,
     *,
-    drone_model: config.DroneModel = "x500",
-    test_kind: config.TestKind = "flight",
-    headed: bool = False,
+    drone_model: defaults.DroneModel = defaults.SIMULATION_DRONE_MODEL,
+    test_kind: defaults.TestKind = defaults.SIMULATION_TEST_KIND,
+    headed: bool = defaults.SIMULATION_HEADED,
     aaa_scenario_id: str | None = None,
     evaluation_id: str | None = None,
+    run_id: str | None = None,
 ) -> dict[str, object]:
     """Return observed execution facts and artifacts, without a causal verdict."""
 
@@ -1175,9 +1207,14 @@ def run_test(
     run_root.mkdir(parents=True, exist_ok=True)
     subject = aaa_scenario_id or (application_launch.package if application_launch else None)
     started = datetime.now().astimezone()
-    run_id = folder_name("sim", subject, uuid.uuid4().hex, started)
-    run_dir = run_root / run_id
-    run_dir.mkdir()
+    if run_id is None:
+        run_id = folder_name("sim", subject, uuid.uuid4().hex, started)
+        run_dir = run_root / run_id
+        run_dir.mkdir()
+    else:
+        run_dir = job_folder(workspace, run_id)
+        if not (run_dir / "status.json").is_file():
+            raise ValueError("The background simulation job must be created before running it.")
     update_index(workspace)
     result: dict[str, object] = {
         "run_id": run_id,
@@ -1207,6 +1244,7 @@ def run_test(
     lock = None
     interrupted = False
     try:
+        run.publish_phase("preflight")
         drone, parameters = _check_inputs(
             workspace, drone_model, drone_sdf, world, test_argv, timeout_seconds,
             record_topics, px4_parameters, headed, aaa_scenario_id is not None,

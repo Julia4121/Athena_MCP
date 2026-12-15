@@ -114,7 +114,7 @@ def test_model_selection_errors_are_preflight_diagnostics(tmp_path: Path) -> Non
     result = runner.run_test(
         str(tmp_path), None, str(tmp_path / "world.sdf"),
         runner.SpawnPose(x_m=0, y_m=0, z_m=0), None, ["true"],
-        drone_model="x500",
+        drone_model="x500", headed=False,
     )
     assert result["last_phase"] == "preflight"
     assert "drone_sdf is required" in result["failure_summary"]["reason"]
@@ -206,7 +206,7 @@ def test_runner_can_use_test_owned_or_separate_application(
     result = runner.run_test(
         str(workspace), str(drone) if custom_drone else None, str(world),
         runner.SpawnPose(x_m=0, y_m=0, z_m=0), launch,
-        ["python3", "mission.py"], disable_rendering_sensors=True, **model_inputs,
+        ["python3", "mission.py"], disable_rendering_sensors=True, headed=False, **model_inputs,
     )
 
     assert result["test_exit_code"] == (0 if separate_application else 1)

@@ -1,7 +1,6 @@
-"""Runtime constants shared by the simulation tools."""
+"""Bundled models and their calibration data for the simulation tools."""
 
 from pathlib import Path
-from typing import Literal
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 MODEL_ROOT = PLUGIN_ROOT / "models"
@@ -10,8 +9,6 @@ MODEL_ROOT = PLUGIN_ROOT / "models"
 FEATURE_SUPERVISOR = PLUGIN_ROOT / "scaffold/sim_bringup/sim_bringup/feature_supervisor.py"
 ENVIRONMENT_MODELS = MODEL_ROOT / "environments"
 
-DroneModel = Literal["x500", "dev_drone"]
-TestKind = Literal["flight", "failsafe", "diagnostic"]
 DEV_DRONE_SDF = MODEL_ROOT / "dev_drone" / "model.sdf"
 DEV_DRONE_PX4_PARAMETERS: dict[str, int | float] = {
     # Dev CAD rotor centers in PX4's forward-right-down frame and motor order.
@@ -37,11 +34,6 @@ DEV_DRONE_PX4_PARAMETERS: dict[str, int | float] = {
     "BAT1_V_CHARGED": 4.05,
     "BAT1_V_EMPTY": 3.6,
 }
-
-STARTUP_TIMEOUT_SECONDS = 240
-TEST_TIMEOUT_SECONDS = 600
-MAX_TEST_TIMEOUT_SECONDS = 1800
-SHUTDOWN_GRACE_SECONDS = 8
 
 FURNITURE_FOOTPRINTS_M = {
     "cardboard_box": (0.60, 0.50),

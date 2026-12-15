@@ -10,7 +10,9 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
+import defaults
 from workspace import git, git_root, ros_packages
+from workspace_settings import read_settings
 
 PACKAGE_NAME = re.compile(r"[a-z][a-z0-9_]*")
 
@@ -59,6 +61,17 @@ def _github_request(method: str, path: str, token: str, payload: dict | None = N
         return json.load(response)
 
 
+def _repository_owner(workspace: Path) -> str:
+    owner = os.environ.get("ATHENA_GITHUB_OWNER")
+    if owner is not None:
+        return owner
+
+    owner = read_settings(workspace).get("github_owner", defaults.GITHUB_OWNER)
+    if not isinstance(owner, str) or not owner.strip():
+        raise ValueError(f"github_owner in {workspace / 'athena.toml'} must be a non-empty string")
+    return owner.strip()
+
+
 def _token_for_owner(owner: str) -> str:
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
@@ -88,7 +101,7 @@ def _init_checkout(path: Path, remote_url: str) -> None:
         raise RuntimeError(f"Created {remote_url}, but local Git setup failed: {exc}") from exc
 
 
-def prepare_feature(workspace: Path, package_name: str, owner: str) -> dict[str, str | bool]:
+def prepare_feature(workspace: Path, package_name: str, owner: str | None = None) -> dict[str, str | bool]:
     if not PACKAGE_NAME.fullmatch(package_name):
         raise ValueError("package_name must be a valid lowercase ROS package name")
     if any(package.findtext("name") == package_name for _, package in ros_packages(workspace)):
@@ -106,6 +119,8 @@ def prepare_feature(workspace: Path, package_name: str, owner: str) -> dict[str,
     root = workspace / "src" / package_name
     if root.exists():
         raise ValueError(f"Checkout path already exists: {root}")
+    if owner is None:
+        owner = _repository_owner(workspace)
     token = _token_for_owner(owner)
     url = _create_private_repository(package_name, token)
     _init_checkout(root, url)
@@ -120,14 +135,22 @@ def prepare_feature(workspace: Path, package_name: str, owner: str) -> dict[str,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=("feature",))
-    parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument(
+        "--workspace", type=Path, default=os.environ.get("ATHENA_WORKSPACE") or None,
+        help="ROS workspace directory (defaults to ATHENA_WORKSPACE)",
+    )
     parser.add_argument("--package", required=True)
-    parser.add_argument("--owner", default=os.environ.get("ATHENA_GITHUB_OWNER", "Julia4121"))
+    parser.add_argument("--owner", help="Override the GitHub login used to create a private repository")
     args = parser.parse_args()
+    if args.workspace is None:
+        parser.error("pass --workspace or set ATHENA_WORKSPACE")
     workspace = args.workspace.expanduser().resolve()
     if not workspace.is_dir():
         parser.error(f"ROS workspace directory is missing: {workspace}")
-    result = prepare_feature(workspace, args.package, args.owner)
+    try:
+        result = prepare_feature(workspace, args.package, args.owner)
+    except ValueError as exc:
+        parser.error(str(exc))
     print(json.dumps(result, indent=2))
 
 

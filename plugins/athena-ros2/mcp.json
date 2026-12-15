@@ -7,6 +7,12 @@
       "args": ["${PLUGIN_ROOT}/scripts/dev_mcp.sh"],
       "cwd": "${PLUGIN_ROOT}"
     },
+    "athena-simulation": {
+      "type": "stdio",
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/scripts/dev_mcp.sh", "--simulation"],
+      "cwd": "${PLUGIN_ROOT}"
+    },
     "athena-aaa": {
       "type": "stdio",
       "command": "uv",

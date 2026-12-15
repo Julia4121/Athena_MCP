@@ -138,15 +138,42 @@ def simulation_passed(result: dict) -> bool:
     )
 
 
+def simulation_job_status(folder: Path) -> dict:
+    status = _read(folder / "status.json")
+    if status.get("state") not in {"queued", "running"}:
+        return status
+    try:
+        with (folder / JOB_WORKER_LOCK).open("r+") as worker:
+            fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status = _read(folder / "status.json") or status
+            if status.get("state") in {"queued", "running"}:
+                if result := _read(folder / "result.json"):
+                    return {**status, "state": "succeeded" if simulation_passed(result) else "failed",
+                            "phase": "complete", "message": "Simulation result is available",
+                            "result_path": str(folder / "result.json")}
+                return {**status, "state": "failed", "phase": "worker_interrupted",
+                        "message": "Simulation worker interrupted",
+                        "error": "The Athena simulation worker stopped before writing a result."}
+    except OSError:
+        pass
+    return status
+
+
 def _simulation(folder: Path) -> Entry:
     result = _read(folder / "result.json")
+    status = simulation_job_status(folder)
     inputs = result.get("inputs") or {}
     application = inputs.get("application_launch") or {}
-    subject = inputs.get("aaa_scenario_id") or application.get("package") or "test"
+    subject = inputs.get("aaa_scenario_id") or application.get("package") or status.get("subject") or "test"
     if inputs.get("test_kind") not in (None, "flight"):
         subject += f" ({inputs['test_kind']})"
     passed = simulation_passed(result)
-    if not result:
+    active = status.get("state") in {"queued", "running"}
+    if active:
+        outcome = status.get("message") or status["state"]
+    elif not result and status.get("state") == "failed":
+        outcome = status.get("error") or "simulation job failed"
+    elif not result:
         outcome = "no result yet"
     elif result.get("timed_out"):
         outcome = f"timed out in {result.get('timeout_phase') or result.get('last_phase')}"
@@ -161,8 +188,9 @@ def _simulation(folder: Path) -> Entry:
         outcome = f"test failed (exit {result['test_exit_code']})"
     else:
         outcome = f"stopped in {result.get('last_phase')}"
+    finished = not active and (bool(result) or status.get("state") == "failed")
     return Entry(folder, _started(folder, folder, result.get("started_at")), "simulation", subject,
-                 outcome, bool(result), passed)
+                 outcome, finished, finished and passed, job_id=status.get("job_id"))
 
 
 def _job(folder: Path, jobs: dict[str, Path], runs: Path) -> Entry:
@@ -337,7 +365,7 @@ def _active(entries: list[Entry], now: datetime) -> list[str]:
 
     problems = []
     for entry in entries:
-        if entry.kind == "simulation" and not entry.finished and now - entry.started < ABANDONED_RUN:
+        if entry.kind == "simulation" and not entry.finished and (entry.job_id or now - entry.started < ABANDONED_RUN):
             problems.append(f"Simulation run {entry.folder.name} has no result yet; finalize after it ends.")
         if entry.kind != "simulation" and entry.result == "queued" and now - entry.started < ABANDONED_QUEUE:
             problems.append(f"AAA job {entry.folder.name} is queued; finalize after it ends.")

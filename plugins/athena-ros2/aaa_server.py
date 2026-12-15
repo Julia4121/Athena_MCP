@@ -15,6 +15,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+import defaults
 from aaa_workflow import (
     Settings,
     ground_setup_evidence,
@@ -183,13 +184,13 @@ def prepare_aaa(
     deploy_job_id: str,
     scenario_id: str,
     project_dir: str | None = None,
-    fence_profile: Literal["original", "alternative"] = "original",
+    fence_profile: Literal["original", "alternative"] = defaults.AAA_FENCE_PROFILE,
 ) -> dict[str, str]:
     """Stage the verified feature scenario and start its supervised Atlas bridge.
 
     Reads athena/aaa/<scenario_id>/manifest.json and scenario.py from the
     deployed feature commit, builds atlas_bringup with them, and connects the
-    dashboard at http://127.0.0.1:8081 before asking the operator for placement.
+    local Atlas dashboard before asking the operator for placement.
     Select the fence profile used in the simulation plan. Atlas checks takeoff
     at that fence's Home, facing Vicon +X for original or +Y for alternative.
     """

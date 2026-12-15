@@ -25,9 +25,18 @@ from contextlib import ExitStack, closing, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+import defaults
 from atlas_stage import read_scenario, stage_atlas
+from defaults import (
+    AAA_PI,
+    HOTSPOT_PI,
+    HOTSPOT_PROFILE,
+    LAPTOP_HOTSPOT_PROFILE,
+    VICON_PROFILES,
+)
 from development_container import IMAGE, DevelopmentContainer
 from evaluation_log import EvaluationLog, measured, record_observed_waits
 from processes import stop_group, tail
@@ -39,7 +48,6 @@ from runs import (
     update_index,
 )
 from scaffold.atlas_bringup.atlas_bringup.config import (
-    DEFAULT_FENCE_PROFILE,
     FENCE_CONFIG_NAME,
     FENCE_PROFILES,
     ORIGIN_HORIZONTAL_TOLERANCE_M,
@@ -81,21 +89,16 @@ from workspace import (
     groundstation_pins,
     is_launch_filename,
     manifest_pins,
-    platform_root,
     repository_identity,
     resolve_workspace,
     stage_dependencies,
     workspace_lock,
 )
+from workspace_settings import checkout_paths
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
-AAA_PI = "192.168.200.28"
-HOTSPOT_PI = "10.42.0.92"
-HOTSPOT_PROFILE = "DronePiNet"
-LAPTOP_HOTSPOT_PROFILE = "drone-pi-usb-hotspot"
-VICON_PROFILES = ("vicon-flyingroom-5g2", "vicon-flyingroom-5g")
-DASHBOARD_URL = "http://127.0.0.1:8081"
-BRIDGE_URL = "http://127.0.0.1:8765"
+DASHBOARD_URL = defaults.AAA_DASHBOARD_URL
+BRIDGE_URL = defaults.AAA_BRIDGE_URL
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=5")
 PI_WORKSPACE = "~/drone-platform/workspace"
 PI_TEST_RUNS = PurePosixPath("/home/pi/drone-platform/test-runs")
@@ -126,9 +129,9 @@ class Settings:
 
     @classmethod
     def from_env(cls, project_dir: str | None = None, *, workspace: Path | None = None) -> Settings:
-        platform = platform_root()
-        atlas = Path(os.environ.get("ATHENA_ATLAS_ROOT", Path.home() / "Projects/agentic.worktrees/atlas")).expanduser().resolve()
         workspace = workspace or resolve_workspace(project_dir)
+        paths = checkout_paths(workspace, platform_root=defaults.PLATFORM_ROOT, atlas_root=defaults.ATLAS_ROOT)
+        platform, atlas = paths["platform_root"], paths["atlas_root"]
         for marker in (
             platform / "scripts/aaa_launching/drone_in_AAA_launch",
             atlas / "scripts/startup_atlas_dashboard.py",
@@ -136,6 +139,10 @@ class Settings:
             if not marker.exists():
                 raise ValueError(f"Required Athena path is missing: {marker}")
         return cls(platform, atlas, workspace)
+
+    def worker_environment(self) -> dict[str, str]:
+        # Detached workers and bridge helpers use the checkouts selected when the job started.
+        return {**os.environ, "ATHENA_PLATFORM_ROOT": str(self.platform), "ATHENA_ATLAS_ROOT": str(self.atlas)}
 
     @property
     def jobs(self) -> Path:
@@ -876,22 +883,24 @@ def _docker_ros(settings: Settings, arguments: list[str], atlas_setup: Path) -> 
 
 
 def _start_dashboard(settings: Settings, job_dir: Path) -> None:
+    dashboard = urlsplit(DASHBOARD_URL)
     health_url = DASHBOARD_URL + "/api/atlas/px4-checker"
     try:
         health = _get_json(health_url)
     except OSError:
         health = None
     except ValueError as exc:
-        raise RuntimeError(f"Port 8081 serves something other than the Atlas dashboard: {exc}") from exc
+        raise RuntimeError(f"Port {dashboard.port} serves something other than the Atlas dashboard: {exc}") from exc
     if health is not None:
         if health.get("configured") is not True or health.get("drone_platform_path") != str(settings.platform):
-            raise RuntimeError("Port 8081 has an Atlas dashboard configured for another platform")
+            raise RuntimeError(f"Port {dashboard.port} has an Atlas dashboard configured for another platform")
         return
     log = (job_dir / "dashboard.log").open("ab")
     try:
         subprocess.Popen(
             [sys.executable, str(settings.atlas / "scripts/startup_atlas_dashboard.py"),
-             "--host", "127.0.0.1", "--port", "8081", "--drone-platform-path", str(settings.platform)],
+             "--host", str(dashboard.hostname), "--port", str(dashboard.port),
+             "--drone-platform-path", str(settings.platform)],
             stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
         )
     finally:
@@ -933,7 +942,7 @@ for entry in Path("/proc").iterdir():
 
 def _bridge_port_in_use() -> bool:
     try:
-        with socket.create_connection(("127.0.0.1", 8765), timeout=0.5):
+        with socket.create_connection((defaults.AAA_BRIDGE_HOST, defaults.AAA_BRIDGE_PORT), timeout=0.5):
             return True
     except ConnectionRefusedError:
         return False
@@ -961,7 +970,9 @@ def _start_staged_bridge(settings: Settings, job_dir: Path, atlas_setup: Path, p
         while time.monotonic() < deadline and _bridge_port_in_use():
             time.sleep(0.2)
     if _bridge_port_in_use():
-        raise RuntimeError("Port 8765 is still in use. Stop the previous Atlas bridge before preparing AAA.")
+        raise RuntimeError(
+            f"Port {defaults.AAA_BRIDGE_PORT} is still in use. Stop the previous Atlas bridge before preparing AAA."
+        )
 
     bridge_id = uuid.uuid4().hex
     _write_json(ownership, {"container": identity, "bridge_id": bridge_id})
@@ -1125,7 +1136,7 @@ def _connect_dashboard_bridge(settings: Settings, job_dir: Path, atlas_setup: Pa
         for host in ("localhost", "127.0.0.1"):
             dashboard_request = Request(
                 DASHBOARD_URL + "/api/atlas/connect",
-                data=json.dumps({"host": host, "port": 8765}).encode(),
+                data=json.dumps({"host": host, "port": defaults.AAA_BRIDGE_PORT}).encode(),
                 headers={"Content-Type": "application/json"}, method="POST",
             )
             with urlopen(dashboard_request, timeout=5) as response:
@@ -1148,7 +1159,7 @@ def _prepare_platform(
     launcher = settings.platform / "scripts/aaa_launching/drone_in_AAA_launch"
     selection_path = job_dir / "vicon.json"
     env = {
-        **os.environ,
+        **settings.worker_environment(),
         "WORKSPACE": str(settings.workspace),
         "ATHENA_VICON_SELECTION_FILE": str(selection_path),
     }
@@ -1264,7 +1275,7 @@ def _heading_drift_m(maneuver: dict) -> float:
 
 def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> dict:
     _set_job_phase(job_dir, "staging_atlas")
-    profile = request.get("fence_profile", DEFAULT_FENCE_PROFILE)
+    profile = request.get("fence_profile", defaults.AAA_FENCE_PROFILE)
     if profile not in FENCE_PROFILES:
         raise ValueError("AAA fence_profile must be original or alternative")
     _configured_vicon(settings)
@@ -1884,7 +1895,7 @@ def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[
         with (job_dir / "worker.log").open("ab") as log:
             subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve()), "--run-job", str(request_path)],
-                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=settings.worker_environment(),
             )
     except OSError:
         evaluation.mark("operation_finished", interval_id=job_id, phase="aaa", job=kind, outcome="failed")

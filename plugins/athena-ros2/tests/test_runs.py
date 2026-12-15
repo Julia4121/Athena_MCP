@@ -317,6 +317,21 @@ def test_job_status_preserves_a_result_written_as_the_worker_exits(tmp_path: Pat
     assert run_history.observed_job_status(path, {"state": "running"}) == completed
 
 
+def test_simulation_status_tracks_the_worker_and_recovers_a_result(tmp_path: Path) -> None:
+    progress = {"state": "running", "phase": "test", "revision": "1"}
+    _write(tmp_path / "status.json", progress)
+    with (tmp_path / run_history.JOB_WORKER_LOCK).open("a+") as worker:
+        fcntl.flock(worker, fcntl.LOCK_EX)
+        assert run_history.simulation_job_status(tmp_path) == progress
+    assert run_history.simulation_job_status(tmp_path)["phase"] == "worker_interrupted"
+
+    result = tmp_path / "result.json"
+    _write(result, {"test_exit_code": 0})
+    observed = run_history.simulation_job_status(tmp_path)
+    assert observed["state"] == "succeeded"
+    assert observed["result_path"] == str(result)
+
+
 def test_a_job_whose_worker_never_started_is_reported_failed(tmp_path: Path) -> None:
     path = tmp_path / "status.json"
     queued = {"state": "queued"}

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from repositories import prepare_feature, repository_layout
+from repositories import main, prepare_feature, repository_layout
 
 
 def _repo(path: Path, *packages: str) -> None:
@@ -64,6 +65,59 @@ class RepositoryPlacementTests(unittest.TestCase):
         self.assertEqual(result["repository"], str(self.workspace / "src/new_sensor"))
         self.assertEqual(result["package_path"], str(self.workspace / "src/new_sensor"))
         self.assertTrue(result["created_repository"])
+
+    def test_new_repository_owner_precedence_and_workspace_edits(self) -> None:
+        for name in ("camera", "controller"):
+            _repo(self.workspace / "src" / name, name)
+        config = self.workspace / "athena.toml"
+        with patch.dict(os.environ), patch("defaults.GITHUB_OWNER", "plugin-owner"):
+            os.environ.pop("ATHENA_GITHUB_OWNER", None)
+            with patch("repositories._token_for_owner", return_value="test-token") as token, patch(
+                "repositories._create_private_repository", return_value="git@github.com:Example/new_sensor.git"
+            ):
+                prepare_feature(self.workspace, "default_owner")
+                token.assert_called_with("plugin-owner")
+
+                config.touch()
+                prepare_feature(self.workspace, "empty_config")
+                token.assert_called_with("plugin-owner")
+
+                config.write_text('github_owner = "workspace-owner"\n[paths]\nplatform_root = "~/drone_platform"\n'
+                                  '[simulation]\nheaded = false\n')
+                prepare_feature(self.workspace, "workspace_owner")
+                token.assert_called_with("workspace-owner")
+
+                config.write_text('github_owner = "edited-owner"\n')
+                prepare_feature(self.workspace, "edited_owner")
+                token.assert_called_with("edited-owner")
+
+                os.environ["ATHENA_GITHUB_OWNER"] = "environment-owner"
+                prepare_feature(self.workspace, "environment_owner")
+                token.assert_called_with("environment-owner")
+
+                prepare_feature(self.workspace, "explicit_owner", "explicit-owner")
+                token.assert_called_with("explicit-owner")
+
+    def test_invalid_workspace_settings_fail_before_github_access(self) -> None:
+        for name in ("camera", "controller"):
+            _repo(self.workspace / "src" / name, name)
+        config = self.workspace / "athena.toml"
+        with patch.dict(os.environ), patch("repositories._token_for_owner") as token:
+            os.environ.pop("ATHENA_GITHUB_OWNER", None)
+            for contents in ('github_owner = "incomplete', "github_owner = 42", 'github_owne = "someone"'):
+                with self.subTest(contents=contents):
+                    config.write_text(contents)
+                    with self.assertRaisesRegex(ValueError, r"athena\.toml"):
+                        prepare_feature(self.workspace, "new_sensor")
+            token.assert_not_called()
+
+    def test_cli_defaults_to_workspace_environment(self) -> None:
+        args = ["repositories.py", "feature", "--package", "new_sensor"]
+        with patch.dict(os.environ, {"ATHENA_WORKSPACE": str(self.workspace)}), patch("sys.argv", args), patch(
+            "repositories.prepare_feature", return_value={}
+        ) as prepare:
+            main()
+        prepare.assert_called_once_with(self.workspace, "new_sensor", None)
 
     def test_mixed_layout_requires_a_choice(self) -> None:
         _repo(self.workspace / "src/multi", "camera", "controller")

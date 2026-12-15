@@ -1,4 +1,4 @@
-"""Local MCP server for Athena ROS 2 tools."""
+"""Local MCP servers for Athena ROS 2 development and Gazebo simulation."""
 
 import argparse
 import inspect
@@ -9,25 +9,29 @@ import shlex
 import subprocess
 import sys
 import tarfile
+import threading
 import uuid
 from datetime import UTC, datetime
 from functools import partial, wraps
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from anyio import to_thread
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import validate_call
+from mcp.types import ToolAnnotations
+from pydantic import Field, validate_call
 from pydantic_core import to_jsonable_python
 
+import defaults
 from aaa_workflow import current_preparation, hardware_lease
 from atlas_stage import atlas_build_args
 from development_container import DevelopmentContainer
 from evaluation_log import PHASES, EvaluationLog, measured
 from processes import stop_group, tail
 from runs import finalize, simulation_passed
-from simulation import config
+from simulation.jobs import read_job as read_simulation_job
+from simulation.jobs import start_job as start_simulation_job
 from simulation.runner import (
     BUNDLED_SCAFFOLD,
     ApplicationLaunch,
@@ -43,9 +47,12 @@ from workspace import (
     resolve_workspace,
     workspace_lock,
 )
+from workspace_settings import simulation_options
 
 mcp = MCPServer("athena-ros2", title="Athena ROS 2", icons=DEVELOPMENT_ICONS)
+simulation_mcp = MCPServer("athena-simulation", title="Athena Simulation", icons=SIMULATION_ICONS)
 runtimes: dict[Path, DevelopmentContainer] = {}
+runtime_lock = threading.Lock()
 WORKER_TOOLS = {}
 
 
@@ -54,8 +61,11 @@ def local_runtime() -> bool:
     return os.environ.get("ATHENA_LOCAL_RUNTIME") == "1"
 
 
-def development_tool(function, *, icons=DEVELOPMENT_ICONS):
+def development_tool(function, *, mcp_server=mcp, name=None, icons=DEVELOPMENT_ICONS, worker_only=()):
     signature = inspect.signature(function)
+    signature = signature.replace(parameters=[
+        parameter for parameter in signature.parameters.values() if parameter.name not in worker_only
+    ])
     WORKER_TOOLS[function.__name__] = validate_call(function)
 
     @wraps(function)
@@ -70,52 +80,69 @@ def development_tool(function, *, icons=DEVELOPMENT_ICONS):
         except Exception as exc:
             raise ToolError(f"{type(exc).__name__}: {exc}") from exc
 
+    call_in_container.__signature__ = signature
+
     async def run_tool(*args, **kwargs):
         arguments = signature.bind(*args, **kwargs).arguments
         workspace = resolve_workspace(arguments.pop("project_dir", None))
         if function.__name__ != "run_simulation_test":
-            return await invoke(workspace, arguments)
+            return await to_thread.run_sync(invoke, workspace, arguments)
+        arguments.update(simulation_options(workspace, arguments))
+        background = arguments.pop("background")
         supplied = EvaluationLog.existing(workspace, arguments.get("evaluation_id"))
         evaluation = supplied or EvaluationLog.start(workspace, "athena_simulation")
         arguments["evaluation_id"] = evaluation.id
         if supplied is None:
             for phase in ("planning", "ros_coding", "aaa"):
                 evaluation.mark("phase_skipped", interval_id=f"skipped:{phase}", phase=phase, outcome="skipped")
-        operation: dict = {}
-        try:
-            with measured(evaluation, "simulation", operation="simulation_tool") as operation:
-                result = await invoke(workspace, arguments)
-                if isinstance(result, dict):
+
+        def execute(run_id=None):
+            operation: dict = {}
+            try:
+                with measured(evaluation, "simulation", operation="simulation_tool") as operation:
+                    result = invoke(workspace, {**arguments, "run_id": run_id} if run_id else arguments)
                     operation["outcome"] = (
                         "timeout" if result.get("timed_out") else "passed" if simulation_passed(result) else "failed"
                     )
-                return result
-        finally:
-            if supplied is None:
-                evaluation.finish(operation.get("outcome", "inconclusive"))
+                    return result
+            finally:
+                if supplied is None:
+                    evaluation.finish(operation.get("outcome", "inconclusive"))
 
-    async def invoke(workspace: Path, arguments: dict):
+        if background:
+            application = to_jsonable_python(arguments.get("application_launch")) or {}
+            subject = arguments.get("aaa_scenario_id") or application.get("package")
+            try:
+                return start_simulation_job(workspace, subject, evaluation.id, execute)
+            except Exception:
+                if supplied is None:
+                    evaluation.finish("failed")
+                raise
+        return await to_thread.run_sync(execute)
+
+    def invoke(workspace: Path, arguments: dict):
+        arguments = to_jsonable_python(arguments)
         if local_runtime():
             # No development container or px4_msgs staging: the caller's image
             # provides the ROS underlay and mounts the workspace at /home/ws.
             if workspace != CONTAINER_WORKSPACE:
                 raise ValueError(f"ATHENA_LOCAL_RUNTIME needs the workspace at {CONTAINER_WORKSPACE}; got {workspace}.")
             worker = WORKER_TOOLS[function.__name__]
-            arguments = to_jsonable_python(arguments)
             if function.__name__ in {"run_simulation_test", "build_packages"}:
-                def run_locked():
-                    with workspace_lock(workspace):
-                        return worker(**arguments)
-                return await to_thread.run_sync(run_locked)
-            return await to_thread.run_sync(lambda: worker(**arguments))
-        if workspace not in runtimes:
-            runtimes[workspace] = DevelopmentContainer(workspace=workspace)
-        runtime = runtimes[workspace]
-        arguments = to_jsonable_python(arguments)
-        return await to_thread.run_sync(runtime.call, function.__name__, arguments)
+                with workspace_lock(workspace):
+                    return worker(**arguments)
+            return worker(**arguments)
+        with runtime_lock:
+            if workspace not in runtimes:
+                runtimes[workspace] = DevelopmentContainer(workspace=workspace)
+            runtime = runtimes[workspace]
+        return runtime.call(function.__name__, arguments)
 
-    mcp.add_tool(call_in_container, icons=icons)
+    mcp_server.add_tool(call_in_container, name=name, icons=icons)
     return function
+
+
+simulation_tool = partial(development_tool, mcp_server=simulation_mcp, icons=SIMULATION_ICONS)
 
 
 def dev_exec_environment() -> dict[str, str]:
@@ -137,9 +164,9 @@ OUTPUT_TAIL_BYTES = 32000
 
 
 @development_tool
-def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600,
+def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = defaults.DEVELOPMENT_EXEC_TIMEOUT_SECONDS,
              project_dir: str | None = None) -> dict[str, object]:
-    """Run a bash command in the session's ROS 2 Jazzy container.
+    """Run a bash command in this server's ROS 2 Jazzy container.
 
     The workspace is mounted at /home/ws. ROS and, once built, the workspace's
     install/setup.bash are already sourced, and sim_bringup and atlas_bringup are importable. The
@@ -185,6 +212,10 @@ def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = 600,
     }
 
 
+# Live ROS and Gazebo diagnostics need the simulation container's local network.
+simulation_tool(dev_exec, name="sim_exec")
+
+
 @development_tool
 def build_packages(packages: list[str], project_dir: str | None = None) -> dict[str, object]:
     """Build named ROS packages and their workspace dependencies with colcon.
@@ -212,7 +243,7 @@ def build_atlas(targets: list[str], scaffold: str | None = None, install: str | 
 WORKER_TOOLS["build_atlas"] = validate_call(build_atlas)
 
 
-@partial(development_tool, icons=SIMULATION_ICONS)
+@simulation_tool
 def build_world(
     base_world_sdf: str,
     output_world_sdf: str,
@@ -233,24 +264,27 @@ def build_world(
     return build_world_file(CONTAINER_WORKSPACE, base_world_sdf, output_world_sdf, objects, model_includes)
 
 
-@partial(development_tool, icons=SIMULATION_ICONS)
+@partial(simulation_tool, worker_only=("run_id",))
 def run_simulation_test(
     world_sdf: str,
     spawn_pose: SpawnPose,
     test_argv: list[str],
     drone_sdf: str | None = None,
     application_launch: ApplicationLaunch | None = None,
-    timeout_seconds: int = config.TEST_TIMEOUT_SECONDS,
+    timeout_seconds: int | None = None,
     record_topics: list[str] | None = None,
     px4_parameters: dict[str, int | float] | None = None,
     source_repository_path: str | None = None,
-    disable_rendering_sensors: bool = False,
-    drone_model: config.DroneModel = "x500",
-    test_kind: config.TestKind = "flight",
-    headed: bool = False,
+    disable_rendering_sensors: bool = defaults.SIMULATION_DISABLE_RENDERING_SENSORS,
+    drone_model: defaults.DroneModel | None = None,
+    test_kind: defaults.TestKind = defaults.SIMULATION_TEST_KIND,
+    headed: bool | None = None,
     project_dir: str | None = None,
     aaa_scenario_id: str | None = None,
     evaluation_id: str | None = None,
+    background: bool | None = None,
+    *,
+    run_id: str | None = None,
 ) -> dict[str, object]:
     """Start Gazebo, PX4 SITL, and a rosbag, run test_argv, and return the observed evidence.
 
@@ -262,14 +296,18 @@ def run_simulation_test(
     test.
 
     drone_model="dev_drone" uses the bundled Dev SDF and its PX4 parameters;
-    drone_sdf replaces that SDF. The default "x500" model needs drone_sdf.
+    drone_sdf replaces that SDF. The "x500" model needs drone_sdf.
 
     test_kind: "flight" must take off, touch down, and disarm, with no
     unplanned failsafe and no contact other than landing gear on the floor.
     It requires complete recording from the drone's contact sensors.
     "failsafe" tests a planned PX4 response. "diagnostic" is ground-only.
 
-    Set headed=True when the user wants to watch the run in a Gazebo window.
+    Omit drone_model, headed, background, or timeout_seconds to use the
+    workspace defaults. Set headed=True to watch the run in a Gazebo window.
+    Set background=True to get a job ID immediately. Follow it with
+    simulation_status for live phases and the final evidence, and keep the
+    Athena simulation server running until the job ends.
     For an AAA test, set aaa_scenario_id to check the installed Atlas runner
     and the committed scenario before test_argv begins, and to publish the
     Gazebo drone pose as Vicon on /vicon/tas/tas, which AAA's pinned
@@ -286,17 +324,37 @@ def run_simulation_test(
         spawn_pose,
         application_launch,
         test_argv,
-        timeout_seconds,
-        record_topics,
-        px4_parameters,
-        source_repository_path,
-        disable_rendering_sensors,
-        drone_model=drone_model,
+        timeout_seconds=defaults.SIMULATION_TEST_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds,
+        record_topics=record_topics,
+        px4_parameters=px4_parameters,
+        source_repository_path=source_repository_path,
+        disable_rendering_sensors=disable_rendering_sensors,
+        drone_model=defaults.SIMULATION_DRONE_MODEL if drone_model is None else drone_model,
         test_kind=test_kind,
-        headed=headed,
+        headed=defaults.SIMULATION_HEADED if headed is None else headed,
         aaa_scenario_id=aaa_scenario_id,
         evaluation_id=evaluation_id,
+        run_id=run_id,
     )
+
+
+@simulation_mcp.tool(icons=SIMULATION_ICONS, annotations=ToolAnnotations(read_only_hint=True))
+async def simulation_status(
+    job_id: str, project_dir: str | None = None,
+    wait_seconds: Annotated[int, Field(ge=0, le=30)] = 0, after_revision: str | None = None,
+) -> dict[str, object]:
+    """Read a background simulation job's live phase or final evidence.
+
+    To wait for a change or completion, pass wait_seconds (up to 30) and the
+    last revision as after_revision. If the wait expires, reuse the job ID.
+    """
+    try:
+        workspace = resolve_workspace(project_dir)
+        return await to_thread.run_sync(
+            read_simulation_job, workspace, job_id, wait_seconds, after_revision, abandon_on_cancel=True,
+        )
+    except (OSError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(icons=PLANNING_ICONS)
@@ -370,17 +428,20 @@ async def finalize_runs(project_dir: str | None = None) -> dict[str, object]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--worker", choices=WORKER_TOOLS)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--worker", choices=WORKER_TOOLS)
+    mode.add_argument("--simulation", action="store_true", help="Serve the Gazebo tools over MCP.")
     args = parser.parse_args()
     if args.worker:
         result = WORKER_TOOLS[args.worker](**json.load(sys.stdin))
         json.dump(result, sys.stdout)
     else:
         try:
-            mcp.run()
+            (simulation_mcp if args.simulation else mcp).run()
         finally:
-            for runtime in runtimes.values():
-                runtime.close()
+            with runtime_lock:
+                for runtime in runtimes.values():
+                    runtime.close()
 
 
 if __name__ == "__main__":

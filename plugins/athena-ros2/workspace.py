@@ -13,8 +13,11 @@ from pathlib import Path
 
 import yaml
 
+import defaults
+from workspace_settings import checkout_paths
+
 CONTAINER_WORKSPACE = Path("/home/ws")
-MANIFESTS = ("development.repos", "groundstation.repos", "onboard.repos")
+MANIFESTS = defaults.DEPENDENCY_MANIFESTS
 NUMBERED_BRINGUP = re.compile(r"athena_\d+")
 REPOSITORY_PATH = re.compile(r"src/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -31,8 +34,8 @@ def is_launch_filename(value: str) -> bool:
     return value not in ("", ".", "..") and not value.startswith("-") and Path(value).name == value
 
 
-def platform_root() -> Path:
-    return Path(os.environ.get("ATHENA_PLATFORM_ROOT", Path.home() / "drone_platform")).expanduser().resolve()
+def platform_root(workspace: Path | None = None) -> Path:
+    return checkout_paths(workspace, platform_root=defaults.PLATFORM_ROOT)["platform_root"]
 
 
 def resolve_workspace(project_dir: str | None = None) -> Path:

@@ -53,7 +53,7 @@ Place `scenario.py` beside the manifest and define `run(context, scenario)`. Use
 
 ## Simulate the scenario
 
-Run `run_simulation_test` with `drone_model="dev_drone"`, the selected Dev SDF if configured, `px4_parameters={"COM_RC_IN_MODE": 1}`, the fence's takeoff pose in Gazebo ENU, and the shared `application_launch`. Pass `aaa_scenario_id` and the clean feature Git root as `source_repository_path` (`/home/ws` or `/home/ws/src/<feature-repository>`). For the original fence, use this `test_argv`.
+Run `run_simulation_test` with `background=true`, `drone_model="dev_drone"`, the selected Dev SDF if configured, `px4_parameters={"COM_RC_IN_MODE": 1}`, the fence's takeoff pose in Gazebo ENU, and the shared `application_launch`. Pass `aaa_scenario_id` and the clean feature Git root as `source_repository_path` (`/home/ws` or `/home/ws/src/<feature-repository>`). Follow the returned job ID with `simulation_status` until the result is available. For the original fence, use this `test_argv`.
 
 ```json
 ["python3", "-m", "atlas_bringup.simulate_scenario", "/home/ws/src/my_feature/athena/aaa/my_scenario/manifest.json", "--fence-profile", "original"]

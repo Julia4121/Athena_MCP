@@ -13,6 +13,7 @@ import uuid
 from contextlib import nullcontext
 from pathlib import Path
 
+import defaults
 from simulation.config import PLUGIN_ROOT
 from workspace import (
     CACHE,
@@ -31,10 +32,9 @@ from workspace import (
     workspace_lock,
 )
 
-IDLE_SECONDS = 300
 # How long a replay that needs new Git mounts waits for running commands before it gives up.
 MOUNT_WAIT_SECONDS = 30
-IMAGE = "drone-development-jazzy:latest"
+IMAGE = defaults.DEVELOPMENT_IMAGE
 CONTAINER_PLUGIN = "/opt/athena_ros2_plugin"
 X11_SOCKETS = Path("/tmp/.X11-unix")
 CONTAINER_XAUTHORITY = "/run/athena-xauthority"
@@ -87,9 +87,9 @@ def _worktree_mounts(workspace: Path, checkout: Path) -> set[tuple[Path, Path]]:
 
 class DevelopmentContainer:
     def __init__(self, *, platform: Path | None = None, workspace: Path | None = None,
-                 idle_seconds: float = IDLE_SECONDS) -> None:
-        self.platform = (platform or platform_root()).resolve()
+                 idle_seconds: float = defaults.DEVELOPMENT_IDLE_SECONDS) -> None:
         self.workspace = (workspace or resolve_workspace()).resolve()
+        self.platform = (platform or platform_root(self.workspace)).resolve()
         self.name = f"athena-dev-{uuid.uuid4().hex[:12]}"
         self.idle_seconds = idle_seconds
         self._lock = threading.Condition()
@@ -101,6 +101,7 @@ class DevelopmentContainer:
         self._mounted_git_dirs: set[tuple[Path, Path]] = set()
         self._closed = False
         self._px4_cache: Path | bool | None = None
+        self._image_id = ""
         self._x11_auth: tempfile.TemporaryDirectory | None = None
 
     def _display_options(self) -> list[str]:
@@ -159,14 +160,17 @@ class DevelopmentContainer:
         if self._process is not None:
             self._stop()
         if not (self.platform / "containers/development/dev_shell.sh").is_file():
-            raise ValueError(f"Set ATHENA_PLATFORM_ROOT to the drone_platform checkout. Checked {self.platform}.")
+            raise ValueError(
+                "Set paths.platform_root in athena.toml or ATHENA_PLATFORM_ROOT to the drone_platform checkout. "
+                f"Checked {self.platform}."
+            )
         self.workspace.mkdir(parents=True, exist_ok=True)
         command = [
             "docker", "run", "--rm", "--interactive", "--init", "--pull=never",
             "--name", self.name, "--label", "io.athena.role=development",
             "--network", "bridge", "--ipc", "private",
             "--env", "ROS_DOMAIN_ID=145", "--env", "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST",
-            "--env", "TZ=" + os.environ.get("TZ", "Europe/Zurich"),
+            "--env", "TZ=" + os.environ.get("TZ", defaults.DEVELOPMENT_TIMEZONE),
             "--volume", f"{self.platform}:/opt/drone_platform:ro",
             "--volume", f"{self.workspace}:{CONTAINER_WORKSPACE}:rw",
             "--volume", f"{PLUGIN_ROOT}:{CONTAINER_PLUGIN}:ro",
@@ -190,7 +194,7 @@ class DevelopmentContainer:
         try:
             command.extend(self._display_options())
             self._process = subprocess.Popen(
-                [*command, IMAGE, "sh", "-c", "exec cat >/dev/null"],
+                [*command, self._image_id or IMAGE, "sh", "-c", "exec cat >/dev/null"],
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             )
             deadline = time.monotonic() + 20
@@ -306,7 +310,9 @@ class DevelopmentContainer:
                     or (tool == "run_simulation_test" and result.get("px4_msgs_ready") is True)
                 ):
                     if clean_replay:
-                        self._quietly(save_replay_px4_msgs, cache, result["artifacts"]["workspace_install"])
+                        install = (result.get("dependency_cache") or {}).get("install")
+                        install = install or result["artifacts"]["workspace_install"]
+                        self._quietly(save_replay_px4_msgs, cache, install)
                     else:
                         self._quietly(save_px4_msgs, cache)
                 return result
@@ -325,11 +331,17 @@ class DevelopmentContainer:
     def _px4_msgs_cache(self) -> Path | None:
         if self._px4_cache is None:
             try:
-                image = subprocess.run(
-                    ["docker", "image", "inspect", "--format", "{{.Id}}", IMAGE],
-                    capture_output=True, text=True, timeout=10, check=True,
-                ).stdout.strip()
-                self._px4_cache = px4_msgs_cache(self.platform, image) if image else False
+                # The cache key must name the image actually running this build.
+                # A container started earlier for a diagnostic command may predate the inspected tag.
+                if not self._image_id:
+                    command = (
+                        ["docker", "container", "inspect", "--format", "{{.Image}}", self.name] if self._running()
+                        else ["docker", "image", "inspect", "--format", "{{.Id}}", IMAGE]
+                    )
+                    self._image_id = subprocess.run(
+                        command, capture_output=True, text=True, timeout=10, check=True,
+                    ).stdout.strip()
+                self._px4_cache = px4_msgs_cache(self.platform, self._image_id) if self._image_id else False
             except (OSError, subprocess.SubprocessError, ValueError):
                 self._px4_cache = False
         return self._px4_cache or None
@@ -342,11 +354,16 @@ class DevelopmentContainer:
             pass
 
     def _call_worker(self, tool: str, arguments: dict) -> dict:
+        simulation_environment = [
+            "--env", f"ATHENA_SIMULATION_IMAGE_ID={self._image_id}",
+            "--env", "ATHENA_PLATFORM_ROOT=/opt/drone_platform",
+        ] if tool == "run_simulation_test" else []
         result = subprocess.run([
             "docker", "exec", "--interactive", "--user", f"{os.getuid()}:{os.getgid()}",
             "--workdir", CONTAINER_PLUGIN,
             "--env", f"UV_PROJECT_ENVIRONMENT={CONTAINER_WORKSPACE / CACHE}/venv",
             "--env", f"UV_CACHE_DIR={CONTAINER_WORKSPACE / CACHE}/uv",
+            *simulation_environment,
             self.name, "uv", "run", "--project", CONTAINER_PLUGIN, "--locked", "python",
             f"{CONTAINER_PLUGIN}/server.py", "--worker", tool,
         ], input=json.dumps(arguments), capture_output=True, text=True, check=False)
