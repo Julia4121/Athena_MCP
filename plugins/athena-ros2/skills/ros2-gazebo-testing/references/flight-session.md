@@ -1,6 +1,6 @@
 # FlightSession reference
 
-These examples use `atlas_bringup.flight.FlightSession` with the Gazebo-only `Open` policy. AAA scenario code gets `context.flight` with the AAA policy in both the replay and physical flight. [AAA safeguards by stage](../../../docs/flight-workflow.md#gazebo-only-and-aaa-safety-comparison) · [FlightSession API](../../../ros_packages/atlas_bringup/atlas_bringup/flight.py)
+These examples use `atlas_bringup.flight.FlightSession` with the Gazebo-only `Open` policy. AAA scenario code gets `context.flight` with the AAA policy in both the replay and physical flight. [AAA safeguards](../../ros2-aaa-testing/references/validation.md#flight-safeguards) · [FlightSession API](../../../ros_packages/atlas_bringup/atlas_bringup/flight.py)
 
 ## Test-owned flight control
 
@@ -30,14 +30,16 @@ For planned simulated Offboard loss, enter test-owned Offboard with `set_mode("o
 
 ## Application-owned flight (feature phases)
 
-The app publishes directly to PX4's `/fmu/in/*` topics. Athena starts `application_launch` under the feature supervisor. The guard observes commands as they reach PX4. On a refusal, Atlas fails the phase, stops the app through the supervisor, and takes control as appropriate. After the first session heartbeat, 1 s of silence triggers application shutdown. Both AAA stages also watch for arming while Atlas is detached. For Gazebo-only test commands, use `sim_bringup.test_support`, whose source component 190 is treated as test traffic under `Open`.
+The app publishes directly to PX4's `/fmu/in/*` topics. Publish `VehicleCommand` messages on `/fmu/in/vehicle_command`. During AAA, Atlas reserves joystick and ground-station heartbeat inputs and rejects application-owned estimator publishers and PX4 command service clients. Preflight scans committed application code and runtime dependencies for Athena test-only and MAVLink references. For Gazebo-only test commands, use `sim_bringup.test_support`, whose source component 190 is treated as test traffic under `Open`.
+
+Athena starts `application_launch` under the feature supervisor. The guard observes commands as they reach PX4. On a refusal, Atlas fails the phase, stops the app through the supervisor, and takes control as appropriate. After the first session heartbeat, 1 s of silence triggers application shutdown. Both AAA stages also watch for arming while Atlas is detached.
 
 Hand the flight to the app with `feature_phase()`:
 
 - **Application-owned arming with `Open`.** Call `flight.feature_phase(timeout_seconds=...)` on the ground after `wait_ready()`.
 - **Pilot-triggered Offboard.** Take off and hover in Position, then call `feature_phase()`. Atlas selects Offboard once it has received at least 18 accepted `OffboardControlMode` samples spanning 1.5 s with a fresh last sample. Atlas keeps neutral sticks during application control.
 
-List each application-selected mode in `allowed_modes`, including implicit changes such as `NAV_LAND` selecting `land`. Atlas's own Offboard switch needs no entry. Outside a feature phase, the guard allows native Land and Precision Land as safety actions and interrupts Atlas's step. Stream setpoints only in the feature phase and stop them within 0.5 s of hand-back. The Offboard heartbeat alone can stream before hand-off. See the [guard rules](../../../docs/flight-workflow.md#what-atlas-checks-during-a-hand-off) for command restrictions, grace timing, and AAA limits.
+List each application-selected mode in `allowed_modes`, including implicit changes such as `NAV_LAND` selecting `land`. Atlas's own Offboard switch needs no entry. Outside a feature phase, the guard allows native Land and Precision Land as safety actions and interrupts Atlas's step. Stream setpoints only in the feature phase and stop them within 0.5 s of hand-back. The Offboard heartbeat alone can stream before hand-off. [Feature guard implementation](../../../ros_packages/atlas_bringup/atlas_bringup/feature_guard.py)
 
 The phase ends when `until(position, status)` is true, after `duration_seconds` of PX4 time, when the app publishes `done` or `land_request` as a `std_msgs/String` on `/atlas/feature/request` (optional and test-only; without Atlas nobody listens, so the app works the same), or when the app lands and PX4 disarms. Atlas then returns to `return_mode` (Position by default) or lands. The result's `ended_by` says which; it also reports `offboard_entry_seconds`, `offboard_entry_timestamp_us`, `return_seconds`, `allowed_messages`, `refused_messages`, per-topic message counts and `feature_stopped`. `on_sample(position, status)` gets each position sample. The phase raises on a PX4 failsafe, an early disarm in the air, or an app that neither primes Offboard nor sends a flight command within `start_timeout_seconds` (15 s). `offboard_handover(until, ...)` remains as a shorthand.
 

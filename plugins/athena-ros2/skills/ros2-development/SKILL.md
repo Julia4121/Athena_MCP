@@ -5,21 +5,19 @@ description: Develop or review ROS 2 nodes, packages, interfaces, launches, conf
 
 # ROS 2 development
 
-Carry forward the task's `evaluation_id`. Mark `phase_started` for `ros_coding` before the first implementation action and `phase_finished` after coding and package validation, using the same interval ID. Give each repair a new coding interval. If starting directly with development, begin an evaluation and mark planning skipped. For coding-only tasks, mark simulation and AAA skipped, then close the evaluation with the observed outcome.
-
-Pass the host folder Codex launched in as `project_dir` to Athena tools. The workspace mounts at `/home/ws`.
+Continue the [workflow evaluation](../athena-planning/references/workflow.md#record-the-evaluation). Start `ros_coding` before implementation and finish it after package validation. Give each repair a new interval. If starting here, begin an evaluation and mark planning skipped. For coding-only tasks, mark simulation and AAA skipped and close the evaluation.
 
 Inspect relevant source, metadata, launches, and ROS setup. Preserve agreed interfaces and package conventions. Check timestamps, frames, units, and QoS at changed connections. Keep `package.xml`, build files, and install rules aligned. [ROS 2 design guidance](references/henki-best-practices.md)
 
-For a new feature package, use `uv run --directory "<plugin>" --locked python -m athena_ros2.repositories feature --workspace "<host-workspace>" --package <ros_package_name>`. Omit `--workspace` to use `ATHENA_WORKSPACE`. The helper follows the workspace's Git layout. For a mixed layout, agree with the user on the package's repository. A new private repository needs `GITHUB_TOKEN` for the selected GitHub login. Set `github_owner` in the workspace's `athena.toml`. The `ATHENA_GITHUB_OWNER` environment variable and the `--owner` flag take precedence, with the flag checked first.
+For a new feature package, run `uv run --directory "<plugin>" --locked python -m athena_ros2.repositories feature --workspace "<host-workspace>" --package <ros_package_name>`. Omit `--workspace` to use `ATHENA_WORKSPACE`. In a mixed workspace, agree on the package repository with the user. Creating a private repository requires `GITHUB_TOKEN` for the selected account. `--owner` takes precedence over `ATHENA_GITHUB_OWNER`, which overrides `github_owner` in the workspace's `athena.toml`.
 
 ## Implement the flight scenario
 
-Use the [agreed plan](../athena-planning/SKILL.md). Keep pilot actions, checkpoints, and assertions with the feature source. For AAA, use one installed application launch for Gazebo and the Pi. Select variants and environment settings through launch arguments or ROS parameters.
+Implement the agreed plan. Keep pilot actions, checkpoints, and assertions with the feature source. For AAA, use one installed application launch for Gazebo and the Pi. Select variants and environment settings through launch arguments or ROS parameters.
 
-- **Keep the application independent.** Publish commands directly to `/fmu/in/vehicle_command` and other inputs to their PX4 ROS topics. Atlas observes those inputs during testing. Keep Athena helpers in tests and scenario code, with package test dependencies declared as `test_depend`. The optional `/atlas/feature/request` topic can signal hand-back. AAA preflight checks committed application files and runtime dependencies for Athena-only or MAVLink references. The AAA graph check flags clients of PX4's `/fmu/vehicle_command` service. [Application hand-off rules](../../docs/flight-workflow.md#hand-flight-control-to-the-application)
-- **Make control ownership explicit.** For pilot-triggered Offboard, prime with `OffboardControlMode` alone. Publish trajectory setpoints when fresh PX4 status confirms Offboard, then stop when PX4 leaves it. Keep setpoints within the application-owned feature phase during tests. For an AAA phase, declare the application's selected modes and return of control. Set a smaller region when needed. Script Atlas's pilot actions and verify the PX4 mode changes. [PX4/DDS guidance](../ros2-gazebo-testing/references/px4-dds.md) · [Offboard example](../ros2-gazebo-testing/assets/offboard-heartbeat/README.md)
-- **Use the scenario for both AAA stages.** Put the manifest under `athena/aaa/<scenario_id>/`. Use portable maneuvers or a Python scenario with shared assertions. A Python scenario using the verified launch origin and saved fence sets `"monitor_flight_health": true`. [Atlas scenario files](../ros2-aaa-testing/SKILL.md#atlas-scenario-files)
+- **Keep the application independent.** Publish directly to PX4 ROS input topics, including `/fmu/in/vehicle_command`. Keep Athena helpers in tests and scenarios, with package test dependencies declared as `test_depend`. [Application hand-off rules](../ros2-gazebo-testing/references/flight-session.md#application-owned-flight-feature-phases)
+- **Make control ownership explicit.** For pilot-triggered Offboard, prime with `OffboardControlMode` alone. Begin setpoints when fresh PX4 status confirms Offboard and stop when PX4 leaves it. During tests, confine setpoints to the application-owned phase and verify the scripted pilot actions and PX4 mode changes. [PX4/DDS guidance](../ros2-gazebo-testing/references/px4-dds.md) · [Offboard example](../ros2-gazebo-testing/assets/offboard-heartbeat/README.md)
+- **Share the AAA scenario.** Use the same Atlas pilot actions and assertions in the replay and physical test. [Atlas scenario files](../ros2-aaa-testing/SKILL.md#atlas-scenario-files)
 
 ## Validate changes
 
@@ -31,7 +29,4 @@ After final changes, run relevant tests and confirm they executed. Use the proje
 
 ## Hand off to testing
 
-Add code and assertion references to the acceptance checklist. Pass the selected variant, installed launch and arguments, test command or scenario path, and agreed simulation inputs to [Gazebo testing](../ros2-gazebo-testing/SKILL.md#steps) when simulation is in scope. If a planned stage is unavailable, record the blocker and finish the available package checks.
-
-- **Gazebo only.** Validate the delivered code with the selected test and SDFs. A passing simulation closes the flight criteria.
-- **Physical AAA.** Commit and publish the scenario and feature together on the feature repository's main branch before its Dev-drone replay. Pass `aaa_scenario_id`, the clean Git root as `source_repository_path`, and the planned fence profile alongside the shared launch. Continue to [AAA deployment and testing](../ros2-aaa-testing/SKILL.md#order-of-work) only after the matching replay passes. Rerun when changes invalidate that evidence. [Track and resume](../ros2-aaa-testing/SKILL.md#track-and-resume)
+Add code and assertion references to the checklist. When simulation is in scope, hand off the variant, installed launch and arguments, test command or scenario path, and agreed inputs to Gazebo testing. For physical AAA, publish the feature and scenario before replay and require a matching pass before deployment. If a planned stage is unavailable, record the blocker and finish available package checks. [Gazebo run selection](../ros2-gazebo-testing/SKILL.md#choose-the-run) · [AAA replay procedure](../ros2-aaa-testing/references/validation.md#replay)

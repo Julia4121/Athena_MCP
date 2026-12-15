@@ -7,25 +7,23 @@ description: Plan an Athena ROS 2 task with the user and agree on measurable che
 
 ## Record the evaluation
 
-At the beginning of a task, call `log_workflow_event(event="begin")` with the workspace's `project_dir` and keep the returned `evaluation_id` for the handoffs. Mark `phase_started` for `planning` before inspecting inputs and `phase_finished` after agreement. Bracket each blocking choice or approval with `wait_started` just before showing it and `wait_finished` as soon as it is answered. Use a distinct interval ID for every phase and prompt, and reuse that ID on the paired event. Set the finish outcome to match the result. Close the evaluation with `event="finish"` when the task ends. If the tool reports a recording error, carry on with the work and report the missing measurement.
+Begin the [workflow evaluation](references/workflow.md#record-the-evaluation). Start the `planning` phase before inspecting inputs, record blocking choices as waits, and finish the phase after agreement.
 
-Use Codex Plan mode for blocking question cards. If invoked outside it, ask the user to switch and wait. Keep planning read-only. Inspect relevant packages and launches, then agree on scope before inspecting environment-specific settings. Use focused ROS checks when sufficient. Ask whether to include Gazebo or physical AAA if the scope is unclear.
+Keep planning read-only. Use Codex Plan mode for blocking question cards and wait for the user to switch if needed. Inspect relevant packages and launches with focused ROS checks. Resolve whether Gazebo or physical AAA is in scope before inspecting environment settings.
 
 ## Confirm feature behavior
 
-After inspecting the relevant packages, ask focused Plan mode questions about material behavior the user has yet to specify or delegate. Ask about the feature even when validation scope and simulator inputs are already settled. Offer recommended choices with the practical effect of each, and group closely related decisions into a short round. Carry forward answers the user already gave.
+Ask about material behavior the user has yet to specify or delegate. Group related choices and explain the practical effect of each recommendation.
 
-- **Parameters.** For new or changed parameters that affect observable behavior, propose concrete defaults with units and ask the user to confirm or change them. Agree on what each value means and any limits that affect the planned flight. If the scenario needs specific parameter values, state which package defaults it will override.
-- **Normal flight.** For an application-owned maneuver, confirm the start trigger and prerequisites, path reference, heading behavior, what counts as completion, and what the aircraft does after completion. Ask about the choices that matter for the requested maneuver.
-- **Interruption and re-entry.** For Offboard features, confirm when the application stops commanding motion on pilot exit and what conditions allow it to take over again. Offer applicable choices such as restarting, resuming, or waiting for a reset. Clarify what happens to progress and whether re-entry uses the current pose or the original reference. Ask about unexpected Offboard loss separately when it changes recovery or restart behavior.
+- **Parameters.** Agree on observable behavior, concrete defaults with units, flight limits, and scenario overrides.
+- **Normal flight.** For an application-owned maneuver, agree on the trigger, prerequisites, path reference, heading, completion, and what happens next.
+- **Interruption and re-entry.** For Offboard, agree on when commands stop on pilot exit and how control resumes, including progress and pose reference. Ask about unexpected loss separately when recovery or restart differs.
 
 ## Agree on the scenario and validation
 
-Use one acceptance checklist in the task notes or existing scenario plan. Give each check a stable ID, threshold, validation stage, and expected evidence. For each feature behavior, specify the normal application entry point, triggering input, and observable result.
+Keep one acceptance checklist in the task notes or scenario plan with stable IDs, thresholds, validation stages, and expected evidence. Record the application entry point, trigger, observable result, and agreed parameters. For agreed interruption or re-entry, test a mid-run exit, hand-back, and the expected re-entry. Add a separate unexpected-loss recovery check when in scope.
 
-When interruption or re-entry is part of the feature, include a check at an agreed validation stage that exits mid-run, verifies hand-back, and observes the agreed re-entry behavior. Add a separate recovery check when an unexpected loss is in the agreed scenario.
-
-For a flight, record the ordered takeoff, moves, holds, mode hand-offs, and landing with frames, units, and realistic step budgets. Native takeoff returns once PX4's climb has stopped within 0.15 m of the target, and a following Position switch holds that height. Give height checks after takeoff at least that ±0.15 m. Do not plan a Position-mode `goto` to correct a smaller gap: Atlas leaves height errors under about 0.2 m to PX4's height hold there, so a tighter `height_tolerance_m` waits until its timeout. An ordinary flight ends with PX4-confirmed touchdown and disarm after takeoff. For a planned failsafe, agree on the trigger, expected PX4 response, observation window, and recovery. An AAA plan and its replay both include supervised recovery through touchdown and disarm.
+Record ordered flight steps with frames, units, and realistic budgets. Allow at least ±0.15 m for height checks after native takeoff. In Position, Atlas leaves height errors under about 0.2 m to PX4's hold, so a `goto` with a tighter tolerance can time out. End an ordinary flight with PX4-confirmed touchdown and disarm. For a planned failsafe, agree on the trigger, expected response, observation window, and recovery. In AAA and its replay, plan supervised recovery through touchdown and disarm. [FlightSession behavior](../ros2-gazebo-testing/references/flight-session.md#test-owned-flight-control)
 
 ### Gazebo
 
@@ -39,20 +37,18 @@ Use blocking cards for SDF choices the user has neither supplied nor delegated, 
 - **World.** Offer up to two suitable presets plus **Configure my environment**. Describe fixtures, counts, and placement. Label an empty room explicitly.
 - **Viewing.** Honor the supplied preference. Otherwise offer **Watch in Gazebo** for every run and retry, or **Run headless**, in the same card set when applicable.
 
-Verify presets against the SDFs, including referenced models and bridge inputs. Preview generated presets read-only. For configured inputs, create a request link for each selected configurator. When the user says **done**, resolve the corresponding exports and use the validated SDF paths in the plan. Plan any needed world changes in a workspace copy. [Gazebo input workflow](../ros2-gazebo-testing/references/sdf-inputs.md) · [Configurator handoff](../ros2-gazebo-testing/references/sdf-inputs.md#let-the-user-configure-an-input)
+Verify preset SDFs, included models, and bridge inputs. Preview generated presets read-only and plan world changes in a workspace copy. For configured inputs, follow the request-link and export workflow and record the validated SDF paths. [Gazebo input workflow](../ros2-gazebo-testing/references/sdf-inputs.md)
 
 For Gazebo-only runs that need position estimation, ask about localization if it is undecided. Offer GPS with NavSat, VIO with a suitable camera and IMU, or external vision with a separate pose feed. Agree on missing inputs and the PX4 fusion settings. For AAA replay, Athena supplies simulated Vicon through the pinned bridge and uses the AAA estimator.
 
 ### AeroAquaArena (AAA)
 
-Once physical flight is in scope, inspect the prototype, onboard setup, Vicon, and selected fence profile under `ATHENA_PLATFORM_ROOT` (default `~/drone_platform`). Use `docs/platform-reference.md`, `docs/vicon-room-geofence.md`, and the active `config/platforms/` entry. Check topics, frames, rates, calibration, and clearance over the whole route. Keep checks pending when required hardware or layout details are missing.
+Inspect the prototype, onboard setup, Vicon, and selected fence in the [platform checkout](references/workflow.md#workspace). Use its `docs/platform-reference.md`, `docs/vicon-room-geofence.md`, and active `config/platforms/` entry. Check topics, frames, rates, calibration, and route clearance. Keep checks pending while required hardware or layout details are missing.
 
-Plan Atlas as the pilot. For each application-owned phase, record the hand-off trigger, expected PX4 mode, application check, and return of control. Match the Dev-drone replay to the room, fixtures, fence profile, takeoff pose and heading, route, hand-offs, and shared criteria. Assign physical-only checks and operator actions to their stages, including ground confirmation, placement, dashboard approval, and SH arming. [Safeguards by stage](../../docs/flight-workflow.md#gazebo-only-and-aaa-safety-comparison)
+Plan Atlas as the pilot and record each application hand-off's trigger, expected mode, check, and return of control. Match the replay to the physical layout and plan. Assign physical-only checks and operator actions to the relevant stages. [Replay inputs](../ros2-aaa-testing/references/validation.md#replay) · [Physical procedure](../ros2-aaa-testing/SKILL.md#order-of-work)
 
 ## Agree on the plan
 
-Resolve material open behavior choices with the user before marking planning complete. Record the agreed parameter defaults and behavior, including choices the user delegated, in the plan and acceptance checklist where they affect the expected results.
+Resolve material choices, then summarize the checklist, pending prerequisites, selected variant, and stage order. Include the simulation SDFs, spawn pose, localization, PX4 settings, limits, and watch preference when in scope. For AAA, include the scenario ID, fence profile, shared launch, and any environment-specific arguments.
 
-Summarize the behavior and checklist, pending prerequisites, selected variant, and stage order. For simulation, include the drone and world SDF paths, spawn pose, localization and PX4 settings, limits, and watch preference. For AAA, include the scenario ID, fence profile, and shared launch or planned environment-specific arguments.
-
-Hand off the agreed checklist to [ROS 2 development](../ros2-development/SKILL.md) when execution is permitted. A [Gazebo-only test](../ros2-gazebo-testing/SKILL.md#choose-the-run) is the final flight validation for simulation-only work. For [physical AAA](../ros2-aaa-testing/SKILL.md#order-of-work), the matching replay must pass on the exact clean, published feature commit and scenario before deployment, grounded bench check, and supervised flight.
+Hand off the plan to [ROS 2 development](../ros2-development/SKILL.md) when execution is permitted. A passing [Gazebo-only test](../ros2-gazebo-testing/SKILL.md#choose-the-run) closes simulation-only flight validation. Physical AAA requires a [matching replay pass before deployment](../ros2-aaa-testing/SKILL.md#order-of-work).

@@ -1,0 +1,39 @@
+# AAA validation reference
+
+## Replay
+
+Commit the [Atlas scenario](../SKILL.md#atlas-scenario-files) and feature together on the feature repository's main branch and publish the exact revision to be flown. Use the same fixtures, limits, checkpoints, hand-offs, launch parameters, and acceptance criteria as physical AAA. Take the spawn position and heading from the selected fence's saved Home and express them in Gazebo ENU. The `original` profile uses `original_fence.plan` and faces Vicon +X. The `alternative` profile uses `vicon_room_fence.plan` and faces Vicon +Y.
+
+Pass the agreed world and spawn pose to `run_simulation_test`. Set `background=true`, `drone_model="dev_drone"`, `px4_parameters={"COM_RC_IN_MODE": 1}`, the shared `application_launch`, and `aaa_scenario_id`. Pass the selected custom Dev SDF if configured. Set `source_repository_path` to the clean Git root in the container, either `/home/ws` or `/home/ws/src/<feature-repository>`. Follow the job to its terminal result with `simulation_status`. Use the scenario manifest path and selected fence profile in `test_argv`, as in this example for the original fence.
+
+```json
+["python3", "-m", "atlas_bringup.simulate_scenario", "/home/ws/src/my_feature/athena/aaa/my_scenario/manifest.json", "--fence-profile", "original"]
+```
+
+Athena starts simulated Vicon through the pinned bridge and uses the matching AAA estimator, battery, and Return settings. The replay verifies startup, publisher ownership, joystick selection, PX4 pre-arm health, an acknowledged application supervisor heartbeat, and fresh landed telemetry before Atlas arms in Position. Portable scenarios and Python scenarios with `"monitor_flight_health": true` load the saved polygon. [Replay runner](../../../ros_packages/atlas_bringup/atlas_bringup/simulate_scenario.py)
+
+A qualifying replay passes Atlas startup and scenario assertions, verifies airborne telemetry, touchdown and disarm, and records `flight_completion.recovery_attempted=false` and the clean install under `artifacts.workspace_install`. Keep `result.json`, `scenario_pass.json`, logs, and the bag. For an agreed PX4 response, use `test_kind="failsafe"` and record the response window and supervised recovery separately. Keep extra worlds, obstacles, or faults in separate runs. Rerun when the feature revision, scenario, launch, world or fixtures, fence, hashed Atlas flight code, bridge pin, or matched PX4 settings change.
+
+## Preflight
+
+Pass `repository_path`, `package_name`, `source_sha`, `platform_sha`, `simulation_result_path`, and the `world_sha256` from `sha256sum` of the agreed Gazebo world SDF to `preflight_onboard`. Supply the planned `scenario_id`, `pi_launch_file`, and `pi_launch_arguments`, or use their replay values. List agreed argument names whose Pi values differ in `environment_launch_arguments`. Save the returned `preflight_id` and use the same inputs for deployment. The Pi needs SSH access to the published repositories.
+
+If preflight reports `hotspot_switch_required`, verify the laptop has the `DronePiNet` profile on a separate adapter and the Pi has the `aaa-deploy-network` helper from `deploy.py platform`. Use a band and channel the Pi can see. Athena uses timed NetworkManager checkpoints and verifies connectivity and live disarm before confirming the switch. An unconfirmed switch rolls back. If installation fails, the active route stays available for recovery.
+
+## Bench supervision
+
+Prefer `expected_publishers` with topic-to-node mappings. Use `expected_topics` when node names are unavailable. The `observe_seconds` window starts after the arming watch sees disarmed PX4 status and the expected publishers appear. The supervisor stops the application and fails the check if PX4 arms or its status is absent for more than 5 s. Verify the launch stopped and PX4 is disarmed.
+
+## Flight safeguards
+
+The replay and physical flight use the AAA flight policy, feature guard, and application supervisor. The supervisor watches for arming while Atlas is detached and stops the application after 1 s of heartbeat silence while attached. The physical runner also monitors Vicon, PX4 fusion and telemetry, joystick selection, publishers, speed, and deadlines. The physical launcher configures SH arming authorization, the saved room geofence, and RC and Offboard-loss settings. [Flight session](../../../ros_packages/atlas_bringup/atlas_bringup/flight.py) · [Physical watchdog](../../../ros_packages/atlas_bringup/atlas_bringup/scenario_runner.py)
+
+## Job tracking
+
+Call `aaa_status(job_id=..., project_dir=..., wait_seconds=20)` and pass the returned `revision` as `after_revision` on the next wait. Keep the same job ID after a polling timeout. Relay `operator_action` prompts and identify the stage waiting. A `worker_interrupted` result leaves aircraft state unconfirmed. For work spanning turns, save the workspace, scenario, feature revision, replay result path, job ID, and next prerequisite. Job records are in `agent/athena/aaa/jobs/<date>_<time>_<kind>_<scenario>_<id prefix>/status.json`. Use `agent/athena/INDEX.md` to find related jobs and runs.
+
+## Completion evidence
+
+Require the qualifying replay, verified Pi revision, measured feature evidence from the physical run, and an Atlas result of `passed` with airborne telemetry, confirmed touchdown and disarm, and a finalized bag with core PX4 samples. For a planned failsafe, record the PX4 response and supervised recovery separately.
+
+Report the feature and platform SHAs, simulation result path, Pi deployment log, AAA run directory and bag, and the criteria covered only in simulation. Once the checklist is closed, [finalize the runs](../../athena-planning/references/workflow.md#finalize-runs).
