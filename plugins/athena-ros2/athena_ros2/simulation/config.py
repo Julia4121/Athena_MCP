@@ -1,12 +1,8 @@
 """Bundled models and their calibration data for the simulation tools."""
 
-from pathlib import Path
+from athena_ros2.paths import PLUGIN_ROOT
 
-PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 MODEL_ROOT = PLUGIN_ROOT / "models"
-# Starts a feature's launch and kills it when Atlas takes over. Gazebo runs it
-# from sim_bringup; the AAA workflow copies it into the Pi's test-run folder.
-FEATURE_SUPERVISOR = PLUGIN_ROOT / "scaffold/sim_bringup/sim_bringup/feature_supervisor.py"
 ENVIRONMENT_MODELS = MODEL_ROOT / "environments"
 
 DEV_DRONE_SDF = MODEL_ROOT / "dev_drone" / "model.sdf"

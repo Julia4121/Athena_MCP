@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from runs import (
+from athena_ros2.runs import (
     ATHENA,
     JOB_WORKER_LOCK,
     READABLE,
@@ -17,7 +17,7 @@ from runs import (
     simulation_passed,
     update_index,
 )
-from workspace import ignore_athena_runtime
+from athena_ros2.workspace import ignore_athena_runtime
 
 PHASE_MESSAGES = {
     "queued": "Queued for the simulation worker",

@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from scaffold.atlas_bringup.atlas_bringup import feature_guard, px4_topics
-from scaffold.sim_bringup.sim_bringup import topics as sim_topics
-from scaffold.sim_bringup.sim_bringup.feature_supervisor import (
+from ros_packages.atlas_bringup.atlas_bringup import feature_guard, px4_topics
+from ros_packages.sim_bringup.sim_bringup import topics as sim_topics
+from ros_packages.sim_bringup.sim_bringup.feature_supervisor import (
     ARM_WATCH_ALWAYS,
     ARM_WATCH_FLAGS,
     ARM_WATCH_WITHOUT_ATLAS,

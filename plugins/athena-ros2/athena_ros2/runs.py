@@ -21,9 +21,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from evaluation_log import ROOT as EVALUATION_ROOT
-from evaluation_log import EvaluationLog
-from workspace import workspace_lock
+from athena_ros2.evaluation_log import ROOT as EVALUATION_ROOT
+from athena_ros2.evaluation_log import EvaluationLog
+from athena_ros2.workspace import workspace_lock
 
 ATHENA = Path("agent/athena")
 INDEX_NAME = "INDEX.md"

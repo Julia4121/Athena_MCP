@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-import bench_probe
+from athena_ros2.aaa import bench_probe
 
 
 @pytest.mark.parametrize("start_watch", [False, True])

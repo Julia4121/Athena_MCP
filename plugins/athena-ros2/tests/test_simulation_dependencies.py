@@ -3,8 +3,8 @@
 import subprocess
 from pathlib import Path
 
-from simulation import dependencies
-from workspace import PX4_MSGS_SOURCE, Pin
+from athena_ros2.simulation import dependencies
+from athena_ros2.workspace import PX4_MSGS_SOURCE, Pin
 
 
 def test_underlay_reuses_only_complete_builds_with_matching_inputs(monkeypatch, tmp_path):

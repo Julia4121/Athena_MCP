@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-import aaa_workflow
-from evaluation_log import EvaluationLog
-from runs import finalize
-from simulation import runner
+from athena_ros2.aaa import workflow as aaa_workflow
+from athena_ros2.evaluation_log import EvaluationLog
+from athena_ros2.runs import finalize
+from athena_ros2.simulation import runner
 
 
 def _rows(log: EvaluationLog) -> list[dict]:

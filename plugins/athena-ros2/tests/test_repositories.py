@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from repositories import main, prepare_feature, repository_layout
+from athena_ros2.repositories import main, prepare_feature, repository_layout
 
 
 def _repo(path: Path, *packages: str) -> None:
@@ -57,8 +57,8 @@ class RepositoryPlacementTests(unittest.TestCase):
     def test_creates_named_repo_in_separate_repository_workspace(self) -> None:
         for name in ("drone_bringup", "px4_ros_bridge", "offboard_trajectory"):
             _repo(self.workspace / "src" / name, name)
-        with patch("repositories._token_for_owner", return_value="test-token"), patch(
-            "repositories._create_private_repository", return_value="git@github.com:Julia4121/new_sensor.git"
+        with patch("athena_ros2.repositories._token_for_owner", return_value="test-token"), patch(
+            "athena_ros2.repositories._create_private_repository", return_value="git@github.com:Julia4121/new_sensor.git"
         ) as create:
             result = prepare_feature(self.workspace, "new_sensor", "Julia4121")
         create.assert_called_once_with("new_sensor", "test-token")
@@ -70,10 +70,10 @@ class RepositoryPlacementTests(unittest.TestCase):
         for name in ("camera", "controller"):
             _repo(self.workspace / "src" / name, name)
         config = self.workspace / "athena.toml"
-        with patch.dict(os.environ), patch("defaults.GITHUB_OWNER", "plugin-owner"):
+        with patch.dict(os.environ), patch("athena_ros2.defaults.GITHUB_OWNER", "plugin-owner"):
             os.environ.pop("ATHENA_GITHUB_OWNER", None)
-            with patch("repositories._token_for_owner", return_value="test-token") as token, patch(
-                "repositories._create_private_repository", return_value="git@github.com:Example/new_sensor.git"
+            with patch("athena_ros2.repositories._token_for_owner", return_value="test-token") as token, patch(
+                "athena_ros2.repositories._create_private_repository", return_value="git@github.com:Example/new_sensor.git"
             ):
                 prepare_feature(self.workspace, "default_owner")
                 token.assert_called_with("plugin-owner")
@@ -102,7 +102,7 @@ class RepositoryPlacementTests(unittest.TestCase):
         for name in ("camera", "controller"):
             _repo(self.workspace / "src" / name, name)
         config = self.workspace / "athena.toml"
-        with patch.dict(os.environ), patch("repositories._token_for_owner") as token:
+        with patch.dict(os.environ), patch("athena_ros2.repositories._token_for_owner") as token:
             os.environ.pop("ATHENA_GITHUB_OWNER", None)
             for contents in ('github_owner = "incomplete', "github_owner = 42", 'github_owne = "someone"'):
                 with self.subTest(contents=contents):
@@ -112,9 +112,9 @@ class RepositoryPlacementTests(unittest.TestCase):
             token.assert_not_called()
 
     def test_cli_defaults_to_workspace_environment(self) -> None:
-        args = ["repositories.py", "feature", "--package", "new_sensor"]
+        args = ["repositories", "feature", "--package", "new_sensor"]
         with patch.dict(os.environ, {"ATHENA_WORKSPACE": str(self.workspace)}), patch("sys.argv", args), patch(
-            "repositories.prepare_feature", return_value={}
+            "athena_ros2.repositories.prepare_feature", return_value={}
         ) as prepare:
             main()
         prepare.assert_called_once_with(self.workspace, "new_sensor", None)

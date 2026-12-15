@@ -6,7 +6,7 @@ import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from simulation import config
+from athena_ros2.simulation import config
 
 
 def gazebo_model_paths(environment: dict[str, str], workspace: Path | None = None, *roots: Path) -> None:

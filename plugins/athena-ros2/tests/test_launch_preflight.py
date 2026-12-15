@@ -10,8 +10,11 @@ from unittest.mock import patch
 
 import pytest
 
-from simulation import runner
-from simulation.runner import ApplicationLaunch, _validate_application_launch
+from athena_ros2.simulation import runner
+from athena_ros2.simulation.runner import (
+    ApplicationLaunch,
+    _validate_application_launch,
+)
 
 
 class LaunchPreflightTests(unittest.TestCase):
@@ -22,8 +25,8 @@ class LaunchPreflightTests(unittest.TestCase):
             launch = prefix / "share/demo/launch/demo.launch.py"
             launch.parent.mkdir(parents=True)
             launch.write_text("# example\n", encoding="utf-8")
-            with patch(
-                "simulation.runner.subprocess.run",
+            with patch.object(
+                runner.subprocess, "run",
                 return_value=subprocess.CompletedProcess([], 0, stdout=str(prefix), stderr=""),
             ) as command:
                 _validate_application_launch(
@@ -35,8 +38,8 @@ class LaunchPreflightTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
             prefix = workspace / "install/demo"
-            with patch(
-                "simulation.runner.subprocess.run",
+            with patch.object(
+                runner.subprocess, "run",
                 return_value=subprocess.CompletedProcess([], 0, stdout=str(prefix), stderr=""),
             ):
                 with self.assertRaisesRegex(ValueError, "not installed"):
@@ -54,8 +57,8 @@ class LaunchPreflightTests(unittest.TestCase):
             launch = underlay / "share/demo/launch/demo.launch.py"
             launch.parent.mkdir(parents=True)
             launch.write_text("# example\n", encoding="utf-8")
-            with patch(
-                "simulation.runner.subprocess.run",
+            with patch.object(
+                runner.subprocess, "run",
                 return_value=subprocess.CompletedProcess([], 0, stdout=str(underlay), stderr=""),
             ):
                 with self.assertRaisesRegex(ValueError, "this workspace"):
@@ -71,8 +74,8 @@ class LaunchPreflightTests(unittest.TestCase):
             launch = prefix / "share/demo/launch/demo.launch.py"
             launch.parent.mkdir(parents=True)
             launch.touch()
-            with patch(
-                "simulation.runner.subprocess.run",
+            with patch.object(
+                runner.subprocess, "run",
                 return_value=subprocess.CompletedProcess([], 0, stdout=str(prefix), stderr=""),
             ), self.assertRaisesRegex(ValueError, "did not resolve to this run's fresh install"):
                 _validate_application_launch(ApplicationLaunch(package="demo", file="demo.launch.py"), workspace, {},

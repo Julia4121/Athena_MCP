@@ -8,8 +8,9 @@ import anyio
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-import server
-from simulation.jobs import publish_status
+from athena_ros2 import server
+from athena_ros2.paths import ATLAS_BRINGUP, SIM_BRINGUP
+from athena_ros2.simulation.jobs import publish_status
 
 
 def _register(monkeypatch, calls):
@@ -63,9 +64,9 @@ def test_dev_exec_can_import_bundled_sim_bringup(monkeypatch):
     monkeypatch.setenv("PYTHONPATH", "/home/ws/extra")
     environment = server.dev_exec_environment()
     assert environment["PYTHONPATH"].split(server.os.pathsep) == [
-        "/home/ws/extra", str(server.BUNDLED_SCAFFOLD), str(server.BUNDLED_SCAFFOLD.parent / "atlas_bringup"),
+        "/home/ws/extra", str(SIM_BRINGUP), str(ATLAS_BRINGUP),
     ]
-    assert (server.BUNDLED_SCAFFOLD / "sim_bringup" / "checks.py").is_file()
+    assert (SIM_BRINGUP / "sim_bringup" / "checks.py").is_file()
 
 
 def test_simulation_tools_use_the_simulation_server_and_icon():

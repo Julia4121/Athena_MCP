@@ -23,31 +23,31 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, validate_call
 from pydantic_core import to_jsonable_python
 
-import defaults
-from aaa_workflow import current_preparation, hardware_lease
-from atlas_stage import atlas_build_args
-from development_container import DevelopmentContainer
-from evaluation_log import PHASES, EvaluationLog, measured
-from processes import stop_group, tail
-from runs import finalize, simulation_passed
-from simulation.jobs import read_job as read_simulation_job
-from simulation.jobs import start_job as start_simulation_job
-from simulation.runner import (
-    BUNDLED_SCAFFOLD,
+from athena_ros2 import defaults
+from athena_ros2.aaa.workflow import current_preparation, hardware_lease
+from athena_ros2.atlas_stage import atlas_build_args
+from athena_ros2.development_container import DevelopmentContainer
+from athena_ros2.evaluation_log import PHASES, EvaluationLog, measured
+from athena_ros2.paths import ATLAS_BRINGUP, SIM_BRINGUP
+from athena_ros2.processes import stop_group, tail
+from athena_ros2.runs import finalize, simulation_passed
+from athena_ros2.simulation.jobs import read_job as read_simulation_job
+from athena_ros2.simulation.jobs import start_job as start_simulation_job
+from athena_ros2.simulation.runner import (
     ApplicationLaunch,
     SpawnPose,
     ros_runtime_environment,
     run_test,
 )
-from simulation.world import ModelInclude, WorldObject, build_world_file
-from tool_icons import DEVELOPMENT_ICONS, PLANNING_ICONS, SIMULATION_ICONS
-from workspace import (
+from athena_ros2.simulation.world import ModelInclude, WorldObject, build_world_file
+from athena_ros2.tool_icons import DEVELOPMENT_ICONS, PLANNING_ICONS, SIMULATION_ICONS
+from athena_ros2.workspace import (
     CONTAINER_WORKSPACE,
     colcon_sources,
     resolve_workspace,
     workspace_lock,
 )
-from workspace_settings import simulation_options
+from athena_ros2.workspace_settings import simulation_options
 
 mcp = MCPServer("athena-ros2", title="Athena ROS 2", icons=DEVELOPMENT_ICONS)
 simulation_mcp = MCPServer("athena-simulation", title="Athena Simulation", icons=SIMULATION_ICONS)
@@ -153,9 +153,8 @@ def dev_exec_environment() -> dict[str, str]:
     """
 
     environment = ros_runtime_environment(CONTAINER_WORKSPACE)
-    atlas = BUNDLED_SCAFFOLD.parent / "atlas_bringup"
     environment["PYTHONPATH"] = os.pathsep.join(
-        part for part in (environment.get("PYTHONPATH", ""), str(BUNDLED_SCAFFOLD), str(atlas)) if part
+        part for part in (environment.get("PYTHONPATH", ""), str(SIM_BRINGUP), str(ATLAS_BRINGUP)) if part
     )
     return environment
 

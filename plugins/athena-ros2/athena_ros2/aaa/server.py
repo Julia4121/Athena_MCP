@@ -15,8 +15,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-import defaults
-from aaa_workflow import (
+from athena_ros2 import defaults
+from athena_ros2.aaa.workflow import (
     Settings,
     ground_setup_evidence,
     preflight_deployment,
@@ -24,7 +24,7 @@ from aaa_workflow import (
     require_deployment_preflight,
     start_job,
 )
-from tool_icons import AAA_ICONS, PLANNING_ICONS
+from athena_ros2.tool_icons import AAA_ICONS, PLANNING_ICONS
 
 mcp = MCPServer("athena-aaa", title="Athena AAA", icons=AAA_ICONS)
 

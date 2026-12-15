@@ -11,7 +11,7 @@ Pass the host folder Codex launched in as `project_dir` to Athena tools. The wor
 
 Inspect relevant source, metadata, launches, and ROS setup. Preserve agreed interfaces and package conventions. Check timestamps, frames, units, and QoS at changed connections. Keep `package.xml`, build files, and install rules aligned. [ROS 2 design guidance](references/henki-best-practices.md)
 
-For a new feature package, use `python3 <plugin>/repositories.py feature --workspace <host-workspace> --package <ros_package_name>`. Omit `--workspace` to use `ATHENA_WORKSPACE`. The helper follows the workspace's Git layout. For a mixed layout, agree with the user on the package's repository. A new private repository needs `GITHUB_TOKEN` for the selected GitHub login. Set `github_owner` in the workspace's `athena.toml`. The `ATHENA_GITHUB_OWNER` environment variable and the `--owner` flag take precedence, with the flag checked first.
+For a new feature package, use `uv run --directory "<plugin>" --locked python -m athena_ros2.repositories feature --workspace "<host-workspace>" --package <ros_package_name>`. Omit `--workspace` to use `ATHENA_WORKSPACE`. The helper follows the workspace's Git layout. For a mixed layout, agree with the user on the package's repository. A new private repository needs `GITHUB_TOKEN` for the selected GitHub login. Set `github_owner` in the workspace's `athena.toml`. The `ATHENA_GITHUB_OWNER` environment variable and the `--owner` flag take precedence, with the flag checked first.
 
 ## Implement the flight scenario
 

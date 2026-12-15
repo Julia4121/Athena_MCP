@@ -13,9 +13,9 @@ import uuid
 from contextlib import nullcontext
 from pathlib import Path
 
-import defaults
-from simulation.config import PLUGIN_ROOT
-from workspace import (
+from athena_ros2 import defaults
+from athena_ros2.paths import PLUGIN_ROOT
+from athena_ros2.workspace import (
     CACHE,
     CONTAINER_WORKSPACE,
     git,
@@ -365,7 +365,7 @@ class DevelopmentContainer:
             "--env", f"UV_CACHE_DIR={CONTAINER_WORKSPACE / CACHE}/uv",
             *simulation_environment,
             self.name, "uv", "run", "--project", CONTAINER_PLUGIN, "--locked", "python",
-            f"{CONTAINER_PLUGIN}/server.py", "--worker", tool,
+            "-m", "athena_ros2.server", "--worker", tool,
         ], input=json.dumps(arguments), capture_output=True, text=True, check=False)
         if result.returncode != 0:
             raise RuntimeError((result.stderr or result.stdout).strip()[-3000:] or f"Athena worker exited {result.returncode}.")

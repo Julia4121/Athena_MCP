@@ -19,30 +19,36 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 
-import defaults
-from atlas_stage import atlas_build_args, stage_atlas
-from evaluation_log import EvaluationLog
-from processes import stop_group, stop_groups, tail
-from runs import folder_name, simulation_passed, update_index
-from scaffold.sim_bringup.sim_bringup.feature_supervisor import (
-    ARM_WATCH_FLAGS,
-    ARM_WATCH_WITHOUT_ATLAS,
-)
-from simulation import config
-from simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
-from simulation.dependencies import build_underlay
-from simulation.evidence import (
+from athena_ros2 import defaults
+from athena_ros2.atlas_stage import atlas_build_args, stage_atlas
+from athena_ros2.evaluation_log import EvaluationLog
+from athena_ros2.paths import ATLAS_BRINGUP, FEATURE_SUPERVISOR, SIM_BRINGUP
+from athena_ros2.processes import stop_group, stop_groups, tail
+from athena_ros2.runs import folder_name, simulation_passed, update_index
+from athena_ros2.simulation import config
+from athena_ros2.simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
+from athena_ros2.simulation.dependencies import build_underlay
+from athena_ros2.simulation.evidence import (
     contact_topics,
     list_topics_with_status,
     select_topics,
     wait_for_recording,
 )
-from simulation.jobs import job_folder, publish_status
-from simulation.sdf import gazebo_model_paths, write_sdf
-from workspace import cache_dir, colcon_sources, git, is_launch_filename, ros_packages
+from athena_ros2.simulation.jobs import job_folder, publish_status
+from athena_ros2.simulation.sdf import gazebo_model_paths, write_sdf
+from athena_ros2.workspace import (
+    cache_dir,
+    colcon_sources,
+    git,
+    is_launch_filename,
+    ros_packages,
+)
+from ros_packages.sim_bringup.sim_bringup.feature_supervisor import (
+    ARM_WATCH_FLAGS,
+    ARM_WATCH_WITHOUT_ATLAS,
+)
 
 SIMULATION_LOCK_PATH = Path("/tmp/athena-ros2-simulation.lock")
-BUNDLED_SCAFFOLD = config.PLUGIN_ROOT / "scaffold" / "sim_bringup"
 RENDERING_SENSOR_TYPES = {
     "camera", "depth_camera", "rgbd_camera", "segmentation_camera",
     "thermal_camera", "wide_angle_camera", "lidar", "gpu_lidar",
@@ -470,7 +476,7 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
 
     report_path = run_dir / "flight_report.json"
     inputs = result.get("inputs") or {}
-    command = ["python3", str(BUNDLED_SCAFFOLD / "sim_bringup" / "flight_report.py"), str(run_dir),
+    command = ["python3", str(SIM_BRINGUP / "sim_bringup" / "flight_report.py"), str(run_dir),
                "--output", str(report_path)]
     spawn_yaw = (inputs.get("spawn_pose") or {}).get("yaw_rad")
     if spawn_yaw is not None:
@@ -547,11 +553,11 @@ def _generate_flight_report(run_dir: Path, run_env: dict[str, str], result: dict
 def _observe_flight_end(run_dir: Path, run_env: dict[str, str], recover: bool) -> dict:
     evidence_path = run_dir / "flight_end.json"
     log_path = run_dir / "flight_end.log"
-    command = ["python3", str(config.PLUGIN_ROOT / "simulation" / "finish_flight.py"), str(evidence_path)]
+    command = ["python3", str(Path(__file__).with_name("finish_flight.py")), str(evidence_path)]
     if recover:
         command.append("--recover")
     # Use the bundled PX4 helper with the active workspace's ROS message types.
-    helper_path = str(BUNDLED_SCAFFOLD)
+    helper_path = str(SIM_BRINGUP)
     if python_path := run_env.get("PYTHONPATH"):
         helper_path += os.pathsep + python_path
     try:
@@ -816,14 +822,14 @@ def _scaffold_install(run: _Run, base_env: dict[str, str]) -> Path:
     """Build the bundled sim_bringup once per scaffold revision and reuse that install."""
 
     run.enter_phase("scaffold_build")
-    root = cache_dir(run.workspace, "sim_bringup") / _tree_digest(BUNDLED_SCAFFOLD, base_env.get("ROS_DISTRO", ""))
+    root = cache_dir(run.workspace, "sim_bringup") / _tree_digest(SIM_BRINGUP, base_env.get("ROS_DISTRO", ""))
     install = root / "install"
     run.result["artifacts"]["scaffold_install"] = str(install)
     complete = root / "complete"
     if complete.is_file():
         return install
     shutil.rmtree(root, ignore_errors=True)
-    shutil.copytree(BUNDLED_SCAFFOLD, root / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(SIM_BRINGUP, root / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     built = subprocess.run(
         [
             "colcon", "--log-base", str(root / "log"),
@@ -852,7 +858,7 @@ def _run_environment(run: _Run, base_env: dict[str, str], scaffold: Path, drone:
     environment["GZ_PARTITION"] = "athena_" + run.result["run_id"].replace("-", "_")
     environment["ATHENA_SIMULATION_RUN_DIR"] = str(run.run_dir)
     environment["PYTHONPATH"] = _join_paths(
-        config.PLUGIN_ROOT / "scaffold/atlas_bringup", environment.get("PYTHONPATH"),
+        ATLAS_BRINGUP, environment.get("PYTHONPATH"),
     )
     if not Path("/dev/dri").exists():
         environment.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
@@ -1001,7 +1007,7 @@ def _start_application(run: _Run, application_launch: ApplicationLaunch, *, aaa_
     # the Pi; simulation-only tests may let the app arm by itself.
     watch = [ARM_WATCH_FLAGS[ARM_WATCH_WITHOUT_ATLAS]] if aaa_replay else []
     command = [
-        "ros2", "run", "sim_bringup", config.FEATURE_SUPERVISOR.stem, *watch, "--",
+        "ros2", "run", "sim_bringup", FEATURE_SUPERVISOR.stem, *watch, "--",
         "ros2", "launch", application_launch.package, application_launch.file, *arguments,
     ]
     application = run.start("application", command)

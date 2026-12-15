@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from processes import _group_active, stop_group, stop_groups
+from athena_ros2.processes import _group_active, stop_group, stop_groups
 
 
 @pytest.mark.parametrize("owned", [True, False])

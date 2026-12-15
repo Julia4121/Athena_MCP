@@ -5,9 +5,9 @@ import re
 import shutil
 from pathlib import Path
 
-from scaffold.atlas_bringup.atlas_bringup.scenario_plan import portable_digest
-from simulation.config import PLUGIN_ROOT
-from workspace import git
+from athena_ros2.paths import ATLAS_BRINGUP
+from athena_ros2.workspace import git
+from ros_packages.atlas_bringup.atlas_bringup.scenario_plan import portable_digest
 
 
 def read_scenario(manifest: Path, scenario_id: str, package: str) -> dict:
@@ -36,7 +36,7 @@ def stage_atlas(
     source = f"{sha}:athena/aaa/{scenario_id}"
     manifest_text = git(checkout, "show", f"{source}/manifest.json")
     package = shutil.copytree(
-        PLUGIN_ROOT / "scaffold/atlas_bringup", job_dir / "atlas_bringup",
+        ATLAS_BRINGUP, job_dir / "atlas_bringup",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
     manifest = package / "config/scenario_manifest.json"

@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from simulation import evidence
-from simulation.evidence import contact_topics, select_topics
-from simulation.runner import _validate_px4_parameters
+from athena_ros2.simulation import evidence
+from athena_ros2.simulation.evidence import contact_topics, select_topics
+from athena_ros2.simulation.runner import _validate_px4_parameters
 
 
 class EvidenceTests(unittest.TestCase):

@@ -4,7 +4,7 @@ import os
 import tomllib
 from pathlib import Path
 
-import defaults
+from athena_ros2 import defaults
 
 PATH_KEYS = {"platform_root", "atlas_root"}
 SIMULATION_KEYS = {"drone_model", "headed", "background", "timeout_seconds"}

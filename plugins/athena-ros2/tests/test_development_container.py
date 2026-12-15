@@ -1,8 +1,8 @@
 """Exercise desktop discovery and the idle timer without starting Docker."""
 
 import socket
-from os import path
 from concurrent.futures import ThreadPoolExecutor
+from os import path
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -10,8 +10,8 @@ from unittest.mock import Mock
 
 import pytest
 
-import development_container as development
-from workspace import CONTAINER_WORKSPACE, PX4_MSGS_TREES, git
+from athena_ros2 import development_container as development
+from athena_ros2.workspace import CONTAINER_WORKSPACE, PX4_MSGS_TREES, git
 
 
 def test_background_process_gets_display_from_desktop_session(monkeypatch, tmp_path):

@@ -10,9 +10,9 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-import defaults
-from workspace import git, git_root, ros_packages
-from workspace_settings import read_settings
+from athena_ros2 import defaults
+from athena_ros2.workspace import git, git_root, ros_packages
+from athena_ros2.workspace_settings import read_settings
 
 PACKAGE_NAME = re.compile(r"[a-z][a-z0-9_]*")
 

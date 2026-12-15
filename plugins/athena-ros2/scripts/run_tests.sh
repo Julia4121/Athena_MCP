@@ -17,7 +17,7 @@ image_id=$(docker image inspect -f '{{.Id}}' "$image")
 px4=$(cd "$plugin" && uv run --locked python -c '
 import sys
 from pathlib import Path
-from workspace import px4_msgs_cache
+from athena_ros2.workspace import px4_msgs_cache
 
 print(px4_msgs_cache(Path(sys.argv[1]), sys.argv[2]))
 ' "$platform" "$image_id")
@@ -32,7 +32,7 @@ if [ ! -f "$px4/$setup" ]; then
 fi
 
 mkdir -p "$cache/test-venv" "$cache_home/uv"
-[ $# -gt 0 ] || set -- tests scaffold/atlas_bringup/test
+[ $# -gt 0 ] || set -- tests ros_packages/atlas_bringup/test
 
 docker run --rm --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \

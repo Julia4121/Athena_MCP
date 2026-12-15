@@ -13,8 +13,8 @@ from pathlib import Path
 
 import yaml
 
-import defaults
-from workspace_settings import checkout_paths
+from athena_ros2 import defaults
+from athena_ros2.workspace_settings import checkout_paths
 
 CONTAINER_WORKSPACE = Path("/home/ws")
 MANIFESTS = defaults.DEPENDENCY_MANIFESTS

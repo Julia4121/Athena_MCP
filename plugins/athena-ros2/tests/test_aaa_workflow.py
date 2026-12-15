@@ -23,22 +23,22 @@ from unittest.mock import Mock, call, patch
 from mcp import Client, StdioServerParameters
 from mcp_types import ElicitResult
 
-import aaa_server
-import aaa_workflow as aaa
-from runs import finalize, write_index
-from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
+from athena_ros2.aaa import server as aaa_server
+from athena_ros2.aaa import workflow as aaa
+from athena_ros2.paths import FEATURE_SUPERVISOR
+from athena_ros2.runs import finalize, write_index
+from athena_ros2.workspace import Pin, git, platform_root
+from ros_packages.atlas_bringup.atlas_bringup.scenario_plan import (
     scenario_pass,
     verify_scenario_pass,
 )
-from simulation.config import FEATURE_SUPERVISOR
-from workspace import Pin, git, platform_root
 
 PI_TEST_LOG = f"{aaa.PI_TEST_RUNS}/run-1-123456abcdef/new_sensor.log"
 
 
 class GroundSetupCardTests(unittest.IsolatedAsyncioTestCase):
     async def test_stdio_card_requires_an_explicit_confirmation(self) -> None:
-        server = StdioServerParameters(command=sys.executable, args=[aaa_server.__file__])
+        server = StdioServerParameters(command=sys.executable, args=["-m", "athena_ros2.aaa.server"])
         checked = ElicitResult(action="accept", content={"confirmed": True})
         cases = (
             ("deployment", checked, True),
@@ -1092,7 +1092,8 @@ class AAAWorkflowTests(unittest.TestCase):
 
         def launch(command, _log, *, timeout, env):
             bridge_command = command[command.index("--dashboard-bridge-command") + 1:]
-            with patch.object(aaa.sys, "argv", bridge_command[1:]), patch.dict(aaa.os.environ, env), patch.object(
+            self.assertEqual(bridge_command[:3], [sys.executable, "-m", "athena_ros2.aaa.workflow"])
+            with patch.object(aaa.sys, "argv", bridge_command[2:]), patch.dict(aaa.os.environ, env), patch.object(
                 aaa.Settings, "from_env", return_value=self.settings,
             ):
                 aaa.main()
@@ -1326,7 +1327,7 @@ class AAAWorkflowTests(unittest.TestCase):
     def test_a_pass_counts_only_for_the_atlas_flight_code_that_replayed_it(self) -> None:
         scenario = {"scenario_id": "custom", "scenario_deadline_seconds": 90, "steps": []}
         recorded = scenario_pass(scenario, "def run(context, scenario): pass", "original")
-        with patch("scaffold.atlas_bringup.atlas_bringup.scenario_plan.atlas_flight_code_digest", return_value="newer"):
+        with patch("ros_packages.atlas_bringup.atlas_bringup.scenario_plan.atlas_flight_code_digest", return_value="newer"):
             with self.assertRaisesRegex(ValueError, "No complete simulation pass"):
                 verify_scenario_pass(scenario, "def run(context, scenario): pass", recorded)
         verify_scenario_pass(scenario, "def run(context, scenario): pass", recorded)
@@ -1521,7 +1522,7 @@ import sys
 import time
 from pathlib import Path
 from unittest.mock import patch
-import aaa_workflow as aaa
+from athena_ros2.aaa import workflow as aaa
 
 root, request = map(Path, sys.argv[1:])
 settings = aaa.Settings(root, root, root / 'workspace')

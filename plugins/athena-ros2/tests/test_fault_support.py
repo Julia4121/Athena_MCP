@@ -15,7 +15,7 @@ import pytest
 
 @pytest.fixture
 def support(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_bringup"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "ros_packages" / "sim_bringup"))
     qos = SimpleNamespace(BEST_EFFORT=1, TRANSIENT_LOCAL=1)
     monkeypatch.setitem(sys.modules, "rclpy", SimpleNamespace())
     monkeypatch.setitem(sys.modules, "rclpy.clock", SimpleNamespace(Clock=object, ClockType=object))
@@ -23,7 +23,7 @@ def support(monkeypatch):
     monkeypatch.setitem(sys.modules, "rclpy.qos", SimpleNamespace(
         DurabilityPolicy=qos, ReliabilityPolicy=qos, QoSProfile=object,
     ))
-    source = Path(__file__).resolve().parents[1] / "scaffold/sim_bringup/sim_bringup/test_support.py"
+    source = Path(__file__).resolve().parents[1] / "ros_packages/sim_bringup/sim_bringup/test_support.py"
     spec = importlib.util.spec_from_file_location("fault_test_support", source)
     module = importlib.util.module_from_spec(spec)
     assert spec and spec.loader

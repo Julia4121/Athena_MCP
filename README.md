@@ -49,11 +49,11 @@ background = true
 timeout_seconds = 600
 ```
 
-Athena applies explicit tool or CLI arguments first, then environment variables, then `athena.toml`, then its built-in defaults. [Built-in defaults](plugins/athena-ros2/defaults.py)
+Athena applies explicit tool or CLI arguments first, then environment variables, then `athena.toml`, then its built-in defaults. [Built-in defaults](plugins/athena-ros2/athena_ros2/defaults.py)
 
 | TOML key | Environment override | What it controls |
 | --- | --- | --- |
-| `github_owner` | `ATHENA_GITHUB_OWNER` | GitHub username for new private feature repositories. Use `repositories.py feature --owner` to override it for one creation. |
+| `github_owner` | `ATHENA_GITHUB_OWNER` | GitHub username for new private feature repositories. Pass `--owner` to override it when creating a repository. |
 | `paths.platform_root` | `ATHENA_PLATFORM_ROOT` | `drone_platform` checkout. |
 | `paths.atlas_root` | `ATHENA_ATLAS_ROOT` | Atlas dashboard checkout. |
 | `simulation.drone_model` | `ATHENA_SIMULATION_DRONE_MODEL` | Use `x500` with a compatible `drone_sdf`, or `dev_drone` with the bundled or a custom SDF. |
@@ -63,7 +63,7 @@ Athena applies explicit tool or CLI arguments first, then environment variables,
 
 Checkout paths accept `~` and resolve relative paths from the workspace root. Restart Codex after changing checkout paths so its containers use the new mounts. GitHub and simulation settings apply on the next call. For boolean environment overrides, use `true` or `false`, or `1` or `0`.
 
-Replace `octocat` with your GitHub username and set `GITHUB_TOKEN` in the environment to a token for that account. Git pushes use the repository's configured remote and Git credentials. The `repositories.py` helper selects the workspace with `--workspace` or, if omitted, `ATHENA_WORKSPACE`.
+Replace `octocat` with your GitHub username and set `GITHUB_TOKEN` in the environment to a token for that account. Git pushes use the repository's configured remote and Git credentials. The `athena_ros2.repositories` helper selects the workspace with `--workspace` or, if omitted, `ATHENA_WORKSPACE`.
 
 ## Use Athena
 

@@ -16,7 +16,7 @@
     "athena-aaa": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "--project", "${PLUGIN_ROOT}", "--locked", "python", "${PLUGIN_ROOT}/aaa_server.py"],
+      "args": ["run", "--project", "${PLUGIN_ROOT}", "--locked", "python", "-m", "athena_ros2.aaa.server"],
       "cwd": "${PLUGIN_ROOT}"
     }
   }

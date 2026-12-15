@@ -11,9 +11,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from scaffold.sim_bringup.sim_bringup.startup import _sensor_bridges
-from simulation import runner
-from simulation.config import DEV_DRONE_SDF, MODEL_ROOT
+from athena_ros2.simulation import runner
+from athena_ros2.simulation.config import DEV_DRONE_SDF, MODEL_ROOT
+from ros_packages.sim_bringup.sim_bringup.startup import _sensor_bridges
 
 DRONE_SDF = """<sdf version="1.6"><model name="drone"><link name="base">
 <collision name="body"><geometry><box><size>1 1 1</size></box></geometry></collision>

@@ -5,12 +5,12 @@ from __future__ import annotations
 import fcntl
 import json
 import subprocess
-from unittest.mock import Mock
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from simulation import runner
+from athena_ros2.simulation import runner
 
 
 def test_runner_sources_ros_then_the_built_workspace(tmp_path: Path) -> None:

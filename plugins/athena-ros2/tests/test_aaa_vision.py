@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
-from workspace import platform_root
+from athena_ros2.simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
+from athena_ros2.workspace import platform_root
 
 
 def _platform(root: Path) -> Path:

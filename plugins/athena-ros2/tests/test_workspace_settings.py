@@ -2,9 +2,9 @@
 
 import pytest
 
-from aaa_workflow import Settings
-from development_container import DevelopmentContainer
-from workspace_settings import simulation_options
+from athena_ros2.aaa.workflow import Settings
+from athena_ros2.development_container import DevelopmentContainer
+from athena_ros2.workspace_settings import simulation_options
 
 
 def test_checkout_paths_use_the_workspace_and_environment(monkeypatch, tmp_path):

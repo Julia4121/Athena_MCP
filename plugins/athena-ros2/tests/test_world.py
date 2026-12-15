@@ -8,7 +8,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from simulation.world import ModelInclude, WorldObject, build_world_file
+from athena_ros2.simulation.world import ModelInclude, WorldObject, build_world_file
 
 
 def _empty_room(path: Path, width: float = 34, depth: float = 15.5, height: float = 10.8) -> None:

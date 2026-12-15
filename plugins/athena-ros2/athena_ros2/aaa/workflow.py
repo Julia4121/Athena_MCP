@@ -28,56 +28,28 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-import defaults
-from atlas_stage import read_scenario, stage_atlas
-from defaults import (
+from athena_ros2 import defaults
+from athena_ros2.atlas_stage import read_scenario, stage_atlas
+from athena_ros2.defaults import (
     AAA_PI,
     HOTSPOT_PI,
     HOTSPOT_PROFILE,
     LAPTOP_HOTSPOT_PROFILE,
     VICON_PROFILES,
 )
-from development_container import IMAGE, DevelopmentContainer
-from evaluation_log import EvaluationLog, measured, record_observed_waits
-from processes import stop_group, tail
-from runs import (
+from athena_ros2.development_container import IMAGE, DevelopmentContainer
+from athena_ros2.evaluation_log import EvaluationLog, measured, record_observed_waits
+from athena_ros2.paths import ATLAS_BRINGUP, FEATURE_SUPERVISOR, PLUGIN_ROOT
+from athena_ros2.processes import stop_group, tail
+from athena_ros2.runs import (
     JOB_WORKER_LOCK,
     SHORT_ID,
     folder_name,
     observed_job_status,
     update_index,
 )
-from scaffold.atlas_bringup.atlas_bringup.config import (
-    FENCE_CONFIG_NAME,
-    FENCE_PROFILES,
-    ORIGIN_HORIZONTAL_TOLERANCE_M,
-    ORIGIN_YAW_TOLERANCE_DEG,
-    PX4_ARM_BATTERY_MIN_PERCENT,
-    RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
-)
-from scaffold.atlas_bringup.atlas_bringup.feature_guard import FeatureRegion
-from scaffold.atlas_bringup.atlas_bringup.fence import (
-    FENCE_TOLERANCE_M,
-    check_targets,
-    takeoff_heading_rad,
-)
-from scaffold.atlas_bringup.atlas_bringup.portable_maneuvers import waypoint_north_east
-from scaffold.atlas_bringup.atlas_bringup.scenario_plan import (
-    SCENARIO_PASS_NAME,
-    atlas_flight_code_digest,
-    portable_digest,
-    verify_scenario_pass,
-)
-from scaffold.sim_bringup.sim_bringup.feature_supervisor import (
-    ARM_WATCH_ALWAYS,
-    ARM_WATCH_FLAGS,
-    ARM_WATCH_WITHOUT_ATLAS,
-    ARMED_REASON,
-    KILL_LOG_PREFIX,
-)
-from simulation.aaa_vision import aaa_vision_parameters
-from simulation.config import FEATURE_SUPERVISOR
-from workspace import (
+from athena_ros2.simulation.aaa_vision import aaa_vision_parameters
+from athena_ros2.workspace import (
     CONTAINER_WORKSPACE,
     REPOSITORY_PATH,
     SHA,
@@ -94,7 +66,37 @@ from workspace import (
     stage_dependencies,
     workspace_lock,
 )
-from workspace_settings import checkout_paths
+from athena_ros2.workspace_settings import checkout_paths
+from ros_packages.atlas_bringup.atlas_bringup.config import (
+    FENCE_CONFIG_NAME,
+    FENCE_PROFILES,
+    ORIGIN_HORIZONTAL_TOLERANCE_M,
+    ORIGIN_YAW_TOLERANCE_DEG,
+    PX4_ARM_BATTERY_MIN_PERCENT,
+    RUNNER_ARM_AUTH_TIMEOUT_SECONDS,
+)
+from ros_packages.atlas_bringup.atlas_bringup.feature_guard import FeatureRegion
+from ros_packages.atlas_bringup.atlas_bringup.fence import (
+    FENCE_TOLERANCE_M,
+    check_targets,
+    takeoff_heading_rad,
+)
+from ros_packages.atlas_bringup.atlas_bringup.portable_maneuvers import (
+    waypoint_north_east,
+)
+from ros_packages.atlas_bringup.atlas_bringup.scenario_plan import (
+    SCENARIO_PASS_NAME,
+    atlas_flight_code_digest,
+    portable_digest,
+    verify_scenario_pass,
+)
+from ros_packages.sim_bringup.sim_bringup.feature_supervisor import (
+    ARM_WATCH_ALWAYS,
+    ARM_WATCH_FLAGS,
+    ARM_WATCH_WITHOUT_ATLAS,
+    ARMED_REASON,
+    KILL_LOG_PREFIX,
+)
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
 DASHBOARD_URL = defaults.AAA_DASHBOARD_URL
@@ -113,7 +115,7 @@ JOB_KINDS = {
     "flight": "AAA flight",
 }
 SCENARIO_REPLAY_COMMAND = ("-m", "atlas_bringup.simulate_scenario")
-FENCE_MODULE = Path(__file__).resolve().parent / "scaffold/atlas_bringup/atlas_bringup/fence.py"
+FENCE_MODULE = ATLAS_BRINGUP / "atlas_bringup" / "fence.py"
 REQUIRED_DEPLOYMENT_INPUTS = ("repository_path", "package_name", "source_sha", "platform_sha", "simulation_result_path")
 DEPLOYMENT_INPUTS = (
     *REQUIRED_DEPLOYMENT_INPUTS,
@@ -141,8 +143,14 @@ class Settings:
         return cls(platform, atlas, workspace)
 
     def worker_environment(self) -> dict[str, str]:
-        # Detached workers and bridge helpers use the checkouts selected when the job started.
-        return {**os.environ, "ATHENA_PLATFORM_ROOT": str(self.platform), "ATHENA_ATLAS_ROOT": str(self.atlas)}
+        # Workers and the bridge can start outside the plugin directory.
+        python_path = os.pathsep.join(
+            part for part in (str(PLUGIN_ROOT), os.environ.get("PYTHONPATH")) if part
+        )
+        return {
+            **os.environ, "PYTHONPATH": python_path,
+            "ATHENA_PLATFORM_ROOT": str(self.platform), "ATHENA_ATLAS_ROOT": str(self.atlas),
+        }
 
     @property
     def jobs(self) -> Path:
@@ -1167,7 +1175,7 @@ def _prepare_platform(
     code = _run_logged(
         ["/usr/bin/python3", str(launcher), "--prepare-only", "--dashboard-url", DASHBOARD_URL,
          "--run-id", run_id, "--fence-profile", profile,
-         "--dashboard-bridge-command", sys.executable, str(Path(__file__).resolve()),
+         "--dashboard-bridge-command", sys.executable, "-m", "athena_ros2.aaa.workflow",
          "--connect-dashboard-bridge", str(job_dir), str(atlas_setup), pose_topic],
         log, timeout=1800, env=env,
     )
@@ -1894,7 +1902,7 @@ def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[
     try:
         with (job_dir / "worker.log").open("ab") as log:
             subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--run-job", str(request_path)],
+                [sys.executable, "-m", "athena_ros2.aaa.workflow", "--run-job", str(request_path)],
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=settings.worker_environment(),
             )
     except OSError:

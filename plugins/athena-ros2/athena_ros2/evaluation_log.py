@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from workspace import ignore_athena_runtime
+from athena_ros2.workspace import ignore_athena_runtime
 
 LOGGER = logging.getLogger(__name__)
 PHASES = ("planning", "ros_coding", "simulation", "aaa")

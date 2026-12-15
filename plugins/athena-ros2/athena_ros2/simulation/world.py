@@ -13,8 +13,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, FiniteFloat, field_validator
 
-from simulation import config
-from simulation.sdf import gazebo_model_paths, write_sdf
+from athena_ros2.simulation import config
+from athena_ros2.simulation.sdf import gazebo_model_paths, write_sdf
 
 
 class WorldObject(BaseModel):

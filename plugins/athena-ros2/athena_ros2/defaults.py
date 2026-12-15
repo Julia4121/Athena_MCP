@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from scaffold.atlas_bringup.atlas_bringup import config as atlas_config
+from ros_packages.atlas_bringup.atlas_bringup import config as atlas_config
 
 # Repository creation and host checkouts. The workspace itself comes from the
 # Codex launch directory, an explicit workspace argument, or ATHENA_WORKSPACE.

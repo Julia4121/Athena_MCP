@@ -1,6 +1,6 @@
 # FlightSession reference
 
-These examples use `atlas_bringup.flight.FlightSession` with the Gazebo-only `Open` policy. AAA scenario code gets `context.flight` with the AAA policy in both the replay and physical flight. [AAA safeguards by stage](../../../docs/flight-workflow.md#gazebo-only-and-aaa-safety-comparison) · [FlightSession API](../../../scaffold/atlas_bringup/atlas_bringup/flight.py)
+These examples use `atlas_bringup.flight.FlightSession` with the Gazebo-only `Open` policy. AAA scenario code gets `context.flight` with the AAA policy in both the replay and physical flight. [AAA safeguards by stage](../../../docs/flight-workflow.md#gazebo-only-and-aaa-safety-comparison) · [FlightSession API](../../../ros_packages/atlas_bringup/atlas_bringup/flight.py)
 
 ## Test-owned flight control
 

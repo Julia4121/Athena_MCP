@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from workspace import (
+from athena_ros2.workspace import (
     MANIFESTS,
     colcon_sources,
     feature_checkout,

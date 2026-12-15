@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from workspace import (
+from athena_ros2.workspace import (
     PX4_MSGS_SOURCE,
     VICON_BRIDGE_SOURCES,
     cache_dir,

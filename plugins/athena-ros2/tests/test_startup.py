@@ -4,7 +4,7 @@ import sys
 from argparse import Namespace
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scaffold" / "sim_bringup"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ros_packages" / "sim_bringup"))
 
 from sim_bringup.startup import LogFollower, Supervisor, logged_parameter
 

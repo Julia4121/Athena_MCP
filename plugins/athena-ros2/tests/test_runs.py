@@ -12,10 +12,10 @@ from unittest.mock import patch
 
 import pytest
 
-import aaa_workflow as aaa
-import runs as run_history
-from runs import finalize, folder_name, write_index
-from simulation import runner
+from athena_ros2 import runs as run_history
+from athena_ros2.aaa import workflow as aaa
+from athena_ros2.runs import finalize, folder_name, write_index
+from athena_ros2.simulation import runner
 
 
 def _write(path: Path, value: dict) -> None:
