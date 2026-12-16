@@ -1,6 +1,6 @@
 # Athena ROS 2 for Codex
 
-Athena is a Codex plugin for developing ROS 2 features, testing them in PX4/Gazebo, and verifying them in supervised AeroAquaArena (AAA) flights. [Operator and developer runbook](plugins/athena-ros2/docs/flight-workflow.md)
+Athena is a Codex plugin for developing ROS 2 features, testing them in PX4/Gazebo, and verifying them in supervised AeroAquaArena (AAA) flights. [Flight runbook for human readers](plugins/athena-ros2/docs/flight-workflow.md)
 
 ## Install
 
@@ -75,7 +75,9 @@ Supply a world SDF or use the input guide to configure one. [Gazebo testing](plu
 
 ### Supervised AAA flight
 
-Start with a matching Dev-drone replay in Gazebo on the feature revision you plan to fly. Athena asks for ground confirmation before deployment to the Pi and again before the bench check. For flight, the operator approves the scenario in Atlas and pulls SH when prompted. Atlas flies the scripted scenario and records the result. [AAA testing](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md)
+Start with a matching Dev-drone replay in Gazebo on the feature revision you plan to fly. Athena asks for ground confirmation before deployment to the Pi and again before the bench check. For flight, the operator confirms in Atlas that the physical layout matches the Gazebo replay, approves the scenario, and pulls SH when prompted. Atlas flies the scripted scenario and records the result. [AAA testing](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md)
+
+To keep working toward the agreed flight checks across turns, use `/goal` and specify Gazebo only or supervised AAA. After a code-related AAA failure, Athena's workflow fixes the defect, replays the revised code in Gazebo, and repeats the deployment and bench check before Atlas asks the operator to approve another flight. [Fix and retry a failed flight](plugins/athena-ros2/skills/ros2-aaa-testing/SKILL.md#fix-and-retry-a-failed-flight)
 
 ## Run artifacts
 

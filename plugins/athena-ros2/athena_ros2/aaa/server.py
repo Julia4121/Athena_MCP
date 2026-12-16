@@ -204,9 +204,10 @@ def prepare_aaa(
 def run_aaa_test(prepare_job_id: str, check_job_id: str, project_dir: str | None = None) -> dict[str, str]:
     """Fly the prepared Atlas scenario with the Pi launch from check_onboard.
 
-    The preparation job fixes the deployment and scenario; the bench check must
-    belong to the same deployment. The operator confirms the scenario in the
-    dashboard and pulls SH when prompted to authorize arming.
+    The preparation job fixes the deployment and scenario. The bench check must
+    belong to the same deployment. The operator confirms the physical layout
+    matches the Gazebo replay before the Pi launch starts, then approves the
+    scenario in Atlas and pulls SH when prompted to authorize arming.
     """
 
     return start_job("flight", {"prepare_job_id": prepare_job_id, "check_job_id": check_job_id}, project_dir)

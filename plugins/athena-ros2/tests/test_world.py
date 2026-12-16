@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from athena_ros2.simulation.runner import SpawnPose, _replay_world_layout, ros_runtime_environment
 from athena_ros2.simulation.world import ModelInclude, WorldObject, build_world_file
 
 
@@ -58,6 +60,38 @@ class BuildWorldTests(unittest.TestCase):
         world = ET.parse(self.output).getroot().find("world")
         self.assertEqual(len(world.findall("model")), 2)
         self.assertEqual(len(world.findall("include")), 3)
+
+    def test_replay_summarizes_geometry_relative_to_takeoff(self) -> None:
+        build_world_file(
+            self.workspace, str(self.base), str(self.output),
+            objects=[
+                WorldObject(type="pillar", shape="circular", radius_m=0.3, x_m=1, y_m=2),
+                WorldObject(type="table", x_m=4, y_m=0),
+            ],
+            model_includes=[ModelInclude(uri="model://apriltag_36h11_0", name="marker", x_m=-2, y_m=-2, z_m=1)],
+        )
+        # An SDF frame moves the pillar independently of its raw pose.
+        tree = ET.parse(self.output)
+        world = tree.getroot().find("world")
+        offset = ET.SubElement(world, "frame", {"name": "offset"})
+        ET.SubElement(offset, "pose").text = "0 1 0 0 0 0"
+        world.find("model[@name='pillar_1']/pose").set("relative_to", "offset")
+        tree.write(self.output)
+
+        spawn = SpawnPose(x_m=1, y_m=-1, z_m=0.058, yaw_rad=math.pi / 2)
+        layout = _replay_world_layout(self.output, spawn, ros_runtime_environment(self.workspace))
+        self.assertIn("objects", layout, layout)
+        objects = {item["name"]: item for item in layout["objects"]}
+        self.assertEqual(set(objects), {"pillar_1", "table_1", "marker"})
+        pillar = objects["pillar_1"]
+        self.assertEqual([round(value, 6) for value in pillar["position_m"]], [4.0, 0.0, 5.4])
+        self.assertEqual(pillar["size_m"], [0.6, 0.6, 10.8])
+        self.assertAlmostEqual(pillar["rotation_deg"][2], -90.0)
+        table = objects["table_1"]
+        self.assertEqual([round(value, 6) for value in table["size_m"]], [1.5, 0.8, 1.015])
+        self.assertEqual([round(value, 6) for value in table["position_m"]], [1.0, 3.0, 0.5075])
+        self.assertIsNone(objects["marker"]["size_m"])
+        self.assertEqual([round(value, 6) for value in objects["marker"]["position_m"]], [-1.0, -3.0, 1.0])
 
     def test_rejects_overlaps_and_outside_placements(self) -> None:
         cases = [

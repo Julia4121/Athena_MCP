@@ -1,6 +1,6 @@
 ---
 name: ros2-aaa-testing
-description: Verify a committed Atlas scenario in a matching Gazebo replay, then deploy, bench-check, and verify the ROS 2 feature in supervised AeroAquaArena flight.
+description: Verify a ROS 2 feature in supervised AeroAquaArena flight after a matching Gazebo replay. Use for Atlas deployment, bench checks, and operator-approved flight retries after a failure.
 ---
 
 # Supervised AAA verification
@@ -14,13 +14,22 @@ Use this workflow when the agreed plan includes physical AAA. Carry forward the 
 3. **Deploy.** Obtain fresh [ground confirmation](#ground-setup-confirmation) for `operation="deployment"`. Call `deploy_onboard` with the same preflight inputs, `preflight_id`, and `ground_setup_confirmed=true`. Wait for a verified Pi deployment.
 4. **Bench-check.** Obtain fresh ground confirmation for `operation="bench check"`. Call `check_onboard` with `deploy_job_id`, `ground_setup_confirmed=true`, and `expected_publishers` or `expected_topics`. Verify launch shutdown and PX4 disarm before anyone approaches. [Bench supervision and observation window](references/validation.md#bench-supervision)
 5. **Prepare.** Call `prepare_aaa` with `deploy_job_id`, `scenario_id`, and the replay's `fence_profile`. Follow live checks and placement prompts in the [Atlas dashboard](http://127.0.0.1:8081/). If the Vicon Tracker name changes, update `AAA_VICON_OBJECT_NAME` in the platform's `scripts/config.py` and prepare again.
-6. **Fly.** Call `run_aaa_test` with the current `prepare_job_id` and successful `check_job_id` from the same deployment. The operator approves the scenario in Atlas and pulls SH when prompted. If landing or disarm is uncertain, notify the operator immediately. Athena keeps the live stack and Pi launch available until safe shutdown can be verified. [Atlas safeguards](references/validation.md#flight-safeguards)
+6. **Fly.** Call `run_aaa_test` with the current `prepare_job_id` and successful `check_job_id` from the same deployment. Relay the Atlas layout prompt, including any missing or omitted fixture details from the agreed layout. The prompt lists [replay positions and sizes](references/validation.md#layout-confirmation). The operator selects **Layout matches** only after checking the physical setup against that replay. If the layouts differ, cancel the attempt. Restore the agreed physical layout or obtain a qualifying replay for the revised layout. After the layout is confirmed, the operator approves the scenario in Atlas and pulls SH when prompted. If landing or disarm is uncertain, notify the operator immediately. Athena keeps the live stack and Pi launch available until safe shutdown can be verified. [Atlas safeguards](references/validation.md#flight-safeguards)
 
-For a repeat, prepare again using the same deployment, scenario, and fence, then use the new preparation ID with the saved check ID. Require fresh approval and SH. If a fault pauses the job, verify aircraft state and obtain the applicable fresh confirmation before retrying. For a low-battery arm refusal, follow the battery-change prompt and repeat preparation. A physical re-arm after touchdown requires fresh operator confirmation.
+For an unchanged repeat, prepare again using the same deployment, scenario, and fence, then use the new preparation ID with the saved check ID. Each flight job requires a fresh layout confirmation, flight approval, and SH. If a fault pauses the job, verify aircraft state and obtain the applicable fresh confirmation. For a low-battery arm refusal, follow the battery-change prompt within the active job. When Athena restarts the attempt after the battery change, it asks for a fresh layout confirmation. A physical re-arm after touchdown requires fresh operator confirmation.
 
 ## Track and resume
 
 Use `aaa_status` with the same job ID after a pause or interruption and relay `operator_action` prompts. For polling arguments, saved job records, and turn handoffs, follow [job tracking](references/validation.md#job-tracking).
+
+## Fix and retry a failed flight
+
+Use this loop when the user asks to fix and retry a failed AAA flight or sets a goal to keep going until the agreed physical flight checks pass. Carry forward the scenario, acceptance checklist, and any agreed retry budget.
+
+1. **Resolve the current attempt.** Follow its job ID to a terminal result. If it was interrupted or aircraft state is uncertain, notify the operator and wait for confirmation that the aircraft is grounded and disarmed and any Pi test launch has stopped before starting another hardware operation. Keep the live stack available while landing or disarm is uncertain. Treat operator cancellation as a stop.
+2. **Diagnose and repair.** Preserve the failed job ID, `outcome.json`, Atlas step events, Pi log, and bag where available. Use the first failed criterion and the recorded evidence to identify the cause. For a feature-code defect, make a focused fix and run the relevant [package checks](../ros2-development/SKILL.md#validate-changes). Keep the agreed assertions, tolerances, and safety limits. If equipment or setup caused the failure, surface the needed correction to the operator and use the unchanged-repeat procedure once it is resolved. If the evidence is inconclusive, continue diagnosis offline and report any missing evidence or operator action needed before another flight.
+3. **Revalidate and fly.** Start again at step 1 of [Order of work](#order-of-work) for a changed revision. Obtain a qualifying Gazebo replay for that exact revision, then run preflight, deploy, bench-check, and prepare again before submitting a new flight job. Both ground confirmations are specific to the new deployment and bench check. Summarize the defect, fix, and replay result for the operator before the new Atlas approval and SH action. Follow the new job through completion.
+4. **Check the goal.** Repeat within the agreed scope and budget while evidence supports another fix. Finish after the [completion evidence](references/validation.md#completion-evidence) satisfies the agreed checklist on the verified revision. If execution stops earlier, report the last verified outcome and the remaining blocker or operator action.
 
 ## Ground setup confirmation
 

@@ -90,12 +90,14 @@ class AAAWorkflowTests(unittest.TestCase):
         self.hardware_state = self.root / "hardware"
         self.enterContext(patch.object(aaa, "_aaa_runtime_directory", return_value=self.hardware_state))
         self.enterContext(patch.object(aaa, "_fence_configuration", side_effect=self._fence))
-        self.enterContext(patch.object(aaa, "aaa_vision_parameters", return_value=self.ESTIMATOR))
+        self.enterContext(patch.object(aaa, "aaa_vision_parameters", return_value=self.PX4_PROFILE))
         self.enterContext(patch.object(aaa, "groundstation_pins", return_value={
             aaa.VICON_BRIDGE_SOURCE: Pin("git@github.com:FireDrone-AG/px4_ros_bridge.git", self.BRIDGE),
         }))
 
-    ESTIMATOR: ClassVar[dict[str, int]] = {"EKF2_EV_CTRL": 11, "EKF2_HGT_REF": 3, "EKF2_GPS_CTRL": 0}
+    PX4_PROFILE: ClassVar[dict[str, int | float]] = {
+        "EKF2_EV_CTRL": 11, "EKF2_HGT_REF": 3, "EKF2_GPS_CTRL": 0, "MPC_THR_HOVER": 0.31,
+    }
     BRIDGE = "b" * 40
     WORLD = "a" * 64
 
@@ -108,11 +110,11 @@ class AAAWorkflowTests(unittest.TestCase):
         result = {
             "inputs": {
                 "drone_model": "dev_drone", "test_kind": "flight", "aaa_scenario_id": "test-hover",
-                "world_sha256": self.WORLD,
+                "world_sdf": "/home/ws/worlds/aaa.sdf", "world_sha256": self.WORLD,
                 "test_argv": ["python3", "-m", "atlas_bringup.simulate_scenario", "manifest.json",
                               "--fence-profile", "alternative"],
                 "spawn_pose": {"x_m": 11.425, "y_m": -0.053, "z_m": 0.058, "yaw_rad": 1.5707963},
-                "px4_parameters": {"COM_RC_IN_MODE": 1, **AAAWorkflowTests.ESTIMATOR},
+                "px4_parameters": {"COM_RC_IN_MODE": 1, **self.PX4_PROFILE},
                 "application_launch": {
                     "package": "new_sensor", "file": "test.launch.py", "arguments": {"scenario": "aaa"},
                 },
@@ -577,7 +579,15 @@ class AAAWorkflowTests(unittest.TestCase):
         manifest = bringup / "config/scenario_manifest.json"
         manifest.write_text(json.dumps({"recording_topics": [], "scenarios": [{
             "scenario_id": "test-hover", "feature_package": "new_sensor",
-            "scenario_deadline_seconds": 90, "steps": [],
+            "scenario_deadline_seconds": 90, "steps": [
+                {"step_id": "up", "time_budget_seconds": 20,
+                 "maneuver": {"kind": "takeoff", "mode": "position", "altitude_up_m": 1}},
+                {"step_id": "across", "time_budget_seconds": 20, "maneuver": {
+                    "kind": "goto", "mode": "position", "forward_m": 3, "right_m": 1,
+                    "altitude_up_m": 1, "speed_mps": 0.5, "tolerance_m": 0.2, "settling_seconds": 1,
+                }},
+                {"step_id": "down", "time_budget_seconds": 30, "maneuver": {"kind": "land"}},
+            ],
         }]}))
         manifest.with_name(aaa.FENCE_CONFIG_NAME).write_text(json.dumps(self._fence(self.settings, "alternative")))
         job_dir = self.workspace / "flight-job"
@@ -594,8 +604,22 @@ class AAAWorkflowTests(unittest.TestCase):
         self.atlas_setup.parent.mkdir()
         self.atlas_setup.write_text("")
         self.bringup_digest = aaa._bringup_digest(bringup)
-        self.simulation_path.write_text(json.dumps(self._passing_simulation()))
+        simulation = self._passing_simulation()
+        simulation["world_layout"] = {"objects": [
+            {"name": "box", "position_m": [2.0, -0.5, 0.25], "size_m": [0.7, 0.6, 0.5], "rotation_deg": [0, 0, 90]},
+            {"name": "marker", "position_m": [4.0, 0.0, 1.0], "size_m": None, "rotation_deg": [0, 90, 0]},
+        ]}
+        self.simulation_path.write_text(json.dumps(simulation))
+        self.layout_post = self.enterContext(patch.object(
+            aaa, "urlopen", side_effect=lambda *_args, **_kwargs: io.BytesIO(b'{"accepted": true}'),
+        ))
+        self.layout_status = self.enterContext(patch.object(
+            aaa, "_get_json", side_effect=lambda *_: {**self._layout_prompt(), "answer": "Layout matches"},
+        ))
         return job_dir, request
+
+    def _layout_prompt(self) -> dict:
+        return json.loads(self.layout_post.call_args.args[0].data)
 
     def _mock_jobs(self, job_id: str, _settings: aaa.Settings) -> dict:
         if job_id == "d" * 32:
@@ -934,6 +958,14 @@ class AAAWorkflowTests(unittest.TestCase):
     def test_flight_reuses_checked_launch_and_stops_after_disarm(self) -> None:
         job_dir, request = self._flight_inputs()
         steps = Mock()
+        steps.attach_mock(self.layout_status, "layout_status")
+        self.layout_status.side_effect = lambda *_: {
+            **self._layout_prompt(), "answer": None if self.layout_status.call_count == 1 else "Layout matches",
+        }
+
+        def launch(*_args, **_kwargs):
+            steps.launch()
+            return 123, PI_TEST_LOG
 
         def copy_log(remote: str, local: Path) -> None:
             steps.copy(remote, local)
@@ -948,24 +980,57 @@ class AAAWorkflowTests(unittest.TestCase):
             aaa, "_run", return_value=""
         ), patch.object(aaa, "_require_clean_commit"), patch.object(aaa, "_ssh", side_effect=ssh), patch.object(
             aaa, "_pi_disarmed", steps.disarmed,
-        ), patch.object(aaa, "_start_pi_launch", return_value=(123, PI_TEST_LOG)) as start, patch.object(
+        ), patch.object(aaa, "_start_pi_launch", side_effect=launch) as start, patch.object(
             aaa, "_stop_pi_launch", steps.stop,
         ), patch.object(aaa, "_copy_pi_log", side_effect=copy_log), patch.object(
             aaa, "_docker_ros", return_value=["runner"],
         ), patch.object(
             aaa, "_run_logged", side_effect=self._mock_runner
-        ):
+        ), patch.object(aaa.time, "sleep"):
             result = aaa.flight(self.settings, job_dir, request)
         self.assertTrue(result["disarmed_confirmed"])
         self.assertTrue(result["pi_launch_stopped"])
         self.assertTrue(result["pi_run_removed"])
         self.assertEqual(result["fence_profile"], "alternative")
         self.assertEqual(result["deploy_job_id"], "d" * 32)
+        prompt = self._layout_prompt()
+        self.assertEqual(prompt["run_id"], "run-1")
+        self.assertEqual(prompt["kind"], "aaa")
+        self.assertEqual(prompt["choices"], ["Layout matches", "Cancel run"])
+        self.assertIn("aaa.sdf from replay run-1", prompt["message"])
+        self.assertIn("box: F +2.00, R -0.50, Z +0.25 m; yaw +90°", prompt["message"])
+        self.assertIn("size 0.70 × 0.60 × 0.50 m", prompt["message"])
+        self.assertIn("marker: model origin F +4.00, R +0.00, Z +1.00 m", prompt["message"])
+        self.assertIn("size unavailable", prompt["message"])
+        self.assertEqual(prompt["layout"]["rows"], [
+            {"name": "box", "position": "F +2.00, R -0.50, Z +0.25 m", "size": "0.70 × 0.60 × 0.50 m",
+             "yaw": "+90°", "position_m": [2.0, -0.5, 0.25], "size_m": [0.7, 0.6, 0.5],
+             "rotation_deg": [0, 0, 90]},
+            {"name": "marker", "position": "model origin F +4.00, R +0.00, Z +1.00 m", "size": "Unavailable",
+             "yaw": "+0°, roll +0°, pitch +90°", "position_m": [4.0, 0.0, 1.0], "size_m": None,
+             "rotation_deg": [0, 90, 0]},
+        ])
+        self.assertEqual(prompt["layout"]["takeoff_pose"], [11.425, -0.053, 90])
+        self.assertEqual(prompt["layout"]["frame_id"], "map")
+        self.assertEqual(prompt["layout"]["planned_path"], {
+            "status": "complete", "segments": [[[0, 0, 0], [0, 0, 1], [1, 3, 1], [1, 3, 0]]],
+        })
+        self.assertEqual(prompt["layout"]["omitted"], 0)
+        self.assertEqual(result["layout_confirmation"], {
+            "prompt_id": prompt["id"], "world_sdf": "/home/ws/worlds/aaa.sdf", "world_sha256": self.WORLD,
+        })
         for field in ("check_job_id", "prepare_job_id"):
             self.assertEqual(result[field], request[field])
         start.assert_called_once_with(
             "run-1", "new_sensor", "test.launch.py", ["scenario:=aaa"], arm_watch=aaa.ARM_WATCH_WITHOUT_ATLAS,
         )
+        self.assertEqual(steps.mock_calls[:5], [
+            call.disarmed(self.settings, aaa.AAA_PI),
+            call.layout_status(f"{aaa.DASHBOARD_URL}/api/atlas/operator-prompt"),
+            call.layout_status(f"{aaa.DASHBOARD_URL}/api/atlas/operator-prompt"),
+            call.disarmed(self.settings, aaa.AAA_PI),
+            call.launch(),
+        ])
         self.assertEqual(steps.mock_calls[-4:], [
             call.stop(123),
             call.disarmed(self.settings, aaa.AAA_PI),
@@ -973,6 +1038,76 @@ class AAAWorkflowTests(unittest.TestCase):
             call.remove(aaa.AAA_PI, f"rm -rf -- {Path(PI_TEST_LOG).parent}"),
         ])
         self.assertIsNone(result["supervisor_kill"])
+
+    def test_flight_requires_a_current_affirmative_layout_confirmation(self) -> None:
+        job_dir, request = self._flight_inputs()
+        cases = (
+            ({"answer": "Cancel run"}, "cancelled the AAA layout confirmation"),
+            ({"id": "prior-prompt", "answer": "Layout matches"}, "layout confirmation prompt was superseded"),
+        )
+        with (
+            patch.object(aaa, "read_job", side_effect=self._mock_jobs),
+            patch.object(aaa, "_require_pi_source", return_value="a" * 40),
+            patch.object(aaa, "_pi_disarmed"),
+            patch.object(aaa, "_start_pi_launch") as start,
+            patch.object(aaa, "_run_logged") as runner,
+        ):
+            prompt_ids = []
+            for response, error in cases:
+                with self.subTest(response=response):
+                    self.layout_status.side_effect = lambda *_: {**self._layout_prompt(), **response}
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        aaa.flight(self.settings, job_dir, request)
+                    prompt_ids.append(self._layout_prompt()["id"])
+            self.assertEqual(len(set(prompt_ids)), len(cases))
+        start.assert_not_called()
+        runner.assert_not_called()
+
+    def test_planned_path_leaves_gaps_where_the_application_selects_motion(self) -> None:
+        actions = [
+            {"kind": "takeoff", "altitude_up_m": 1},
+            {"kind": "goto", "north_m": 1, "east_m": 3, "altitude_up_m": 1},
+            {"kind": "feature_phase"},
+            {"kind": "goto", "north_m": -1, "east_m": 4, "altitude_up_m": 1.2},
+            {"kind": "land"},
+        ]
+        fence = self._fence(self.settings, "original")
+        self.assertEqual(aaa._planned_flight_path({"steps": [{"maneuver": action} for action in actions]}, fence), {
+            "status": "partial",
+            "segments": [[(0, 0, 0), (0, 0, 1), (3, 1, 1)], [(4, -1, 1.2), (4, -1, 0)]],
+        })
+        self.assertEqual(aaa._planned_flight_path({"steps": [{"step_id": "custom"}]}, fence), {
+            "status": "unavailable", "segments": [],
+        })
+
+    def test_layout_prompt_preserves_old_replays_and_reports_omitted_objects(self) -> None:
+        message = "Compare the physical layout with the replay."
+        summary, layout = aaa._layout_prompt_content(self._passing_simulation(), message)
+        self.assertIn("Object summary unavailable", summary)
+        self.assertIsNone(layout)
+        summary, layout = aaa._layout_prompt_content(self._passing_simulation(), message, [0.0, 0.0, 0.0])
+        self.assertEqual(layout["message"], summary)
+        self.assertEqual(layout["takeoff_pose"], [0.0, 0.0, 0.0])
+        self.assertEqual(layout["rows"], [])
+        objects = [
+            {"name": f"fixture_{index}", "position_m": [1, 2, 3], "size_m": [0.5, 0.5, 0.5], "rotation_deg": [0, 0, 0]}
+            for index in range(64)
+        ]
+        summary, layout = aaa._layout_prompt_content({"world_layout": {"objects": objects}}, message)
+        self.assertIn("fixture_0", summary)
+        self.assertNotIn("fixture_63", summary)
+        self.assertIn("more. Check the remaining objects", summary)
+        self.assertEqual(layout["omitted"], len(objects) - len(layout["rows"]))
+        request = {"id": "a" * 32, "run_id": "b" * 32, "kind": "aaa", "action": "request",
+                   "choices": ["Layout matches", "Cancel run"], "message": summary, "layout": layout}
+        self.assertLessEqual(len(json.dumps(request, ensure_ascii=False).encode()), 4096)
+        replay = {"world_layout": {"objects": objects}}
+        summary, without_path = aaa._layout_prompt_content(replay, message, [0.0, 0.0, 0.0])
+        large_path = {"status": "complete", "segments": [[[index, 0, 1] for index in range(600)]]}
+        summary, with_path = aaa._layout_prompt_content(replay, message, [0.0, 0.0, 0.0], planned_path=large_path)
+        self.assertEqual(with_path["rows"], without_path["rows"])
+        self.assertEqual(with_path["planned_path"], {"status": "too_large"})
+        self.assertLessEqual(len(json.dumps({**request, "message": summary, "layout": with_path}, ensure_ascii=False).encode()), 4096)
 
     def test_flight_fails_when_the_feature_armed_without_atlas(self) -> None:
         job_dir, request = self._flight_inputs()
@@ -1004,7 +1139,7 @@ class AAAWorkflowTests(unittest.TestCase):
             patch.object(aaa, "read_job", side_effect=self._mock_jobs),
             patch.object(aaa, "_require_pi_source", return_value="a" * 40),
             patch.object(aaa, "_ssh", return_value="") as ssh,
-            patch.object(aaa, "_pi_disarmed", side_effect=[None, None, None, RuntimeError("status unavailable")]),
+            patch.object(aaa, "_pi_disarmed", side_effect=[None] * 4 + [RuntimeError("status unavailable")]),
             patch.object(aaa, "_start_pi_launch", return_value=(123, PI_TEST_LOG)),
             patch.object(aaa, "_stop_pi_launch"),
             patch.object(aaa, "_copy_pi_log", side_effect=copy_log),
@@ -1291,6 +1426,7 @@ class AAAWorkflowTests(unittest.TestCase):
                                         self._fence(self.settings, "alternative"), self.atlas_setup,
                                         expected_vicon=self.vicon)
         self.assertEqual(flight.call_args.args[1], job / "resume-1")
+        self.assertEqual(flight.call_args.kwargs["status_dir"], job)
         self.assertEqual(result["battery_changes"], [{"battery_percent": 12.0, "artifact_dir": str(job / "flight")}])
 
     def test_portable_pass_requires_selected_profile_and_start_pose(self) -> None:
@@ -1312,11 +1448,13 @@ class AAAWorkflowTests(unittest.TestCase):
         changed = {**scenario, "scenario_deadline_seconds": 60}
         with self.assertRaisesRegex(ValueError, "No complete simulation pass"):
             check(changed, "alternative")
-        # A replay that flew PX4 on GNSS, or on another estimator, does not count for AAA.
-        simulation["inputs"]["px4_parameters"]["EKF2_GPS_CTRL"] = 7
-        self.simulation_path.write_text(json.dumps(simulation))
-        with self.assertRaisesRegex(ValueError, "AAA estimator settings"):
-            check(scenario, "alternative")
+        for name, value in (("EKF2_GPS_CTRL", 7), ("MPC_THR_HOVER", 0.32)):
+            with self.subTest(parameter=name):
+                simulation = self._passing_simulation()
+                simulation["inputs"]["px4_parameters"][name] = value
+                self.simulation_path.write_text(json.dumps(simulation))
+                with self.assertRaisesRegex(ValueError, "matching AAA PX4 settings"):
+                    check(scenario, "alternative")
         # So does one that converted Vicon for PX4 with anything but the ground station's pinned bridge.
         simulation = self._passing_simulation()
         simulation["simulated_vicon"]["px4_bridge"]["revision"] = "c" * 40
@@ -1391,7 +1529,7 @@ class AAAWorkflowTests(unittest.TestCase):
         def disarm(_settings: aaa.Settings, _address: str) -> None:
             nonlocal calls
             calls += 1
-            if calls == 3:
+            if calls == 4:
                 raise RuntimeError("PX4 status unavailable")
 
         with patch.object(aaa, "read_job", side_effect=self._mock_jobs), patch.object(

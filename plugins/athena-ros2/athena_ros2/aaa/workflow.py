@@ -1016,10 +1016,10 @@ def _deployed_checkout(settings: Settings, deployed: dict) -> Path:
     return checkout
 
 
-def _deployment_simulation(settings: Settings, deployed: dict) -> SimulationEvidence:
+def _deployment_simulation(settings: Settings, deployed: dict) -> tuple[SimulationEvidence, dict]:
     evidence = SimulationEvidence(**deployed["simulation_evidence"])
-    _require_simulation_digest(_simulation_result_path(settings, deployed["simulation_result"]), evidence)
-    return evidence
+    result = _require_simulation_digest(_simulation_result_path(settings, deployed["simulation_result"]), evidence)
+    return evidence, result
 
 
 def _fence_configuration(settings: Settings, profile: str) -> dict:
@@ -1077,19 +1077,18 @@ def _scenario_pass(
     result_path = Path(simulation_result)
     result = json.loads(result_path.read_text(encoding="utf-8"))
     inputs = result["inputs"]
-    # The replay must have flown PX4 on the simulated Vicon through AAA's bridge, with the current AAA estimator.
-    estimator = aaa_vision_parameters(settings.platform / "scripts")
+    profile_parameters = aaa_vision_parameters(settings.platform / "scripts")
     bridge = groundstation_pins(settings.platform, (VICON_BRIDGE_SOURCE,))[VICON_BRIDGE_SOURCE]
     used = inputs.get("px4_parameters") or {}
     vicon = result.get("simulated_vicon") or {}
     if (
         not vicon.get("px4_external_vision")
         or (vicon.get("px4_bridge") or {}).get("revision") != bridge.sha
-        or any(used.get(name) != value for name, value in estimator.items())
+        or any(used.get(name) != value for name, value in profile_parameters.items())
     ):
         raise ValueError(
             "The scenario simulation did not fly PX4 on the simulated Vicon through the pinned px4_ros_bridge "
-            "with the AAA estimator settings; replay the scenario again"
+            "with the matching AAA PX4 settings; replay the scenario again"
         )
     if scenario.get("feature_node") and (inputs.get("application_launch") or {}).get("package") != scenario["feature_package"]:
         raise ValueError("The scenario simulation did not launch the deployed feature package")
@@ -1290,7 +1289,7 @@ def prepare(settings: Settings, job_dir: Path, run_id: str, request: dict) -> di
     deployed = _deploy_result(settings, request)
     checkout = _deployed_checkout(settings, deployed)
     scenario_id = _require_identifier(request["scenario_id"], "scenario_id")
-    simulation = _deployment_simulation(settings, deployed)
+    simulation, _ = _deployment_simulation(settings, deployed)
     if scenario_id != simulation.scenario_id:
         raise ValueError("AAA preparation scenario differs from the verified simulation")
     # Staging reads the scenario from the deployed commit, not the working tree.
@@ -1581,7 +1580,98 @@ def _emergency_land(settings: Settings, job_dir: Path, run_id: str, scenario_id:
     return json.loads(result_path.read_text(encoding="utf-8")) if result_path.is_file() else {}
 
 
-def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
+def _planned_flight_path(scenario: dict, fence: dict) -> dict:
+    """Preview declared legs in launch-relative east, north, and up."""
+
+    heading = takeoff_heading_rad(fence)
+    point = (0.0, 0.0, 0.0)
+    segments = []
+    segment = []
+    incomplete = False
+    for step in scenario["steps"]:
+        action = step.get("maneuver", {})
+        kind = action.get("kind")
+        if kind in {"hover", "set_mode", "turn"}:
+            continue
+        if kind == "goto":
+            north, east = waypoint_north_east(action, heading)
+            target = (round(east, 3), round(north, 3), action["altitude_up_m"])
+        elif kind in {"takeoff", "land"} and point is not None:
+            target = (*point[:2], action["altitude_up_m"] if kind == "takeoff" else 0.0)
+        else:
+            # Feature-owned and relative moves depend on measured state. Do not connect across them.
+            incomplete = True
+            point = None
+            segment = []
+            continue
+        if not segment:
+            segment = [point] if point is not None else []
+            segments.append(segment)
+        if not segment or target != segment[-1]:
+            segment.append(target)
+        point = target
+    status = "unavailable" if not segments else "partial" if incomplete else "complete"
+    return {"segments": segments, "status": status}
+
+
+def _layout_prompt_content(
+    replay: dict, message: str, takeoff_pose: list[float] | None = None, *, planned_path: dict | None = None,
+) -> tuple[str, dict | None]:
+    objects = (replay.get("world_layout") or {}).get("objects")
+    rows = []
+    layout = {"message": message, "rows": rows, "omitted": 0}
+    if takeoff_pose is not None:
+        layout.update(frame_id="map", takeoff_pose=takeoff_pose)
+    if objects is None:
+        message += " Object summary unavailable for this replay. Use the agreed layout to check positions and sizes."
+    elif not objects:
+        message += " The replay summary lists no obstacle or fixture geometry."
+    if not objects and takeoff_pose is None:
+        return message, None
+    layout["message"] = message
+    summary = (
+        " Replay objects (F = forward and R = right from takeoff, Z = world height; positive yaw turns left)."
+        if objects else ""
+    )
+    for index, item in enumerate(objects or []):
+        name = " ".join(item["name"].split())
+        forward, right, height = item["position_m"]
+        roll, pitch, yaw = item["rotation_deg"]
+        size = item["size_m"]
+        position = f"F {forward:+z.2f}, R {right:+z.2f}, Z {height:+z.2f} m"
+        if size is None:
+            position = f"model origin {position}"
+        angle = f"{yaw:+z.0f}°"
+        tilt = f", roll {roll:+z.0f}°, pitch {pitch:+z.0f}°" if round(roll) or round(pitch) else ""
+        dimensions = "Unavailable" if size is None else f"{' × '.join(f'{value:.2f}' for value in size)} m"
+        row = {
+            "name": name, "position": position, "size": dimensions, "yaw": angle + tilt,
+            "position_m": item["position_m"], "size_m": size, "rotation_deg": item["rotation_deg"],
+        }
+        size_note = "unavailable. Check the agreed dimensions" if size is None else f"{dimensions} (model X/Y/Z)"
+        line = f" • {name}: {position}; yaw {angle}{tilt}; size {size_note}."
+        # Keep both formats within Atlas's 4096-byte prompt limit, including request metadata and the omission notice.
+        contents = {"message": message + summary + line, "layout": {**layout, "rows": [*rows, row]}}
+        if len(json.dumps(contents, ensure_ascii=False).encode()) > 3800:
+            layout["omitted"] = len(objects) - index
+            summary += f" • {layout['omitted']} more. Check the remaining objects against the agreed layout."
+            break
+        rows.append(row)
+        summary += line
+    message += summary
+    if takeoff_pose is not None and planned_path is not None:
+        contents = {"message": message, "layout": {**layout, "planned_path": planned_path}}
+        # Keep the obstacle evidence if the whole route cannot fit in the same request.
+        layout["planned_path"] = (
+            planned_path if len(json.dumps(contents, ensure_ascii=False).encode()) <= 3800 else {"status": "too_large"}
+        )
+    return message, layout
+
+
+def flight(
+    settings: Settings, job_dir: Path, request: dict, *,
+    status_dir: Path | None = None, evaluation: EvaluationLog | None = None,
+) -> dict:
     prepared = _job_result(settings, request, "prepare")
     deploy_job_id = prepared["deploy_job_id"]
     deployed = _deploy_result(settings, {"deploy_job_id": deploy_job_id})
@@ -1611,14 +1701,34 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     if profile not in FENCE_PROFILES or fence != _fence_configuration(settings, profile):
         raise ValueError("Platform fence differs from the prepared fence; prepare AAA again")
     vicon = _verify_vicon_selection(settings, prepared.get("vicon"))
-    _deployment_simulation(settings, deployed)
+    simulation, replay = _deployment_simulation(settings, deployed)
     package = checked["package_name"]
+    scenario = read_scenario(manifest, scenario_id, package)
     launch_file = checked["pi_launch_file"]
     launch_arguments = checked["pi_launch_arguments"]
     pi_sha = _require_pi_source(
         deployed["repository_path"], deployed["source_sha"], platform_sha=deployed.get("platform_sha"),
     )
     _pi_disarmed(settings, AAA_PI)
+    status_dir = status_dir or job_dir
+    _set_job_phase(status_dir, "confirming_layout")
+    world_sdf = replay["inputs"].get("world_sdf")
+    replay_name = Path(simulation.path).parent.name
+    world = f"{Path(world_sdf).name} from replay {replay_name}" if world_sdf else f"the world from replay {replay_name}"
+    message, layout = _layout_prompt_content(replay, (
+        f"Verify the physical AAA layout for {scenario_id} ({profile} fence) against {world}. "
+        "Check obstacle and fixture positions, sizes, and orientations. "
+        "If the layouts differ or you cannot verify a match, cancel the run."
+    ), fence["takeoff_pose"], planned_path=_planned_flight_path(scenario, fence))
+    prompt_id = _await_dashboard_confirmation(
+        run_id, wait_name="layout_confirmation", confirm="Layout matches", evaluation=evaluation,
+        message=message, layout=layout,
+    )
+    if prompt_id is None:
+        raise _OperatorCancelled("The operator cancelled the AAA layout confirmation")
+    # An operator may take time to inspect the arena. Check disarm again before launching on the Pi.
+    _pi_disarmed(settings, AAA_PI)
+    _set_job_phase(status_dir, "starting_flight", started_at=time.time())
     pid: int | None = None
     remote_log: str | None = None
     artifact = job_dir / "flight"
@@ -1703,6 +1813,9 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
         "prepare_job_id": request["prepare_job_id"],
         "scenario_id": scenario_id,
         "fence_profile": profile,
+        "layout_confirmation": {
+            "prompt_id": prompt_id, "world_sdf": world_sdf, "world_sha256": replay["inputs"]["world_sha256"],
+        },
         "vicon": vicon,
         "runner_result": result,
         "runner_error": runner_error,
@@ -1739,36 +1852,50 @@ def flight(settings: Settings, job_dir: Path, request: dict) -> dict:
     return outcome
 
 
-class _BatteryChangeCancelled(RuntimeError):
+class _OperatorCancelled(RuntimeError):
     pass
 
 
-def _await_battery_change(run_id: str, percent: float, evaluation: EvaluationLog | None = None) -> None:
+def _await_dashboard_confirmation(
+    run_id: str, *, wait_name: str, message: str, confirm: str,
+    evaluation: EvaluationLog | None = None, kind: str = "aaa", layout: dict | None = None,
+) -> str | None:
+    """Return this prompt's ID on confirmation, or None on operator cancellation."""
+
     endpoint = DASHBOARD_URL + "/api/atlas/operator-prompt"
+    label = wait_name.replace("_", " ")
     prompt = {
-        "action": "request", "kind": "battery_change", "run_id": run_id, "id": uuid.uuid4().hex,
-        "message": f"PX4 reports {percent:.1f}% battery. Change it while landed and disarmed, repower the drone, then confirm.",
-        "choices": ["Battery changed", "Cancel run"],
+        "action": "request", "kind": kind, "run_id": run_id, "id": uuid.uuid4().hex,
+        "message": message, "choices": [confirm, "Cancel run"],
     }
-    with urlopen(Request(endpoint, data=json.dumps(prompt).encode(),
+    if layout is not None:
+        prompt["layout"] = layout
+    with urlopen(Request(endpoint, data=json.dumps(prompt, ensure_ascii=False).encode(),
                          headers={"Content-Type": "application/json"}, method="POST"), timeout=5) as response:
         if json.load(response).get("accepted") is not True:
-            raise RuntimeError("Atlas dashboard did not accept the battery change prompt")
-    with measured(evaluation, "battery_change", kind="wait", phase="aaa", interval_id=prompt["id"]) as wait:
+            raise RuntimeError(f"Atlas dashboard did not accept the {label} prompt")
+    with measured(evaluation, wait_name, kind="wait", phase="aaa", interval_id=prompt["id"]) as wait:
         deadline = time.monotonic() + 900
         while time.monotonic() < deadline:
             status = _get_json(endpoint)
             if status.get("run_id") != run_id or status.get("id") != prompt["id"]:
-                raise RuntimeError("The Atlas battery change prompt was superseded")
-            if status.get("answer") == "Battery changed":
-                return
+                raise RuntimeError(f"The Atlas {label} prompt was superseded")
+            if status.get("answer") == confirm:
+                return prompt["id"]
             if status.get("answer") == "Cancel run":
                 wait["outcome"] = "cancelled"
-                break
+                return None
             time.sleep(1)
-        else:
-            raise TimeoutError("The operator did not confirm the Atlas battery change")
-    raise _BatteryChangeCancelled("The operator cancelled the battery change and flight")
+        raise TimeoutError(f"The operator did not confirm the Atlas {label}")
+
+
+def _await_battery_change(run_id: str, percent: float, evaluation: EvaluationLog | None = None) -> None:
+    prompt_id = _await_dashboard_confirmation(
+        run_id, wait_name="battery_change", confirm="Battery changed", kind="battery_change", evaluation=evaluation,
+        message=f"PX4 reports {percent:.1f}% battery. Change it while landed and disarmed, repower the drone, then confirm.",
+    )
+    if prompt_id is None:
+        raise _OperatorCancelled("The operator cancelled the battery change and flight")
 
 
 def _wait_for_pi_disarm(settings: Settings) -> None:
@@ -1791,7 +1918,7 @@ def _flight_with_battery_recovery(
     battery_changes = []
     while True:
         try:
-            outcome = flight(settings, attempt_dir, request)
+            outcome = flight(settings, attempt_dir, request, status_dir=job_dir, evaluation=evaluation)
         except Exception:
             if battery_changes and (attempt_dir / "outcome.json").is_file():
                 outcome = json.loads((attempt_dir / "outcome.json").read_text(encoding="utf-8"))
@@ -2138,7 +2265,7 @@ def run_job(request_path: Path) -> None:
             _write_json(status_path, {"job_id": job_id, "kind": kind, "state": "succeeded", "result": result})
             outcome = "passed"
         except Exception as exc:
-            if isinstance(exc, _BatteryChangeCancelled):
+            if isinstance(exc, _OperatorCancelled):
                 outcome = "cancelled"
             elif isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
                 outcome = "timeout"

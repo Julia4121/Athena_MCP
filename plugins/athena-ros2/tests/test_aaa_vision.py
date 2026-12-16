@@ -39,12 +39,13 @@ def _platform(root: Path) -> Path:
     return root
 
 
-def test_estimator_settings_come_from_the_launcher_without_importing_it(tmp_path):
+def test_px4_settings_come_from_the_launcher_without_importing_it(tmp_path):
     scripts = _platform(tmp_path)
     assert aaa_vision_parameters(scripts) == {
         "EKF2_EV_CTRL": 11, "EKF2_HGT_REF": 3, "COM_ARM_WO_GPS": 1, "EKF2_BARO_CTRL": 0, "EKF2_GPS_CTRL": 0,
         "COM_ARM_BAT_MIN": 0.35, "BAT_LOW_THR": 0.25, "BAT_CRIT_THR": 0.15, "BAT_EMERGEN_THR": 0.03,
         "COM_LOW_BAT_ACT": 2, "COM_FLTT_LOW_ACT": 1, "RTL_RETURN_ALT": 1.5, "RTL_DESCEND_ALT": 1.5,
+        "MPC_THR_HOVER": 0.31,
     }
     assert aaa_vicon_origin(scripts) == (47.4023749, 8.6114852, 0.0)
 
@@ -57,11 +58,12 @@ def test_a_launcher_without_external_vision_is_rejected(tmp_path):
         aaa_vision_parameters(scripts)
 
 
-def test_a_launcher_without_the_battery_rules_is_rejected(tmp_path):
+@pytest.mark.parametrize("name", ["COM_ARM_BAT_MIN", "MPC_THR_HOVER"])
+def test_a_launcher_missing_a_required_preflight_parameter_is_rejected(tmp_path, name):
     scripts = _platform(tmp_path)
     path = scripts / "aaa_launching/prepare_px4_vicon_room.py"
-    path.write_text(path.read_text().replace('"COM_ARM_BAT_MIN"', '"COM_ARM_OTHER"'))
-    with pytest.raises(ValueError, match="does not set COM_ARM_BAT_MIN"):
+    path.write_text(path.read_text().replace(f'"{name}"', '"UNRELATED_PARAM"'))
+    with pytest.raises(ValueError, match=f"does not set {name}"):
         aaa_vision_parameters(scripts)
 
 

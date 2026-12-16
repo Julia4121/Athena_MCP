@@ -865,6 +865,21 @@ def _run_environment(run: _Run, base_env: dict[str, str], scaffold: Path, drone:
     return environment
 
 
+def _replay_world_layout(world: Path, spawn: SpawnPose, environment: dict[str, str]) -> dict:
+    # The system Python has Gazebo's bindings. Give the helper the replay's model search paths.
+    try:
+        described = subprocess.run(
+            ["/usr/bin/python3", str(Path(__file__).with_name("layout.py")), str(world)],
+            input=spawn.model_dump_json(),
+            env={**environment, "SDF_PATH": environment.get("GZ_SIM_RESOURCE_PATH") or environment.get("SDF_PATH", "")},
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        return json.loads(described.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        detail = exc.stderr if isinstance(exc, subprocess.CalledProcessError) else str(exc)
+        return {"error": (detail or str(exc)).strip()[-1600:]}
+
+
 def _start_bringup(
     run: _Run, drone: Path, world: Path, spawn_pose: SpawnPose,
     parameters: dict[str, int | float], headed: bool,
@@ -1294,6 +1309,7 @@ def run_test(
         run.env = _run_environment(run, base_env, scaffold, drone, world)
         if atlas is not None:
             run.env["ATHENA_REPLAY_WORLD_SHA256"] = result["inputs"]["world_sha256"]
+            result["world_layout"] = _replay_world_layout(effective_world, spawn_pose, run.env)
         _start_bringup(run, effective_drone, effective_world, spawn_pose, parameters, headed)
         if atlas is not None:
             _start_vicon_relay(run)

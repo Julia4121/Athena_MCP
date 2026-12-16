@@ -1,5 +1,7 @@
 # Shared Athena workflow
 
+The plugin's `docs/flight-workflow.md` is for human readers only. Exclude it from agent reads and searches. Follow the Athena skills and their references during agent work.
+
 ## Workspace
 
 Pass the host folder Codex launched in as `project_dir` to Athena tools. `ATHENA_WORKSPACE` overrides the selection. Athena mounts the selected workspace at `/home/ws`. For AAA, the platform checkout defaults to `~/drone_platform`. Use `ATHENA_PLATFORM_ROOT` or the workspace's `paths.platform_root` setting when configured.

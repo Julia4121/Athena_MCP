@@ -10,7 +10,7 @@ Pass the agreed world and spawn pose to `run_simulation_test`. Set `background=t
 ["python3", "-m", "atlas_bringup.simulate_scenario", "/home/ws/src/my_feature/athena/aaa/my_scenario/manifest.json", "--fence-profile", "original"]
 ```
 
-Athena starts simulated Vicon through the pinned bridge and uses the matching AAA estimator, battery, and Return settings. The replay verifies startup, publisher ownership, joystick selection, PX4 pre-arm health, an acknowledged application supervisor heartbeat, and fresh landed telemetry before Atlas arms in Position. Portable scenarios and Python scenarios with `"monitor_flight_health": true` load the saved polygon. [Replay runner](../../../ros_packages/atlas_bringup/atlas_bringup/simulate_scenario.py)
+Athena starts simulated Vicon through the pinned bridge and uses the matching AAA estimator, battery, Return, and hover thrust settings. The replay verifies startup, publisher ownership, joystick selection, PX4 pre-arm health, an acknowledged application supervisor heartbeat, and fresh landed telemetry before Atlas arms in Position. Portable scenarios and Python scenarios with `"monitor_flight_health": true` load the saved polygon. [Replay runner](../../../ros_packages/atlas_bringup/atlas_bringup/simulate_scenario.py)
 
 A qualifying replay passes Atlas startup and scenario assertions, verifies airborne telemetry, touchdown and disarm, and records `flight_completion.recovery_attempted=false` and the clean install under `artifacts.workspace_install`. Keep `result.json`, `scenario_pass.json`, logs, and the bag. For an agreed PX4 response, use `test_kind="failsafe"` and record the response window and supervised recovery separately. Keep extra worlds, obstacles, or faults in separate runs. Rerun when the feature revision, scenario, launch, world or fixtures, fence, hashed Atlas flight code, bridge pin, or matched PX4 settings change.
 
@@ -23,6 +23,14 @@ If preflight reports `hotspot_switch_required`, verify the laptop has the `Drone
 ## Bench supervision
 
 Prefer `expected_publishers` with topic-to-node mappings. Use `expected_topics` when node names are unavailable. The `observe_seconds` window starts after the arming watch sees disarmed PX4 status and the expected publishers appear. The supervisor stops the application and fails the check if PX4 arms or its status is absent for more than 5 s. Verify the launch stopped and PX4 is disarmed.
+
+## Layout confirmation
+
+Atlas names the Gazebo replay and shows the layout in a table with one row per object and columns for position, size, and yaw. The rows come from `world_layout.objects` in the replay's `result.json`. F and R are forward and right offsets from takeoff. Z is height in the Gazebo world frame. Sizes are bounding dimensions along the object's model axes, derived from collision geometry or visual geometry where a link has no collision. If dimensions are unavailable, Atlas displays the model origin. Check those dimensions and any omitted entries against the agreed layout.
+
+While the layout prompt is open, the Atlas room map shows the saved AAA takeoff point and heading, plus the replay obstacle bounds in 2D and 3D. The 3D view zooms to frame the layout and restores the operator's prior camera when the prompt closes. Atlas plots objects with unavailable dimensions as points. Use the map to compare positions with the physical setup before confirming.
+
+In 3D, the dashed planned path connects declared takeoff, waypoint, and landing targets from the staged scenario. Atlas leaves gaps for application-controlled flight and moves that depend on measured position. Use the agreed scenario to check the route where the preview is partial or unavailable.
 
 ## Flight safeguards
 

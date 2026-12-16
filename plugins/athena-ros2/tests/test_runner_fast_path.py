@@ -317,11 +317,13 @@ def test_preflight_requires_spherical_coordinates_for_simulated_sensors(tmp_path
     assert ("navsat" in str(error.value)) == navsat
 
 
-def test_aaa_replay_rejects_px4_parameters_that_change_the_vicon_estimator(monkeypatch, tmp_path):
+def test_aaa_replay_requires_matching_px4_profile_parameters(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "_require_executable", lambda *_args: None)
     monkeypatch.setattr(runner, "_resolve_drone_sdf", lambda *_args: tmp_path / "drone.sdf")
     monkeypatch.setattr(runner, "_preflight", lambda *_args, **_kwargs: set())
-    monkeypatch.setattr(runner, "aaa_vision_parameters", lambda: {"EKF2_EV_CTRL": 15, "EKF2_GPS_CTRL": 0})
+    monkeypatch.setattr(runner, "aaa_vision_parameters", lambda: {
+        "EKF2_EV_CTRL": 15, "EKF2_GPS_CTRL": 0, "MPC_THR_HOVER": 0.30,
+    })
 
     def check(parameters, aaa=True):
         return runner._check_inputs(
@@ -332,9 +334,14 @@ def test_aaa_replay_rejects_px4_parameters_that_change_the_vicon_estimator(monke
         check({"EKF2_GPS_CTRL": 7, "MPC_XY_VEL_MAX": 1.0})
     with pytest.raises(ValueError, match="must not change COM_RC_IN_MODE"):
         check({"COM_RC_IN_MODE": 4})
+    with pytest.raises(ValueError, match="must not change MPC_THR_HOVER"):
+        check({"MPC_THR_HOVER": 0.31})
     # Restating the AAA value, tuning other parameters, or a non-AAA run are all allowed.
     assert check({"EKF2_EV_CTRL": 15, "MPC_XY_VEL_MAX": 1.0})["EKF2_GPS_CTRL"] == 0
     assert check({})["COM_RC_IN_MODE"] == 1
+    assert check({})["MPC_THR_HOVER"] == 0.30
+    assert check({"MPC_THR_HOVER": 0.30})["MPC_THR_HOVER"] == 0.30
+    assert check({}, aaa=False)["MPC_THR_HOVER"] == 0.31
     assert check({"EKF2_GPS_CTRL": 7}, aaa=False)["EKF2_GPS_CTRL"] == 7
 
 

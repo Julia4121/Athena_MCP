@@ -25,7 +25,7 @@ DEV_DRONE_PX4_PARAMETERS: dict[str, int | float] = {
     "SIM_GZ_EC_MAX2": 2105,
     "SIM_GZ_EC_MAX3": 2105,
     "SIM_GZ_EC_MAX4": 2105,
-    "MPC_THR_HOVER": 0.32,
+    "MPC_THR_HOVER": 0.31,
     "BAT1_N_CELLS": 4,
     "BAT1_V_CHARGED": 4.05,
     "BAT1_V_EMPTY": 3.6,

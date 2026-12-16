@@ -1,6 +1,6 @@
 # Fault-testing evidence
 
-Use `test_kind="failsafe"` for a planned PX4 response. The fault injection and parameter examples below are for Gazebo-only runs. Set simulation fault parameters in `px4_parameters` before startup and verify the applied values in the PX4 log. For a planned fault in an AAA replay, preserve the matched estimator, battery, and Return settings. Exercise the agreed response and supervised recovery in the committed scenario. [AAA replay](../../ros2-aaa-testing/SKILL.md#simulate-the-scenario)
+Use `test_kind="failsafe"` for a planned PX4 response. The fault injection and parameter examples below are for Gazebo-only runs. Set simulation fault parameters in `px4_parameters` before startup and verify the applied values in the PX4 log. For a planned fault in an AAA replay, preserve the matched estimator, battery, Return, and hover thrust settings. Exercise the agreed response and supervised recovery in the committed scenario. [AAA replay](../../ros2-aaa-testing/SKILL.md#simulate-the-scenario)
 
 ## Battery
 
