@@ -242,11 +242,11 @@ def execute_maneuver(
         method = action.get("method", "native")
         result = flight.takeoff(
             action["altitude_up_m"], method=method,
-            mode=action["mode"] if method == "stick" else None, timeout_seconds=remaining(),
+            mode=action["mode"], timeout_seconds=remaining(),
         )
-        result["mode_change"] = flight.set_mode(
-            action["mode"], timeout_seconds=remaining()
-        )
+        if method == "stick":
+            # Capture the measured hover for the next maneuver after the stick climb.
+            result["mode_change"] = flight.set_mode(action["mode"], timeout_seconds=remaining())
         if result_arm is not None:
             result["rearm"] = True
         return result

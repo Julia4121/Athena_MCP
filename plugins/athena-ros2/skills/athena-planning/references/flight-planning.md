@@ -15,6 +15,8 @@ Check whether the sensors, localization, control mode, and operating conditions 
 
 ## Write the flight steps
 
-Record the steps in order with frames, units, and realistic time budgets. Start with ±0.15 m for height checks after native takeoff. For tighter checks, measure the settled height and flag that a tight `goto` can time out when Position leaves small height errors to PX4.
+Record the steps in order with frames, units, and realistic time budgets. For an Atlas-piloted takeoff into a Position hover, plan PX4 native takeoff followed by the Position handoff at the settled height. For takeoff and hover checks in Position, Altitude, or Stabilized, start with ±0.25 m vertically and 0.30 m horizontally when the maneuver and flight limits allow it. Check clearance for the next maneuver from the measured hover. Keep the sticks neutral during the Position hover and reserve `goto` for planned repositioning. Use stick takeoff when the test calls for pilot stick inputs during liftoff.
+
+Use the settled altitude for level Position travel and returns. Agree on an independent height tolerance, starting at ±0.25 m when the task and flight limits allow it. [Level Position flight](../../ros2-gazebo-testing/references/flight-session.md#test-owned-flight-control)
 
 End ordinary flights with PX4-confirmed touchdown and disarm. For planned failsafes, agree on the trigger, expected response, observation window, and recovery. For AAA and its replay, plan supervised recovery through touchdown and disarm. [FlightSession behavior](../../ros2-gazebo-testing/references/flight-session.md#test-owned-flight-control)

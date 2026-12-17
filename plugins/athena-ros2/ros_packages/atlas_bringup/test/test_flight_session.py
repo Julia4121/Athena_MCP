@@ -24,6 +24,7 @@ from atlas_bringup.flight_px4 import (
     route_pose,
     vertical_stick,
 )
+from atlas_bringup.portable_maneuvers import execute_maneuver
 from px4_msgs.msg import (
     ManualControlSetpoint,
     OffboardControlMode,
@@ -177,6 +178,41 @@ def _px4_vertical_speed(stick: float) -> float:
 def test_position_throttle_requests_the_intended_vertical_speed(up_velocity):
     assert _px4_vertical_speed(vertical_stick(up_velocity)) == pytest.approx(up_velocity, abs=1e-4)
     assert vertical_stick(0.0) == 0.0
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_position_corrects_sustained_height_drift_with_one_long_input(monkeypatch, direction):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(atlas_flight, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    with FlightSession(FakeNode(), simulation=True, spin=False) as session:
+        session._mode = "position"
+
+        def throttle(now, error):
+            clock.now = now
+            return session._position_hold_height_stick(direction * error, 1.0)
+
+        assert throttle(0.0, 0.20) == 0.0
+        assert throttle(1.0, 0.30) == 0.0
+        assert throttle(2.0, 0.24) == 0.0
+        assert throttle(3.0, 0.30) == 0.0
+        assert throttle(4.49, 0.30) == 0.0
+        correction = throttle(4.5, 0.30)
+        assert _px4_vertical_speed(correction) == pytest.approx(direction * 0.15)
+        assert throttle(6.25, 0.16) == correction
+        assert throttle(6.5, 0.30) == 0.0
+        assert throttle(11.5, 0.30) == 0.0
+        assert throttle(13.0, 0.30) == correction
+        assert throttle(13.5, 0.10) == 0.0
+
+
+def test_position_height_change_tapers_to_a_small_climb_rate():
+    with FlightSession(FakeNode(), simulation=True, spin=False) as session:
+        session._mode = "position"
+        faster = _px4_vertical_speed(session._position_height_stick(0.20, 0.0))
+        slower = _px4_vertical_speed(session._position_height_stick(0.09, 0.0))
+        assert faster == pytest.approx(0.12)
+        assert slower == pytest.approx(0.01)
+        assert session._position_height_stick(0.07, 0.0) == 0.0
 
 
 def test_manual_messages_come_from_atlas_and_allow_minimum_arming_throttle():
@@ -371,12 +407,63 @@ def test_a_gazebo_flight_takes_off_moves_holds_and_lands(isolated):
         assert {message.source_component for message in node.published("/fmu/in/vehicle_command")} == {191}
 
 
+def test_level_position_goto_accepts_height_within_the_requested_band(isolated, monkeypatch):
+    with flight_session(FlightPolicy.open()) as (session, px4, node):
+        session.wait_ready()
+        session.takeoff(1.0, mode="position")
+        hover_down = px4.z
+        original_goal = px4._goal
+
+        def level_goal():
+            goal = original_goal()
+            if goal is not None:
+                # Model PX4 retaining its entry altitude during lateral travel.
+                return goal[0], goal[1], hover_down, goal[3]
+            return None
+
+        monkeypatch.setattr(px4, "_goal", level_goal)
+        before = len(node.published("/fmu/in/manual_control_input"))
+        session.goto(
+            Pose(0.5, 0.0, 1.26), tolerance_m=0.12, height_tolerance_m=0.30, settling_seconds=2.0,
+        )
+        sticks = node.published("/fmu/in/manual_control_input")[before:]
+        assert sticks and px4.x == pytest.approx(0.5, abs=0.12)
+        assert all(message.throttle == 0.0 for message in sticks)
+
+
 def test_a_stick_takeoff_climbs_under_the_aaa_replay_policy():
     with flight_session() as (session, px4, _node):
         _aaa_replay_start(session)
         result = session.takeoff(1.0, method="stick")
         assert result["method"] == "stick" and result["mode"] == "position"
         assert -px4.z == pytest.approx(1.0, abs=0.25)
+
+
+@pytest.mark.parametrize("portable", [False, True], ids=["python", "portable"])
+def test_native_takeoff_hands_off_to_position_from_a_settled_hover_short_of_target(
+    isolated, monkeypatch, portable
+):
+    with flight_session(FlightPolicy.open()) as (session, px4, _node):
+        original_goal = px4._goal
+
+        def goal():
+            target = original_goal()
+            if px4.mode == "takeoff":
+                return target[0], target[1], target[2] + 0.20, target[3]
+            return target
+
+        monkeypatch.setattr(px4, "_goal", goal)
+        if portable:
+            takeoff = execute_maneuver(
+                session, {"kind": "takeoff", "altitude_up_m": 1.0, "mode": "position"},
+                time.monotonic() + 8.0,
+            )
+        else:
+            takeoff = session.takeoff(1.0, mode="position", timeout_seconds=8.0)
+        assert takeoff["measured_up_m"] == pytest.approx(0.80, abs=0.01)
+        assert takeoff["mode_change"]["mode"] == "position"
+        assert session.pose().up_m == pytest.approx(0.80, abs=0.01)
+        assert px4.mode == "position"
 
 
 def test_hold_counts_px4_time_not_wall_time(isolated):

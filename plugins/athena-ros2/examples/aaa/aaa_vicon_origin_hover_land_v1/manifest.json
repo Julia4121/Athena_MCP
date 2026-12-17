@@ -6,7 +6,7 @@
       "scenario_id": "aaa_vicon_origin_hover_land_v1",
       "feature_package": "example_feature",
       "name": "AAA 0.75 m origin hover",
-      "objective": "Take off at the Vicon origin, hold 3 s within 0.15 m, land, and disarm.",
+      "objective": "Take off at the Vicon origin, hold a steady Position hover for 3 s, land, and disarm.",
       "scenario_deadline_seconds": 120,
       "steps": [
         {
@@ -27,8 +27,8 @@
             "kind": "hover",
             "mode": "position",
             "duration_seconds": 3,
-            "maximum_drift_m": 0.15,
-            "height_tolerance_m": 0.15
+            "maximum_drift_m": 0.30,
+            "height_tolerance_m": 0.25
           }
         },
         {
@@ -41,7 +41,7 @@
         }
       ],
       "success_criteria": [
-        "Atlas holds 3 continuous seconds within 0.15 m of the takeoff point at 0.75 m, then confirms touchdown and disarm."
+        "Atlas holds 3 continuous seconds within 0.30 m horizontally and 0.25 m vertically of the settled hover, then confirms touchdown and disarm."
       ],
       "failure_criteria": [
         "PX4 or Vicon telemetry is stale or invalid, PX4 reports a failsafe, or a step exceeds its budget."

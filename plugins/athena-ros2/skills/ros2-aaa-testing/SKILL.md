@@ -41,13 +41,19 @@ Commit `athena/aaa/<scenario_id>/manifest.json` in the feature repository. Its `
 
 Use `recording_topics` entries with `topic` and ROS `message_type`, such as `px4_msgs/msg/VehicleLocalPosition`. Atlas resolves the installed PX4 topic version. Record feature inputs and outputs alongside Vicon or PX4 telemetry for motion and modes.
 
+For an Atlas-piloted takeoff into Position hover, use PX4 native takeoff in both replay and flight. Switch to Position at the settled height and check the measured height against the agreed tolerance without commanding a post-takeoff `goto` or throttle correction. Select stick takeoff only when the test calls for pilot stick inputs during liftoff.
+
+For Position, Altitude, and Stabilized hover checks, use the [flight planning tolerances](../athena-planning/references/flight-planning.md#write-the-flight-steps) and verify clearance for the next maneuver from the measured hover.
+
 ### Portable maneuvers
 
-Put a `maneuver` in every step. Start on the ground and finish landed and disarmed. For an application-owned leg, use `feature_phase` and the fully qualified `feature_node`. List application-selected modes in `allowed_modes`, choose a smaller region if needed, and describe the return of control. Leave at least 15 s in the step budget beyond the feature duration. Set `ends_landed: true` when the phase ends on the ground. [Maneuver examples](../../examples/aaa/README.md) · [Hand-off rules](../ros2-gazebo-testing/references/flight-session.md#application-owned-flight-feature-phases)
+Put a `maneuver` in every step. Start on the ground and finish landed and disarmed. For a native Position-hover takeoff, use `"kind": "takeoff"`, `"method": "native"`, and `"mode": "position"`. For an application-owned leg, use `feature_phase` and the fully qualified `feature_node`. List application-selected modes in `allowed_modes`, choose a smaller region if needed, and describe the return of control. Leave at least 15 s in the step budget beyond the feature duration. Set `ends_landed: true` when the phase ends on the ground. [Maneuver examples](../../examples/aaa/README.md) · [Hand-off rules](../ros2-gazebo-testing/references/flight-session.md#application-owned-flight-feature-phases)
 
 ### Python scenarios
 
 Place `scenario.py` beside the manifest and define `run(context, scenario)`. Use `context.run_step(step_id, callback)` in manifest order and raise when a check fails or lacks evidence. Use `context.node` for subscriptions, `wait_for_condition()` for timed observations, `context.event()` for measurements in `steps.jsonl`, and `context.artifact_dir` for files. Set `"monitor_flight_health": true` when using `context.flight` with the verified launch origin and saved polygon. See the [scenario API](../../ros_packages/atlas_bringup/atlas_bringup/scenario_context.py) and [flight session](../../ros_packages/atlas_bringup/atlas_bringup/flight.py). Script nominal pilot actions in the scenario. Reserve `ask_operator()` for agreed operator decisions, such as a physical re-arm. Replay prompts select their first choice.
+
+Use `flight.takeoff(up_m, method="native", mode="position")` for a native Position-hover takeoff. Check `flight.pose().up_m` against the agreed height tolerance after the mode switch. If the scenario waits in Position before the next maneuver, use `flight.park()` to keep Atlas's sticks neutral and observe the hover from telemetry.
 
 ## Simulate the scenario
 

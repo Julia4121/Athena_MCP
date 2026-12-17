@@ -59,6 +59,7 @@ from .flight_px4 import (
     route_lengths,
     route_pose,
     valid_position,
+    vertical_stick,
     within_target_tolerance,
     wrap,
 )
@@ -117,10 +118,15 @@ class FlightSession:
     POSITION_STICK_MIN = 0.14
     POSITION_ERROR_DEADBAND_M = 0.05
     POSITION_HEIGHT_DEADBAND_M = 0.08
-    POSITION_HEIGHT_RECOVERY_M = 0.20
-    POSITION_HEIGHT_PULSE_STICK = 0.24
-    POSITION_HEIGHT_PULSE_SECONDS = 0.55
-    POSITION_HEIGHT_RETRY_SECONDS = 1.8
+    POSITION_HEIGHT_RECOVERY_M = 0.25
+    POSITION_HEIGHT_DRIFT_SECONDS = 1.5
+    POSITION_HEIGHT_RECOVERY_SPEED_MPS = 0.15
+    POSITION_HEIGHT_PULSE_SECONDS = 2.0
+    POSITION_HEIGHT_RETRY_SECONDS = 5.0
+    ALTITUDE_HEIGHT_RECOVERY_M = 0.20
+    ALTITUDE_HEIGHT_PULSE_STICK = 0.24
+    ALTITUDE_HEIGHT_PULSE_SECONDS = 0.55
+    ALTITUDE_HEIGHT_RETRY_SECONDS = 1.8
     POSITION_STICK_SLEW_PER_S = 0.7
     MAX_POSITION_THROTTLE = 0.35
     MIN_STABILIZED_THROTTLE = -0.15
@@ -258,6 +264,7 @@ class FlightSession:
         self._stabilized_trim_at = time.monotonic()
         self._stabilized_transition = False
         self._position_height_move = False
+        self._position_height_drift: tuple[float, float] | None = None
         self._position_height_pulse_axis = 0.0
         self._position_height_pulse_until = 0.0
         self._position_height_retry_at = 0.0
@@ -777,8 +784,6 @@ class FlightSession:
     def _position_height_stick(
         self, error_m: float, down_position_rate_mps: float
     ) -> float:
-        # Deliberate height changes need a continuous command until PX4 reaches
-        # the new target. The hold path below leaves PX4's height loop alone.
         if abs(error_m) <= self.POSITION_HEIGHT_DEADBAND_M:
             return 0.0
         correction = error_m + 0.6 * down_position_rate_mps
@@ -787,28 +792,29 @@ class FlightSession:
             or abs(correction) <= self.POSITION_HEIGHT_DEADBAND_M
         ):
             return 0.0
+        demand = abs(correction) - self.POSITION_HEIGHT_DEADBAND_M
+        if self._mode == "position":
+            # Match PX4's stick shaping so an intentional height change can
+            # slow down near the target without a minimum climb-rate step.
+            return clamp(vertical_stick(math.copysign(demand, error_m)), self.MAX_POSITION_THROTTLE)
         return math.copysign(
-            min(
-                self.MAX_POSITION_THROTTLE,
-                self.POSITION_STICK_MIN
-                + abs(correction)
-                - self.POSITION_HEIGHT_DEADBAND_M,
-            ),
+            min(self.MAX_POSITION_THROTTLE, self.POSITION_STICK_MIN + demand),
             correction,
         )
 
     def _position_hold_height_stick(self, error_m: float, target_up_m: float) -> float:
-        # Position and Altitude modes capture a height hold at centered
-        # throttle. Brief pulses recover drift without continually moving that
-        # setpoint during horizontal travel. Limit the trigger near the floor
-        # or operational ceiling so a correction has clearance.
+        # PX4 holds height at centered throttle. Correct persistent Position
+        # drift slowly and leave PX4 time to settle before checking again.
+        # Keep the correction trigger inside the floor and ceiling margins.
+        position = self._mode == "position"
         now = time.monotonic()
         trigger_m = min(
-            self.POSITION_HEIGHT_RECOVERY_M,
+            self.POSITION_HEIGHT_RECOVERY_M if position else self.ALTITUDE_HEIGHT_RECOVERY_M,
             max(0.0, target_up_m) / 2,
             max(0.0, self._max_up_from_launch() - target_up_m) / 2,
         )
         if trigger_m <= 0:
+            self._position_height_drift = None
             return 0.0
         if now < self._position_height_pulse_until:
             if (
@@ -819,12 +825,24 @@ class FlightSession:
                 return 0.0
             return self._position_height_pulse_axis
         if now < self._position_height_retry_at or abs(error_m) < trigger_m:
+            self._position_height_drift = None
             return 0.0
-        self._position_height_pulse_axis = math.copysign(
-            self.POSITION_HEIGHT_PULSE_STICK, error_m
-        )
-        self._position_height_pulse_until = now + self.POSITION_HEIGHT_PULSE_SECONDS
-        self._position_height_retry_at = now + self.POSITION_HEIGHT_RETRY_SECONDS
+        if position:
+            direction = math.copysign(1.0, error_m)
+            drift = self._position_height_drift
+            if drift is None or drift[0] != direction:
+                self._position_height_drift = (direction, now)
+                return 0.0
+            if now - drift[1] < self.POSITION_HEIGHT_DRIFT_SECONDS:
+                return 0.0
+            self._position_height_drift = None
+            self._position_height_pulse_axis = vertical_stick(direction * self.POSITION_HEIGHT_RECOVERY_SPEED_MPS)
+            self._position_height_pulse_until = now + self.POSITION_HEIGHT_PULSE_SECONDS
+            self._position_height_retry_at = self._position_height_pulse_until + self.POSITION_HEIGHT_RETRY_SECONDS
+        else:
+            self._position_height_pulse_axis = math.copysign(self.ALTITUDE_HEIGHT_PULSE_STICK, error_m)
+            self._position_height_pulse_until = now + self.ALTITUDE_HEIGHT_PULSE_SECONDS
+            self._position_height_retry_at = now + self.ALTITUDE_HEIGHT_RETRY_SECONDS
         return self._position_height_pulse_axis
 
     def _hover_thrust(self) -> float | None:
@@ -1377,6 +1395,7 @@ class FlightSession:
         self._target = (position.x, position.y, position.z, position.heading)
         self._override = None
         self._position_height_move = False
+        self._position_height_drift = None
         self._position_height_pulse_until = 0.0
         self._position_height_retry_at = 0.0
         if entering_stabilized:
@@ -1661,13 +1680,16 @@ class FlightSession:
                 raise RuntimeError("A Stabilized stick takeoff is allowed only in simulation-only tests")
             self.arm("position" if method == "native" else (mode or "position"))
         if method == "native":
-            result = self._native_takeoff(up_m, deadline)
+            height_tolerance_m = 0.25 if mode in MANUAL_MODES else 0.15
+            result = self._native_takeoff(up_m, deadline, height_tolerance_m=height_tolerance_m)
             if mode is not None:
                 result["mode_change"] = self.set_mode(mode, timeout_seconds=max(0.001, deadline - time.monotonic()))
             return result
         return self._stick_takeoff(up_m, mode or self._mode or "position", speed_mps, deadline)
 
-    def _native_takeoff(self, up_m: float, deadline: float) -> dict[str, Any]:
+    def _native_takeoff(
+        self, up_m: float, deadline: float, *, height_tolerance_m: float
+    ) -> dict[str, Any]:
         self._require_active(check_mode=False)
         landed = self._sample("landed", 3)
         home = self._sample("home")
@@ -1732,10 +1754,9 @@ class FlightSession:
         if not acknowledged and not self._native_takeoff_started():
             raise TimeoutError("PX4 did not acknowledge native takeoff")
         goal_z = self._origin[2] - up_m
-        # PX4 can settle slightly short of its AMSL setpoint. Accept the height
-        # it settles at without making this helper stricter than routine
-        # scenario height criteria or accepting a fence-margin overshoot.
-        height_tolerance_m = min(0.15, 0.25 * up_m)
+        # Scale the tolerance down for low takeoffs so the aircraft must
+        # complete most of the requested climb before the mode handoff.
+        height_tolerance_m = min(height_tolerance_m, 0.25 * up_m)
         min_up_m = up_m - height_tolerance_m
         max_up_m = min(self._max_up_from_launch(), up_m + height_tolerance_m)
         # Return only once the climb has stopped. PX4 approaches the takeoff
@@ -1805,11 +1826,14 @@ class FlightSession:
             self._target = (current.x, current.y, current.z, current.heading)
             self._await(lambda: self._is_landed() is False, max(0.001, min(3.0, deadline - time.monotonic())),
                         "PX4 airborne state after liftoff")
+        tolerance_m = 0.30 if mode in MANUAL_MODES else 0.25
+        if self.policy.max_tolerance_m is not None:
+            tolerance_m = min(tolerance_m, self.policy.max_tolerance_m)
         try:
             result = self.goto(
                 Pose(current.x - self._origin[0], current.y - self._origin[1], up_m),
                 speed_mps=speed,
-                tolerance_m=min(0.25, self.policy.max_tolerance_m or 0.25) if mode != "stabilized" else 0.1,
+                tolerance_m=tolerance_m,
                 timeout_seconds=max(0.001, deadline - time.monotonic()),
             )
         except TimeoutError as exc:
@@ -1856,13 +1880,25 @@ class FlightSession:
         target = self._absolute(pose)
         start = (current.x, current.y, current.z)
         horizontal_distance = math.hypot(target[0] - start[0], target[1] - start[1])
-        vertical_distance = abs(target[2] - start[2])
+        target_down = target[2]
+        if (
+            self._mode == "position"
+            and horizontal_distance > tolerance_m
+            and height_tolerance_m is not None
+            and abs(target_down - start[2]) <= height_tolerance_m
+        ):
+            # Fly at the current height if the caller already accepts it.
+            # The final check still uses the requested waypoint and tolerance.
+            target_down = start[2]
+        vertical_distance = abs(target_down - start[2])
         self._position_height_move = (
             self._mode in {"position", "altitude"} and vertical_distance > 0.15
         )
         if self._position_height_move:
+            self._position_height_drift = None
             self._position_height_pulse_until = 0.0
-            self._position_height_retry_at = 0.0
+            if self._mode == "altitude":
+                self._position_height_retry_at = 0.0
         started = time.monotonic()
         settled_at: float | None = None
         maximum_error = 0.0
@@ -1885,7 +1921,7 @@ class FlightSession:
                 self._target = (
                     start[0] + horizontal_fraction * (target[0] - start[0]),
                     start[1] + horizontal_fraction * (target[1] - start[1]),
-                    start[2] + vertical_fraction * (target[2] - start[2]),
+                    start[2] + vertical_fraction * (target_down - start[2]),
                     target[3],
                 )
                 error = math.dist((current.x, current.y, current.z), target[:3])
@@ -1965,6 +2001,9 @@ class FlightSession:
         self._position_height_move = self._mode in {"position", "altitude"} and any(
             abs(a[2] - b[2]) > 0.15 for a, b in zip(route, route[1:])
         )
+        if self._position_height_move:
+            self._position_height_drift = None
+            self._position_height_pulse_until = 0.0
         lookahead = max(tolerance_m, min(1.0, 1.5 * speed_mps))
         progress = 0.0
         maximum_error = 0.0
@@ -2663,6 +2702,8 @@ class FlightSession:
             # A moving manual stick can cancel PX4 Auto Land and return to
             # Position mode, even after PX4 accepted the Land command.
             self._target = None
+            self._position_height_drift = None
+            self._position_height_pulse_until = 0.0
             return
         current = self._sample("local", 1)
         if current is not None and self._valid_position(current):
