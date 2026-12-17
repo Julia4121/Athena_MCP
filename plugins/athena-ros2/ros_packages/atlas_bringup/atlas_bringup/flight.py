@@ -703,6 +703,18 @@ class FlightSession:
         arm_deadline = self._deadline(self.ARM_TIMEOUT_SECONDS)
         try:
             self._arming_throttle = mode == "stabilized"
+            if self._arming_throttle:
+                # PX4 checks the selected stick sample at the arm command.
+                # Wait for the low-throttle publication to reach PX4 first.
+                self._await(
+                    lambda: (
+                        self.manual_ready()
+                        and (selected := self._sample("manual", 1.0)) is not None
+                        and selected.throttle <= -0.95
+                    ),
+                    max(0.001, min(3.0, arm_deadline - time.monotonic())),
+                    "PX4 selection of minimum arming throttle",
+                )
             acknowledged = self._command(
                 self.types["command"].VEHICLE_CMD_COMPONENT_ARM_DISARM, (1.0,), arm_deadline
             )

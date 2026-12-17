@@ -348,6 +348,28 @@ def test_arming_recovers_from_a_lost_acknowledgement(isolated):
         assert {message.source_component for message in node.published("/fmu/in/vehicle_command")} == {191}
 
 
+def test_stabilized_arming_waits_for_selected_low_throttle(isolated):
+    def setup(px4):
+        missed_low_samples = 0
+
+        def publish(topic, message):
+            nonlocal missed_low_samples
+            if topic.startswith("/fmu/in/manual_control_input") and message.throttle == -1.0:
+                if missed_low_samples < 5:
+                    missed_low_samples += 1
+                    return
+            if topic.startswith("/fmu/in/vehicle_command") and message.command == ARM:
+                assert px4.manual.throttle == -1.0
+            px4.on_publish(topic, message)
+
+        px4.node.on_publish = publish
+
+    with flight_session(FlightPolicy.open(), setup=setup) as (session, px4, _node):
+        session.wait_ready()
+        session.arm("stabilized")
+        assert px4.armed and px4.mode == "stabilized"
+
+
 def test_only_acknowledgements_addressed_to_atlas_count(isolated):
     with flight_session(FlightPolicy.open()) as (session, _px4, _node):
         session._accept("ack", VehicleCommandAck(command=LAND, target_component=1))
