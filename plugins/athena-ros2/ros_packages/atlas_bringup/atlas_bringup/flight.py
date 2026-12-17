@@ -154,6 +154,7 @@ class FlightSession:
     # Stick takeoff: ramp to the stick limit over this time, until this climb.
     STICK_TAKEOFF_RAMP_SECONDS = 1.0
     STICK_TAKEOFF_LIFTOFF_M = 0.7
+    STABILIZED_TAKEOFF_LIFTOFF_M = 0.15
     # A native takeoff has settled once the height stays within this band for
     # this long: PX4's 0.02 m/s final approach at AAA leaves it, the
     # 0.007 m/s drift of an AAA Position hover does not.
@@ -1818,7 +1819,13 @@ class FlightSession:
         if self.policy.max_up_m is not None and up_m > self._max_up_from_launch():
             raise ValueError("Takeoff height exceeds the AAA fence margin")
         if mode != "offboard" and self._is_landed() is not False:
-            liftoff_m = min(self.STICK_TAKEOFF_LIFTOFF_M, 0.6 * up_m)
+            # Stabilized throttle drives thrust directly. Switch to height
+            # feedback early so the open-loop ramp cannot build excess speed.
+            liftoff_threshold_m = (
+                self.STABILIZED_TAKEOFF_LIFTOFF_M if mode == "stabilized"
+                else self.STICK_TAKEOFF_LIFTOFF_M
+            )
+            liftoff_m = min(liftoff_threshold_m, 0.6 * up_m)
             start_z = float(current.z)
             started = time.monotonic()
             try:

@@ -461,6 +461,20 @@ def test_a_stick_takeoff_climbs_under_the_aaa_replay_policy():
         assert -px4.z == pytest.approx(1.0, abs=0.25)
 
 
+def test_stabilized_takeoff_switches_to_height_feedback_near_liftoff(isolated, monkeypatch):
+    with flight_session(FlightPolicy.open()) as (session, _px4, _node):
+        session.wait_ready()
+        goto = session.goto
+
+        def goto_after_liftoff(*args, **kwargs):
+            assert 0.15 <= session.pose().up_m <= 0.25
+            return goto(*args, **kwargs)
+
+        monkeypatch.setattr(session, "goto", goto_after_liftoff)
+        result = session.takeoff(1.0, method="stick", mode="stabilized")
+        assert result["mode"] == "stabilized"
+
+
 @pytest.mark.parametrize("portable", [False, True], ids=["python", "portable"])
 def test_native_takeoff_hands_off_to_position_from_a_settled_hover_short_of_target(
     isolated, monkeypatch, portable
