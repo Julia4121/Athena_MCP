@@ -60,6 +60,7 @@ class ScenarioContext:
             artifact_dir / "flight_health_ready.flag", simulation=simulation,
             confirm_rearm=self.confirm_rearm,
             on_event=lambda kind, message: self.event(kind, message=message),
+            vicon_pose_topic=DASHBOARD_POSE_TOPIC_DEFAULT,
         )
         self._command_publisher = self.node.create_publisher(
             VehicleCommand,

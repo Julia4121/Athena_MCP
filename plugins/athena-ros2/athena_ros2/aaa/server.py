@@ -78,6 +78,7 @@ def preflight_onboard(
     world_sha256: str,
     project_dir: str | None = None, scenario_id: str | None = None, pi_launch_file: str | None = None,
     pi_launch_arguments: list[str] | None = None, environment_launch_arguments: list[str] | None = None,
+    retry_evidence_path: str | None = None,
 ) -> dict[str, object]:
     """Validate a proposed deployment before asking for ground confirmation.
 
@@ -90,7 +91,9 @@ def preflight_onboard(
     environment_launch_arguments when their Pi values differ. On success keep
     preflight_id, ask for fresh ground confirmation, and pass the ID and the
     same inputs to deploy_onboard. The check leaves the Pi on its current
-    network.
+    network. For a retry after a failed physical flight, supply the workspace
+    JSON retry_evidence_path with the passing physical replay or a documented
+    reason replay cannot test the failed criterion and a follow-up check.
     """
     try:
         return preflight_deployment(Settings.from_env(project_dir), {
@@ -98,6 +101,7 @@ def preflight_onboard(
             "platform_sha": platform_sha, "simulation_result_path": simulation_result_path, "world_sha256": world_sha256,
             "scenario_id": scenario_id, "pi_launch_file": pi_launch_file, "pi_launch_arguments": pi_launch_arguments,
             "environment_launch_arguments": environment_launch_arguments,
+            "retry_evidence_path": retry_evidence_path,
         })
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         raise ToolError(str(exc)) from exc
@@ -118,13 +122,14 @@ def deploy_onboard(
     pi_launch_file: str | None = None,
     pi_launch_arguments: list[str] | None = None,
     environment_launch_arguments: list[str] | None = None,
+    retry_evidence_path: str | None = None,
 ) -> dict[str, str]:
     """Deploy a published ROS source commit to the disarmed Pi.
 
     Pass the same inputs as the successful preflight_onboard call and its
     preflight_id. Set ground_setup_confirmed only after confirm_ground_setup
     returns a positive answer for this deployment. The job re-checks the
-    simulation digest, clean checkouts, live network, and disarm, installs on
+    simulation and retry evidence, clean checkouts, live network, and disarm, installs on
     the Pi, and verifies both Pi commits.
     """
 
@@ -140,6 +145,7 @@ def deploy_onboard(
         "pi_launch_file": pi_launch_file,
         "pi_launch_arguments": pi_launch_arguments,
         "environment_launch_arguments": environment_launch_arguments,
+        "retry_evidence_path": retry_evidence_path,
     }
     try:
         require_deployment_preflight(Settings.from_env(project_dir), preflight_id, request)

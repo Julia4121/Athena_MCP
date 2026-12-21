@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from athena_ros2 import defaults
+from athena_ros2.aaa.retry import validate_retry_evidence
 from athena_ros2.atlas_stage import read_scenario, stage_atlas
 from athena_ros2.defaults import (
     AAA_PI,
@@ -120,6 +121,7 @@ REQUIRED_DEPLOYMENT_INPUTS = ("repository_path", "package_name", "source_sha", "
 DEPLOYMENT_INPUTS = (
     *REQUIRED_DEPLOYMENT_INPUTS,
     "world_sha256", "scenario_id", "pi_launch_file", "pi_launch_arguments", "environment_launch_arguments",
+    "retry_evidence_path",
 )
 
 
@@ -728,6 +730,7 @@ def _validate_deployment(settings: Settings, request: dict, preflight: dict | No
 
 def preflight_deployment(settings: Settings, request: dict) -> dict[str, object]:
     validated = _validate_deployment(settings, request)
+    retry_evidence = validate_retry_evidence(settings.workspace, settings.jobs, validated.simulation.scenario_id, request)
     result = _network_preflight(validated.platform_url, validated.source_url)
     changes = _ssh(
         str(result["pi_address"]),
@@ -747,12 +750,14 @@ def preflight_deployment(settings: Settings, request: dict) -> dict[str, object]
             "source_url": validated.source_url,
             "simulation": asdict(validated.simulation),
             "launch_arguments": validated.launch_arguments,
+            "retry_evidence": retry_evidence,
         },
     })
     return {
         **result, "preflight_id": preflight_id, "platform_worktree": str(validated.platform),
         "scenario_id": validated.simulation.scenario_id, "pi_launch_file": validated.simulation.launch_file,
         "pi_launch_arguments": validated.launch_arguments,
+        "retry_evidence": retry_evidence,
     }
 
 
@@ -763,13 +768,21 @@ def require_deployment_preflight(settings: Settings, preflight_id: str | None, r
     if not path.is_file():
         raise ValueError("Unknown deployment preflight in this workspace")
     record = json.loads(path.read_text(encoding="utf-8"))
+    inputs = record.get("inputs") or {}
     if (
         record.get("platform") != str(settings.platform)
-        or record.get("inputs") != {field: request.get(field) for field in DEPLOYMENT_INPUTS}
+        or (inputs | {"retry_evidence_path": inputs.get("retry_evidence_path")})
+        != {field: request.get(field) for field in DEPLOYMENT_INPUTS}
         or not isinstance(record.get("validated"), dict)
     ):
         raise ValueError("Deployment inputs changed. Run preflight_onboard for the current inputs.")
-    return record["validated"]
+    validated = record["validated"]
+    retry_evidence = validate_retry_evidence(
+        settings.workspace, settings.jobs, validated["simulation"]["scenario_id"], request,
+    )
+    if retry_evidence != validated.get("retry_evidence"):
+        raise ValueError("Physical replay evidence changed. Run preflight_onboard again.")
+    return validated
 
 
 def ground_setup_evidence(request: dict) -> dict[str, bool]:
@@ -846,6 +859,7 @@ def deploy(settings: Settings, job_dir: Path, request: dict) -> dict:
         "package_name": package,
         "used_hotspot": used_hotspot,
         "ground_setup": ground_setup,
+        "retry_evidence": preflight.get("retry_evidence"),
     }
 
 
@@ -1614,6 +1628,27 @@ def _planned_flight_path(scenario: dict, fence: dict) -> dict:
     return {"segments": segments, "status": status}
 
 
+def _expected_replay_path(
+    settings: Settings, job_dir: Path, simulation: SimulationEvidence, package: str,
+    launch_arguments: list[str], atlas_setup: Path, fence_config: Path,
+) -> dict | None:
+    if package not in {"athena_figure_eight", "offboard_helix_demo"}:
+        return None
+    if _launch_arguments(launch_arguments) != simulation.launch_arguments:
+        return None
+    command = _docker_ros(settings, [
+        "python3", "-m", "atlas_bringup.replay_path",
+        _container_path(settings, Path(simulation.path)), _container_path(settings, fence_config),
+    ], atlas_setup)
+    try:
+        segments = json.loads(_run(command, timeout=15))
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        # Preview evidence is optional. A missing or unreadable bag leaves the usual layout review available.
+        (job_dir / "expected_path.log").write_text(f"{type(exc).__name__}: {exc}\n", encoding="utf-8")
+        return None
+    return {"segments": segments, "status": "expected"} if segments else None
+
+
 def _layout_prompt_content(
     replay: dict, message: str, takeoff_pose: list[float] | None = None, *, planned_path: dict | None = None,
 ) -> tuple[str, dict | None]:
@@ -1715,11 +1750,14 @@ def flight(
     world_sdf = replay["inputs"].get("world_sdf")
     replay_name = Path(simulation.path).parent.name
     world = f"{Path(world_sdf).name} from replay {replay_name}" if world_sdf else f"the world from replay {replay_name}"
+    planned_path = _expected_replay_path(
+        settings, job_dir, simulation, package, launch_arguments, atlas_setup, fence_config,
+    ) or _planned_flight_path(scenario, fence)
     message, layout = _layout_prompt_content(replay, (
         f"Verify the physical AAA layout for {scenario_id} ({profile} fence) against {world}. "
         "Check obstacle and fixture positions, sizes, and orientations. "
         "If the layouts differ or you cannot verify a match, cancel the run."
-    ), fence["takeoff_pose"], planned_path=_planned_flight_path(scenario, fence))
+    ), fence["takeoff_pose"], planned_path=planned_path)
     prompt_id = _await_dashboard_confirmation(
         run_id, wait_name="layout_confirmation", confirm="Layout matches", evaluation=evaluation,
         message=message, layout=layout,
@@ -1832,6 +1870,8 @@ def flight(
         "artifact_dir": str(artifact),
         "dashboard_url": DASHBOARD_URL,
         "deployed_source_sha": deployed["source_sha"],
+        "repository_path": deployed["repository_path"],
+        "package_name": deployed["package_name"],
         "observed_pi_sha": pi_sha,
         "simulation_result": deployed["simulation_result"],
     }

@@ -155,12 +155,17 @@ class FlightSession:
     STICK_TAKEOFF_RAMP_SECONDS = 1.0
     STICK_TAKEOFF_LIFTOFF_M = 0.7
     STABILIZED_TAKEOFF_LIFTOFF_M = 0.15
+    STABILIZED_LIFTOFF_DAMPING = 0.4
+    TAKEOFF_THROTTLE_BLEND_SECONDS = 0.35
+    TAKEOFF_CLIMB_LEAD_SECONDS = 1.25
     # A native takeoff has settled once the height stays within this band for
     # this long: PX4's 0.02 m/s final approach at AAA leaves it, the
     # 0.007 m/s drift of an AAA Position hover does not.
     TAKEOFF_SETTLED_BAND_M = 0.02
     TAKEOFF_SETTLED_SECONDS = 1.5
     TAKEOFF_SETTLED_SPEED_MPS = 0.05
+    STICK_TAKEOFF_RELEASE_MARGIN_M = 0.10
+    STICK_TAKEOFF_MIN_RELEASE_TOLERANCE_M = 0.10
     _MODE_PARAMS: ClassVar[dict[str, float]] = MODE_PARAMS
 
     # Defaults, so a partly built session (as in unit tests) reads sensible values.
@@ -197,6 +202,7 @@ class FlightSession:
         spin: bool = True,
         confirm_rearm: Callable[[str], bool] | None = None,
         on_event: Callable[[str, str], None] | None = None,
+        vicon_pose_topic: str | None = None,
     ) -> None:
         from px4_msgs.msg import (
             HomePosition,
@@ -259,6 +265,7 @@ class FlightSession:
         self._target: tuple[float, float, float, float] | None = None
         self._override: tuple[float, float, float, float] | None = None
         self._override_until = 0.0
+        self._takeoff_handoff: tuple[float, float] | None = None
         self._arming_throttle = False
         self._stabilized_hover_thrust_mpc: float | None = None
         self._stabilized_thrust_trim = 0.0
@@ -319,6 +326,14 @@ class FlightSession:
             )
             for key, topic, message_type in sources
         ]
+        self._vicon_pose_topic = vicon_pose_topic
+        if vicon_pose_topic is not None:
+            from geometry_msgs.msg import PoseStamped
+
+            self._subscriptions.append(node.create_subscription(
+                PoseStamped, vicon_pose_topic, lambda message: self._accept("vicon", message),
+                qos_profile_sensor_data, callback_group=self._group,
+            ))
         self._timer = node.create_timer(
             1 / self.RATE_HZ,
             self._publish,
@@ -996,6 +1011,23 @@ class FlightSession:
             self._override is not None and time.monotonic() < self._override_until
         )
         axes = self._control_axes()
+        handoff = self._takeoff_handoff
+        if (
+            handoff is not None
+            and self._target is not None
+            and self._fault is None
+            and not self._abort_seen
+            and not self._arming_throttle
+            and not override_active
+            and self._is_landed() is False
+            and self._mode in MANUAL_MODES
+            and self._mode_confirmed(self._mode)
+        ):
+            started, initial_throttle = handoff
+            blend = min(1.0, (time.monotonic() - started) / self.TAKEOFF_THROTTLE_BLEND_SECONDS)
+            # A smoothstep starts and finishes without a sudden throttle change.
+            blend = blend * blend * (3.0 - 2.0 * blend)
+            axes = (*axes[:3], initial_throttle + blend * (axes[3] - initial_throttle))
         if (
             self._mode in {"position", "altitude"}
             and self._mode_confirmed(self._mode)
@@ -1375,7 +1407,7 @@ class FlightSession:
             time.sleep(0.05)
 
     def set_mode(
-        self, mode: FlightMode, *, timeout_seconds: float = 12
+        self, mode: FlightMode, *, timeout_seconds: float = 12, neutral_sticks: bool = False,
     ) -> dict[str, Any]:
         """Select an Atlas-flown PX4 mode and confirm it from PX4's control flags.
 
@@ -1385,12 +1417,14 @@ class FlightSession:
 
         if mode not in MODE_PARAMS:
             raise ValueError(f"Unsupported PX4 mode {mode!r}")
+        if neutral_sticks and mode != "position":
+            raise ValueError("A neutral-stick handoff requires Position mode")
         if self._is_landed() is True and self._origin is not None:
             if mode == "stabilized":
                 raise RuntimeError("Stabilized is entered only in the air; use arm('stabilized') in simulation")
             self._select_mode_on_ground(mode, self._deadline(timeout_seconds))
             position = self._require_position()
-            self._target = (position.x, position.y, position.z, position.heading)
+            self._target = None if neutral_sticks else (position.x, position.y, position.z, position.heading)
             if mode != "offboard":
                 self._offboard_enabled = False
             return {"mode": mode, **self._snapshot()}
@@ -1405,7 +1439,7 @@ class FlightSession:
         # PX4's native takeoff may still be settling when it confirms the
         # requested height. Hand the mode the measured height so the
         # manual controller does not add a second climb at the mode change.
-        self._target = (position.x, position.y, position.z, position.heading)
+        self._target = None if neutral_sticks else (position.x, position.y, position.z, position.heading)
         self._override = None
         self._position_height_move = False
         self._position_height_drift = None
@@ -1663,15 +1697,21 @@ class FlightSession:
         method: str = "native",
         mode: FlightMode | None = None,
         speed_mps: float | None = None,
+        height_tolerance_m: float | None = None,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Climb up_m above launch, arming first in simulation.
 
         ``method="native"`` uses PX4's NAV_TAKEOFF (Home and Vicon cross-check
         at AAA) and leaves PX4 in Auto Loiter unless ``mode`` selects a mode
-        afterwards. ``method="stick"`` arms in ``mode`` (Position by default),
+        afterwards. A native handoff to Position centers Atlas's sticks and
+        verifies the achieved height. Pass ``height_tolerance_m`` to set the
+        native settle band, capped at a quarter of the climb. ``method="stick"``
+        arms in ``mode`` (Position by default),
         ramps throttle until liftoff, then climbs with ``goto``; in Offboard the
-        climb uses Atlas's own position setpoints.
+        climb uses Atlas's own position setpoints. In Position, stick takeoff
+        also verifies a continuous neutral-stick hover at the requested height.
+        ``height_tolerance_m`` sets the hover band for a stick takeoff in Position.
         """
 
         ceiling = self.policy.max_up_m
@@ -1682,6 +1722,10 @@ class FlightSession:
             raise ValueError("Takeoff method must be 'native' or 'stick'")
         if mode is not None and mode not in MODE_PARAMS:
             raise ValueError(f"Unsupported PX4 mode {mode!r}")
+        self._check_tolerance(height_tolerance_m, "Takeoff height tolerance", required=False)
+        stick_mode = (mode or self._mode or "position") if method == "stick" else None
+        if stick_mode not in {None, "position"} and height_tolerance_m is not None:
+            raise ValueError("An explicit stick takeoff height tolerance requires Position mode")
         if timeout_seconds is None:
             timeout_seconds = 30.0 if method == "native" else max(35.0, 20.0 + 12.0 * up_m)
         deadline = self._deadline(timeout_seconds)
@@ -1693,12 +1737,24 @@ class FlightSession:
                 raise RuntimeError("A Stabilized stick takeoff is allowed only in simulation-only tests")
             self.arm("position" if method == "native" else (mode or "position"))
         if method == "native":
-            height_tolerance_m = 0.25 if mode in MANUAL_MODES else 0.15
-            result = self._native_takeoff(up_m, deadline, height_tolerance_m=height_tolerance_m)
+            default_tolerance = 0.25 if mode in MANUAL_MODES else 0.15
+            tolerance = min(height_tolerance_m or default_tolerance, 0.25 * up_m)
+            result = self._native_takeoff(up_m, deadline, height_tolerance_m=tolerance)
             if mode is not None:
-                result["mode_change"] = self.set_mode(mode, timeout_seconds=max(0.001, deadline - time.monotonic()))
+                result["mode_change"] = self.set_mode(
+                    mode, timeout_seconds=max(0.001, deadline - time.monotonic()),
+                    neutral_sticks=mode == "position",
+                )
+            if mode == "position":
+                measured_up_m = self.pose().up_m
+                if abs(measured_up_m - up_m) > tolerance or measured_up_m > self._max_up_from_launch():
+                    raise RuntimeError(
+                        f"Position handoff at {measured_up_m:.3f} m is outside the takeoff band "
+                        f"for {up_m:.3f} m (tolerance {tolerance:.3f} m or fence limit)"
+                    )
+                result["position_handoff_up_m"] = measured_up_m
             return result
-        return self._stick_takeoff(up_m, mode or self._mode or "position", speed_mps, deadline)
+        return self._stick_takeoff(up_m, stick_mode, speed_mps, deadline, height_tolerance_m)
 
     def _native_takeoff(
         self, up_m: float, deadline: float, *, height_tolerance_m: float
@@ -1757,7 +1813,7 @@ class FlightSession:
             raise ValueError("Takeoff height exceeds the AAA fence margin")
         self._launch_alt_above_home_m = launch_alt_above_home
         self._mode = "takeoff"
-        self._target = None
+        self.park()
         self._wait_manual_neutral(deadline)
         acknowledged = self._command(
             self.types["command"].VEHICLE_CMD_NAV_TAKEOFF,
@@ -1767,35 +1823,43 @@ class FlightSession:
         if not acknowledged and not self._native_takeoff_started():
             raise TimeoutError("PX4 did not acknowledge native takeoff")
         goal_z = self._origin[2] - up_m
-        # Scale the tolerance down for low takeoffs so the aircraft must
-        # complete most of the requested climb before the mode handoff.
-        height_tolerance_m = min(height_tolerance_m, 0.25 * up_m)
         min_up_m = up_m - height_tolerance_m
         max_up_m = min(self._max_up_from_launch(), up_m + height_tolerance_m)
         # Return only once the climb has stopped. PX4 approaches the takeoff
         # height slowly (0.02-0.04 m/s over the last 10-15 cm at AAA), and a
         # following Position switch holds whatever height the drone has then.
-        settled_since: float | None = None
+        settled_since_us: int | None = None
         settled_up_m = 0.0
+        last_sample_us = 0
+        airborne_seen = False
         while time.monotonic() < deadline:
             current = self._require_active(check_mode=False)
+            airborne = self._native_takeoff_started()
+            if airborne_seen and not airborne:
+                raise RuntimeError(f"PX4 left native takeoff or Hold before settling; {self._state()}")
+            airborne_seen = airborne
             measured_up_m = self._origin[2] - current.z
-            now = time.monotonic()
-            if not min_up_m <= measured_up_m <= max_up_m:
-                settled_since = None
-            elif settled_since is None or abs(measured_up_m - settled_up_m) > self.TAKEOFF_SETTLED_BAND_M:
-                settled_since, settled_up_m = now, measured_up_m
-            elif (
-                now - settled_since >= self.TAKEOFF_SETTLED_SECONDS
-                and abs(current.vz) <= self.TAKEOFF_SETTLED_SPEED_MPS
-            ):
-                self._target = (current.x, current.y, goal_z, current.heading)
-                return {"up_m": up_m, "measured_up_m": measured_up_m, "method": "native"}
+            sample_us = int(current.timestamp_sample)
+            if sample_us != last_sample_us:
+                if sample_us < last_sample_us or sample_us - last_sample_us > 1_000_000:
+                    settled_since_us = None
+                last_sample_us = sample_us
+                if (
+                    not airborne or not min_up_m <= measured_up_m <= max_up_m
+                    or abs(current.vz) > self.TAKEOFF_SETTLED_SPEED_MPS
+                ):
+                    settled_since_us = None
+                elif settled_since_us is None or abs(measured_up_m - settled_up_m) > self.TAKEOFF_SETTLED_BAND_M:
+                    settled_since_us, settled_up_m = sample_us, measured_up_m
+                elif (sample_us - settled_since_us) / 1e6 >= self.TAKEOFF_SETTLED_SECONDS:
+                    self._target = (current.x, current.y, goal_z, current.heading)
+                    return {"up_m": up_m, "measured_up_m": measured_up_m, "method": "native"}
             time.sleep(0.05)
         raise TimeoutError(self._takeoff_shortfall(up_m, "native"))
 
     def _stick_takeoff(
-        self, up_m: float, mode: str, speed_mps: float | None, deadline: float
+        self, up_m: float, mode: str, speed_mps: float | None, deadline: float,
+        height_tolerance_m: float | None,
     ) -> dict[str, Any]:
         if mode not in MODE_PARAMS:
             raise ValueError("A stick takeoff needs Position, Altitude, Stabilized or Offboard")
@@ -1818,46 +1882,81 @@ class FlightSession:
             self._launch_alt_above_home_m = float(global_position.alt) - float(home.alt)
         if self.policy.max_up_m is not None and up_m > self._max_up_from_launch():
             raise ValueError("Takeoff height exceeds the AAA fence margin")
-        if mode != "offboard" and self._is_landed() is not False:
-            # Stabilized throttle drives thrust directly. Switch to height
-            # feedback early so the open-loop ramp cannot build excess speed.
-            liftoff_threshold_m = (
-                self.STABILIZED_TAKEOFF_LIFTOFF_M if mode == "stabilized"
-                else self.STICK_TAKEOFF_LIFTOFF_M
-            )
-            liftoff_m = min(liftoff_threshold_m, 0.6 * up_m)
-            start_z = float(current.z)
-            started = time.monotonic()
-            try:
-                while True:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(self._takeoff_shortfall(up_m, "stick"))
-                    current = self._require_active()
-                    if start_z - float(current.z) >= liftoff_m:
-                        break
-                    ramp = min(1.0, (time.monotonic() - started) / self.STICK_TAKEOFF_RAMP_SECONDS)
-                    self._override = (0.0, 0.0, 0.0, ramp * self.MAX_STICK)
-                    self._override_until = time.monotonic() + 0.2
-                    time.sleep(0.05)
-            finally:
-                self._override = None
-            # Hold the liftoff height until PX4's land detector reports airborne.
-            self._target = (current.x, current.y, current.z, current.heading)
-            self._await(lambda: self._is_landed() is False, max(0.001, min(3.0, deadline - time.monotonic())),
-                        "PX4 airborne state after liftoff")
         tolerance_m = 0.30 if mode in MANUAL_MODES else 0.25
         if self.policy.max_tolerance_m is not None:
             tolerance_m = min(tolerance_m, self.policy.max_tolerance_m)
+        climb_settling = {}
+        if mode == "position":
+            height_tolerance_m = height_tolerance_m or min(0.20, 0.25 * up_m, tolerance_m)
+            # Leave room for the remaining height change after centering the
+            # sticks. Keep the release band reachable with Position's deadband.
+            climb_settling = {
+                "height_tolerance_m": min(
+                    height_tolerance_m,
+                    max(
+                        self.STICK_TAKEOFF_MIN_RELEASE_TOLERANCE_M,
+                        height_tolerance_m - self.STICK_TAKEOFF_RELEASE_MARGIN_M,
+                    ),
+                ),
+                "settling_seconds": self.TAKEOFF_SETTLED_SECONDS,
+                "settling_vertical_speed_mps": self.TAKEOFF_SETTLED_SPEED_MPS,
+            }
+        if mode in MANUAL_MODES and self._is_landed() is not False:
+            current = self._ramp_stick_takeoff(up_m, mode, current, deadline)
         try:
+            if self._takeoff_handoff is not None:
+                self._await(
+                    lambda: self._is_landed() is False,
+                    max(0.001, min(3.0, deadline - time.monotonic())),
+                    "PX4 airborne state after liftoff",
+                )
             result = self.goto(
                 Pose(current.x - self._origin[0], current.y - self._origin[1], up_m),
                 speed_mps=speed,
                 tolerance_m=tolerance_m,
                 timeout_seconds=max(0.001, deadline - time.monotonic()),
+                **climb_settling,
             )
         except TimeoutError as exc:
             raise TimeoutError(f"{self._takeoff_shortfall(up_m, 'stick')}; {exc}") from exc
+        finally:
+            self._takeoff_handoff = None
+        if mode == "position":
+            result["neutral_hover"] = self.observe_position_hover(
+                self.TAKEOFF_SETTLED_SECONDS,
+                tolerance_m=tolerance_m,
+                height_tolerance_m=height_tolerance_m,
+                altitude_up_m=up_m,
+                timeout_seconds=max(0.001, deadline - time.monotonic()),
+            )
         return {**result, "up_m": up_m, "method": "stick", "mode": mode}
+
+    def _ramp_stick_takeoff(self, up_m: float, mode: str, current: Any, deadline: float) -> Any:
+        stabilized = mode == "stabilized"
+        threshold = self.STABILIZED_TAKEOFF_LIFTOFF_M if stabilized else self.STICK_TAKEOFF_LIFTOFF_M
+        liftoff_m = min(threshold, 0.6 * up_m)
+        start_z = float(current.z)
+        started = time.monotonic()
+        try:
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(self._takeoff_shortfall(up_m, "stick"))
+                current = self._require_active()
+                if start_z - float(current.z) >= liftoff_m:
+                    self._target = (current.x, current.y, current.z, current.heading)
+                    self._takeoff_handoff = (time.monotonic(), self._position_axes[3])
+                    return current
+                ramp = min(1.0, (time.monotonic() - started) / self.STICK_TAKEOFF_RAMP_SECONDS)
+                throttle = ramp * self.MAX_STICK
+                if stabilized:
+                    # Stabilized stick commands thrust directly. Ease off as
+                    # soon as the drone climbs so it carries less speed into the handoff.
+                    throttle = max(0.0, throttle - self.STABILIZED_LIFTOFF_DAMPING * max(0.0, -current.vz))
+                self._override = (0.0, 0.0, 0.0, throttle)
+                self._override_until = time.monotonic() + 0.2
+                time.sleep(0.05)
+        finally:
+            self._override = None
 
     def _takeoff_shortfall(self, up_m: float, method: str) -> str:
         """Say how far a timed-out takeoff got, so tuning starts from the altitude gap."""
@@ -1884,12 +1983,15 @@ class FlightSession:
         height_tolerance_m: float | None = None,
         timeout_seconds: float = 30,
         settling_seconds: float = 0.5,
+        settling_vertical_speed_mps: float | None = None,
     ) -> dict[str, Any]:
-        """Move a target to ``pose`` at ``speed_mps`` and settle there."""
+        """Move to ``pose`` and optionally require a lower vertical speed while settling."""
 
         self._check_speed(speed_mps)
         self._check_tolerance(tolerance_m, "Position tolerance")
         self._check_tolerance(height_tolerance_m, "Height tolerance", required=False)
+        if settling_vertical_speed_mps is not None:
+            self._check_speed(settling_vertical_speed_mps)
         deadline = self._deadline(timeout_seconds)
         self._wait_motion_ready(deadline)
         current = self._require_active()
@@ -1897,7 +1999,13 @@ class FlightSession:
         if self._mode != "offboard":
             self._require_airborne()
         target = self._absolute(pose)
-        start = (current.x, current.y, current.z)
+        start_down = current.z
+        if self._takeoff_handoff is not None and target[2] < start_down:
+            # The liftoff ramp already has the drone climbing. Start the
+            # height target ahead of it so feedback keeps climbing through the blend.
+            lead_m = self.TAKEOFF_CLIMB_LEAD_SECONDS * max(0.0, -current.vz)
+            start_down = max(target[2], start_down - lead_m)
+        start = (current.x, current.y, start_down)
         horizontal_distance = math.hypot(target[0] - start[0], target[1] - start[1])
         target_down = target[2]
         if (
@@ -1911,7 +2019,7 @@ class FlightSession:
             target_down = start[2]
         vertical_distance = abs(target_down - start[2])
         self._position_height_move = (
-            self._mode in {"position", "altitude"} and vertical_distance > 0.15
+            self._mode in {"position", "altitude"} and abs(target_down - current.z) > 0.15
         )
         if self._position_height_move:
             self._position_height_drift = None
@@ -1954,6 +2062,13 @@ class FlightSession:
                         current, target, tolerance_m, height_tolerance_m
                     )
                     and speed <= 0.2
+                    and (
+                        settling_vertical_speed_mps is None
+                        or (
+                            abs(current.vz) <= settling_vertical_speed_mps
+                            and abs(current.z_deriv) <= settling_vertical_speed_mps
+                        )
+                    )
                     and yaw_error <= math.radians(10)
                 ):
                     settled_at = settled_at or time.monotonic()
@@ -2202,6 +2317,137 @@ class FlightSession:
         current = self._require_active()
         self._target = (current.x, current.y, current.z, current.heading)
         return self.hold(duration_seconds, timeout_seconds=timeout_seconds)
+
+    def observe_position_hover(
+        self,
+        duration_seconds: float,
+        *,
+        tolerance_m: float,
+        height_tolerance_m: float | None = None,
+        altitude_up_m: float | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Verify a continuous PX4 Position hover with Atlas's sticks centered.
+
+        Keep any preceding waypoint as the scoring reference. With a configured
+        Vicon feed, independently check horizontal drift and height above the
+        verified Vicon launch point. Leave the sticks centered on return.
+        """
+
+        if not math.isfinite(duration_seconds) or duration_seconds <= 0:
+            raise ValueError("Hover duration must be positive and finite")
+        self._check_tolerance(tolerance_m, "Hover tolerance")
+        self._check_tolerance(height_tolerance_m, "Hover height tolerance", required=False)
+        deadline = self._deadline(2 * duration_seconds + 5 if timeout_seconds is None else timeout_seconds)
+        if self._mode != "position":
+            raise RuntimeError("Neutral-stick hover requires Position mode")
+        current = self._require_active()
+        self._require_airborne()
+        reference = self._target or (current.x, current.y, current.z, current.heading)
+        if altitude_up_m is not None:
+            if not math.isfinite(altitude_up_m) or not 0 < altitude_up_m <= self._max_up_from_launch():
+                raise ValueError("Hover altitude is outside the flight limits")
+            reference = (reference[0], reference[1], self._origin[2] - altitude_up_m, reference[3])
+        self.park()
+
+        vicon_reference = None
+        if self._vicon_pose_topic is not None:
+            _, vicon_reference = self._hover_vicon_sample()
+            if altitude_up_m is not None:
+                if self._vicon_ground_up_m is None:
+                    raise RuntimeError("Hover altitude requires the verified Vicon launch height")
+                vicon_reference = (*vicon_reference[:2], self._vicon_ground_up_m + altitude_up_m)
+
+        inside_since = None
+        last_stamps = None
+        max_drift = max_speed = max_horizontal_speed = max_vertical_speed = max_vicon_drift = 0.0
+        reason = "waiting for fresh telemetry"
+        started = time.monotonic()
+        first_sample_us = int(current.timestamp_sample)
+        while time.monotonic() < deadline:
+            current = self._require_active()
+            self._require_airborne()
+            if self._sample("control", 3.0) is None:
+                raise RuntimeError("PX4 Position mode feedback is stale")
+            selected = self._sample("manual", 1.0)
+            stamps = (int(current.timestamp_sample) * 1_000,)
+            drift = math.dist((current.x, current.y, current.z), reference[:3])
+            horizontal_speed = math.hypot(current.vx, current.vy)
+            vertical_speed = abs(current.vz)
+            max_drift = max(max_drift, drift)
+            max_horizontal_speed = max(max_horizontal_speed, horizontal_speed)
+            max_vertical_speed = max(max_vertical_speed, vertical_speed)
+            max_speed = max(max_speed, math.hypot(horizontal_speed, vertical_speed))
+            vicon_inside = True
+            if vicon_reference is not None:
+                vicon_stamp, point = self._hover_vicon_sample()
+                stamps = (*stamps, vicon_stamp)
+                horizontal = math.dist(point[:2], vicon_reference[:2])
+                vertical = abs(point[2] - vicon_reference[2])
+                vicon_drift = math.hypot(horizontal, vertical)
+                max_vicon_drift = max(max_vicon_drift, vicon_drift)
+                vicon_inside = (
+                    vicon_drift <= tolerance_m if height_tolerance_m is None
+                    else horizontal <= tolerance_m and vertical <= height_tolerance_m
+                )
+
+            neutral = selected is not None and not selected.sticks_moving and not any(
+                (selected.roll, selected.pitch, selected.yaw, selected.throttle)
+            )
+            if not neutral:
+                reason = "PX4 did not confirm centered sticks"
+            elif not self._within_target_tolerance(current, reference, tolerance_m, height_tolerance_m):
+                reason = "PX4 position was outside the hover band"
+            elif not vicon_inside:
+                reason = "Vicon position was outside the hover band"
+            elif (
+                horizontal_speed > self.HOLD_SETTLED_HORIZONTAL_SPEED_MPS
+                or vertical_speed > self.HOLD_SETTLED_VERTICAL_SPEED_MPS
+            ):
+                reason = "PX4 speed exceeded the settling limit"
+            else:
+                reason = "the continuous hover window was incomplete"
+                if any(stamp <= 0 for stamp in stamps) or (last_stamps is not None and any(
+                    not 0 <= stamp - last <= 1_000_000_000 for stamp, last in zip(stamps, last_stamps)
+                )):
+                    inside_since = None
+                elif inside_since is None:
+                    inside_since = stamps
+                elif min(stamp - start for stamp, start in zip(stamps, inside_since)) / 1e9 >= duration_seconds:
+                    result = {
+                        **self._snapshot(),
+                        "neutral_sticks": True,
+                        "measured_up_m": self._origin[2] - current.z,
+                        "duration_seconds": duration_seconds,
+                        "elapsed_s": time.monotonic() - started,
+                        "settling_seconds": (inside_since[0] / 1_000 - first_sample_us) / 1e6,
+                        "maximum_drift_m": max_drift,
+                        "maximum_speed_mps": max_speed,
+                        "maximum_horizontal_speed_mps": max_horizontal_speed,
+                        "maximum_vertical_speed_mps": max_vertical_speed,
+                    }
+                    if vicon_reference is not None:
+                        result["maximum_vicon_drift_m"] = max_vicon_drift
+                    return result
+                last_stamps = stamps
+                time.sleep(0.05)
+                continue
+            inside_since = None
+            last_stamps = stamps
+            time.sleep(0.05)
+        raise TimeoutError(f"Neutral Position hover did not settle: {reason}; {self._state(reference)}")
+
+    def _hover_vicon_sample(self) -> tuple[int, tuple[float, float, float]]:
+        message = self._sample("vicon", 1.0)
+        if message is None:
+            raise RuntimeError("Vicon pose is stale or unavailable during Position hover")
+        stamp = message.header.stamp
+        point = message.pose.position
+        stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+        position = (point.x, point.y, point.z)
+        if stamp_ns <= 0 or not all(math.isfinite(value) for value in position):
+            raise RuntimeError("Vicon pose or timestamp is invalid during Position hover")
+        return stamp_ns, position
 
     def set_offboard_target(self, pose: Pose) -> None:
         self._require_active()
@@ -2715,6 +2961,7 @@ class FlightSession:
         """Hold Offboard or neutralize manual sticks while Land is requested."""
 
         self._override = None
+        self._takeoff_handoff = None
         if getattr(self, "_phase", None) is not None:
             self.take_over_feature("Atlas parked the flight")
         if self._mode != "offboard":

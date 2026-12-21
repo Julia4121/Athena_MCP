@@ -15,7 +15,9 @@
           "time_budget_seconds": 30,
           "maneuver": {
             "kind": "takeoff",
+            "method": "native",
             "altitude_up_m": 0.75,
+            "height_tolerance_m": 0.15,
             "mode": "position"
           }
         },
@@ -27,8 +29,9 @@
             "kind": "hover",
             "mode": "position",
             "duration_seconds": 3,
+            "altitude_up_m": 0.75,
             "maximum_drift_m": 0.30,
-            "height_tolerance_m": 0.25
+            "height_tolerance_m": 0.15
           }
         },
         {
@@ -41,7 +44,7 @@
         }
       ],
       "success_criteria": [
-        "Atlas holds 3 continuous seconds within 0.30 m horizontally and 0.25 m vertically of the settled hover, then confirms touchdown and disarm."
+        "With Atlas's sticks centered, PX4 and Vicon show 3 continuous seconds within 0.30 m horizontally of the hover entry and 0.15 m vertically of the 0.75 m target. Atlas then confirms touchdown and disarm."
       ],
       "failure_criteria": [
         "PX4 or Vicon telemetry is stale or invalid, PX4 reports a failsafe, or a step exceeds its budget."
@@ -64,6 +67,10 @@
     {
       "topic": "/fmu/out/vehicle_control_mode",
       "message_type": "px4_msgs/msg/VehicleControlMode"
+    },
+    {
+      "topic": "/fmu/out/manual_control_setpoint",
+      "message_type": "px4_msgs/msg/ManualControlSetpoint"
     },
     {
       "topic": "/fmu/out/failsafe_flags",

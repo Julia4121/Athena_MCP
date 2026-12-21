@@ -94,8 +94,11 @@ def maneuver_diagnostics(scenario: Mapping[str, Any]) -> list[str]:
         if kind == "takeoff":
             if airborne:
                 errors.append(prefix + "A takeoff must start on the ground.")
-            if action.get("method", "native") not in TAKEOFF_METHODS:
+            method = action.get("method", "native")
+            if method not in TAKEOFF_METHODS:
                 errors.append(prefix + "Takeoff method must be native or stick.")
+            if method == "stick" and action.get("mode") != "position" and action.get("height_tolerance_m") is not None:
+                errors.append(prefix + "An explicit stick takeoff height tolerance requires Position mode.")
             airborne = True
         elif kind == "land":
             if not airborne:
@@ -128,6 +131,10 @@ def maneuver_diagnostics(scenario: Mapping[str, Any]) -> list[str]:
                 prefix
                 + f"Flight height must be within (0, {FlightSession.MAX_UP_M:g}] m."
             )
+        if kind == "hover" and action.get("altitude_up_m") is not None and (
+            mode != "position" or not 0 < action["altitude_up_m"] <= FlightSession.MAX_UP_M
+        ):
+            errors.append(prefix + f"A hover altitude needs Position mode and must be within (0, {FlightSession.MAX_UP_M:g}] m.")
         # AAA preparation and the flight session check waypoints against the saved fence.
         for key in ("tolerance_m", "height_tolerance_m", "maximum_drift_m"):
             if action.get(key) is not None and not 0 < action[key] <= 0.5:
@@ -242,11 +249,16 @@ def execute_maneuver(
         method = action.get("method", "native")
         result = flight.takeoff(
             action["altitude_up_m"], method=method,
-            mode=action["mode"], timeout_seconds=remaining(),
+            mode=action["mode"], height_tolerance_m=action.get("height_tolerance_m"),
+            timeout_seconds=remaining(),
         )
         if method == "stick":
-            # Capture the measured hover for the next maneuver after the stick climb.
-            result["mode_change"] = flight.set_mode(action["mode"], timeout_seconds=remaining())
+            if action["mode"] == "position":
+                # The takeoff already confirmed Position with the sticks parked.
+                result["mode_change"] = {"mode": "position"}
+            else:
+                # Capture the measured pose for the next maneuver.
+                result["mode_change"] = flight.set_mode(action["mode"], timeout_seconds=remaining())
         if result_arm is not None:
             result["rearm"] = True
         return result
@@ -257,6 +269,14 @@ def execute_maneuver(
     if kind in {"goto", "hover"} and flight.mode != action["mode"]:
         flight.set_mode(action["mode"], timeout_seconds=remaining())
     if kind == "hover":
+        if action["mode"] == "position":
+            return flight.observe_position_hover(
+                action["duration_seconds"],
+                tolerance_m=action["maximum_drift_m"],
+                height_tolerance_m=action.get("height_tolerance_m"),
+                altitude_up_m=action.get("altitude_up_m"),
+                timeout_seconds=remaining(),
+            )
         return flight.hold(
             action["duration_seconds"],
             tolerance_m=action["maximum_drift_m"],

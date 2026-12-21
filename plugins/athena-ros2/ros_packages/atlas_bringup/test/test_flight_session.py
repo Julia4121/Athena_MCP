@@ -25,6 +25,7 @@ from atlas_bringup.flight_px4 import (
     vertical_stick,
 )
 from atlas_bringup.portable_maneuvers import execute_maneuver
+from geometry_msgs.msg import PoseStamped
 from px4_msgs.msg import (
     ManualControlSetpoint,
     OffboardControlMode,
@@ -453,26 +454,76 @@ def test_level_position_goto_accepts_height_within_the_requested_band(isolated, 
         assert all(message.throttle == 0.0 for message in sticks)
 
 
-def test_a_stick_takeoff_climbs_under_the_aaa_replay_policy():
-    with flight_session() as (session, px4, _node):
+def test_a_stick_takeoff_confirms_neutral_hover_after_settling_drop(monkeypatch):
+    with flight_session(time_scale=4.0) as (session, px4, node):
         _aaa_replay_start(session)
-        result = session.takeoff(1.0, method="stick")
+        park = session.park
+        release_height = None
+        release_speed = None
+
+        def park_with_settling_drop():
+            nonlocal release_height, release_speed
+            release_height = session.pose().up_m
+            location = session._sample("local")
+            release_speed = max(abs(location.vz), abs(location.z_deriv))
+            park()
+            px4.z += 0.07
+
+        monkeypatch.setattr(session, "park", park_with_settling_drop)
+        result = execute_maneuver(
+            session, {"kind": "takeoff", "method": "stick", "mode": "position",
+                      "altitude_up_m": 1.0, "height_tolerance_m": 0.20},
+            time.monotonic() + 10.0,
+        )
         assert result["method"] == "stick" and result["mode"] == "position"
-        assert -px4.z == pytest.approx(1.0, abs=0.25)
+        assert release_height == pytest.approx(1.0, abs=0.10)
+        assert release_speed <= 0.05
+        hover = result["neutral_hover"]
+        assert hover["neutral_sticks"] and hover["duration_seconds"] == 1.5
+        assert hover["measured_up_m"] == pytest.approx(1.0, abs=0.20)
+        assert -px4.z == pytest.approx(1.0, abs=0.20)
+        assert session._target is None
+        manual = node.published("/fmu/in/manual_control_input")
+        assert any(message.throttle > 0 for message in manual)
+        assert manual[-1].throttle == 0.0
 
 
-def test_stabilized_takeoff_switches_to_height_feedback_near_liftoff(isolated, monkeypatch):
-    with flight_session(FlightPolicy.open()) as (session, _px4, _node):
+def test_stick_takeoff_rejects_a_height_shortfall_after_centering_sticks(monkeypatch):
+    with flight_session(time_scale=4.0) as (session, px4, _node):
+        _aaa_replay_start(session)
+        park = session.park
+
+        def park_below_band():
+            park()
+            px4.z = -0.75
+
+        monkeypatch.setattr(session, "park", park_below_band)
+        with pytest.raises(TimeoutError, match="PX4 position was outside the hover band"):
+            session.takeoff(1.0, method="stick", height_tolerance_m=0.20, timeout_seconds=5.0)
+        assert session._target is None
+
+
+@pytest.mark.parametrize("mode", ["position", "altitude", "stabilized"])
+def test_stick_takeoff_blends_into_the_height_controller(isolated, monkeypatch, mode):
+    with flight_session(FlightPolicy.open()) as (session, _px4, node):
         session.wait_ready()
         goto = session.goto
+        manual_topic = "/fmu/in/manual_control_input"
 
         def goto_after_liftoff(*args, **kwargs):
-            assert 0.15 <= session.pose().up_m <= 0.25
-            return goto(*args, **kwargs)
+            if mode == "stabilized":
+                assert 0.15 <= session.pose().up_m <= 0.25
+            before = node.published(manual_topic)
+            result = goto(*args, **kwargs)
+            after = node.published(manual_topic)[len(before):]
+            assert after
+            assert after[0].throttle == pytest.approx(before[-1].throttle, abs=0.08)
+            return result
 
         monkeypatch.setattr(session, "goto", goto_after_liftoff)
-        result = session.takeoff(1.0, method="stick", mode="stabilized")
-        assert result["mode"] == "stabilized"
+        result = session.takeoff(1.0, method="stick", mode=mode)
+        assert result["mode"] == mode
+        assert session._takeoff_handoff is None
 
 
 @pytest.mark.parametrize("portable", [False, True], ids=["python", "portable"])
@@ -500,6 +551,65 @@ def test_native_takeoff_hands_off_to_position_from_a_settled_hover_short_of_targ
         assert takeoff["mode_change"]["mode"] == "position"
         assert session.pose().up_m == pytest.approx(0.80, abs=0.01)
         assert px4.mode == "position"
+
+
+def test_native_takeoff_refuses_position_handoff_outside_the_requested_height_band(monkeypatch):
+    with flight_session(time_scale=4.0) as (session, px4, _node):
+        original_goal = px4._goal
+
+        def goal():
+            target = original_goal()
+            if px4.mode == "takeoff":
+                return target[0], target[1], target[2] + 0.12, target[3]
+            return target
+
+        monkeypatch.setattr(px4, "_goal", goal)
+        _aaa_replay_start(session)
+        with pytest.raises(TimeoutError, match="reached 0.58 m of 0.70 m"):
+            execute_maneuver(
+                session, {"kind": "takeoff", "altitude_up_m": 0.70, "mode": "position",
+                          "height_tolerance_m": 0.05},
+                time.monotonic() + 2.5,
+            )
+        assert px4.mode == "takeoff"
+        assert session.land()["disarmed"]
+
+
+@pytest.mark.parametrize("vicon_fault", [None, "drift", "frozen"])
+def test_portable_position_hover_observes_with_neutral_sticks(vicon_fault, monkeypatch):
+    vicon_topic = "/vicon/test"
+    with flight_session(time_scale=4.0, vicon_pose_topic=vicon_topic) as (session, px4, node):
+        _aaa_replay_start(session)
+        session.takeoff(0.70, mode="position", height_tolerance_m=0.05)
+        original_publish = px4.publish
+        frozen_stamp = px4.time_us
+
+        def publish():
+            original_publish()
+            vicon = PoseStamped()
+            stamp_us = frozen_stamp if vicon_fault == "frozen" else px4.time_us
+            vicon.header.stamp.sec, us = divmod(stamp_us, 1_000_000)
+            vicon.header.stamp.nanosec = us * 1_000
+            vicon.pose.position.z = 0.5 if vicon_fault == "drift" else -px4.z
+            node.subscriptions[vicon_topic](vicon)
+
+        monkeypatch.setattr(px4, "publish", publish)
+        _wait(lambda: session._sample("vicon", 1) is not None)
+        maneuver = {"kind": "hover", "mode": "position", "duration_seconds": 0.6,
+                    "maximum_drift_m": 0.15, "height_tolerance_m": 0.05, "altitude_up_m": 0.70}
+        manual_topic = "/fmu/in/manual_control_input"
+        before = len(node.published(manual_topic))
+        if vicon_fault is None:
+            result = execute_maneuver(session, maneuver, time.monotonic() + 1.2)
+            assert result["neutral_sticks"]
+            assert result["maximum_vicon_drift_m"] < 0.01
+        else:
+            reason = "Vicon position was outside" if vicon_fault == "drift" else "window was incomplete"
+            with pytest.raises(TimeoutError, match=reason):
+                execute_maneuver(session, maneuver, time.monotonic() + 1.2)
+        sticks = node.published(manual_topic)[before:]
+        assert sticks and all(not message.sticks_moving and message.throttle == 0.0 for message in sticks)
+        assert session._target is None
 
 
 def test_hold_counts_px4_time_not_wall_time(isolated):

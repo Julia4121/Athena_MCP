@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from athena_ros2.aaa.retry import latest_physical_flights
 from athena_ros2.evaluation_log import ROOT as EVALUATION_ROOT
 from athena_ros2.evaluation_log import EvaluationLog
 from athena_ros2.workspace import workspace_lock
@@ -208,8 +209,9 @@ def _job(folder: Path, jobs: dict[str, Path], runs: Path) -> Entry:
     else:
         outcome = state
     uses = []
+    result = status.get("result") or status.get("outcome") or _read(folder / "outcome.json")
     for key, kind in (("deploy_job_id", "deploy"), ("check_job_id", "check"), ("prepare_job_id", "prepare")):
-        if (target := jobs.get(payload.get(key))) is not None:
+        if (target := jobs.get(payload.get(key) or result.get(key))) is not None:
             uses.append((kind, target))
     simulation = payload.get("simulation_result_path")
     if isinstance(simulation, str):
@@ -313,7 +315,7 @@ def update_index(workspace: Path) -> None:
         write_index(workspace)
 
 
-def _keep(entries: list[Entry], current_prepare: str | None = None) -> dict[Path, str]:
+def _keep(entries: list[Entry], current_prepare: str | None = None, *, pending_retries: set[Path] | None = None) -> dict[Path, str]:
     """Each subject's newest passing AAA flight with everything it used, its newest passing
     simulation, and the current AAA preparation with the deploy and check a flight of it needs."""
 
@@ -330,6 +332,8 @@ def _keep(entries: list[Entry], current_prepare: str | None = None) -> dict[Path
 
     proven, simulated = set(), set()
     for entry in entries:  # newest first
+        if pending_retries and entry.folder in pending_retries:
+            add(entry, "latest unresolved physical AAA failure and what it used")
         if entry.passed and entry.kind == "flight" and entry.subject not in proven:
             proven.add(entry.subject)
             add(entry, f"newest passing AAA flight of {entry.subject} ({entry.started:%Y-%m-%d %H:%M}) and what it used")
@@ -381,6 +385,7 @@ def finalize(
     prepare, check, deploy, and simulation run it used, and the newest passing
     simulation run. Also keeps the current AAA preparation, which the
     ``preparation`` record names, with its deploy and newest successful check.
+    Keeps each unresolved physical failure and its dependencies for retry validation.
     Everything else, and command logs older than an hour, goes into
     a uniquely named archive under ``agent/athena/archive/`` with the original index.
     The folders are removed once the archive is complete.
@@ -405,7 +410,8 @@ def _finalize(workspace: Path, preparation: Path | None) -> dict[str, object]:
     entries = collect(workspace)
     if problems := _active(entries, now):
         raise RuntimeError(" ".join(problems))
-    keep = _keep(entries, _current_prepare(workspace, preparation))
+    pending = {flight.folder for flight in latest_physical_flights(root / JOBS).values() if not flight.passed}
+    keep = _keep(entries, _current_prepare(workspace, preparation), pending_retries=pending)
     archived = [entry.folder for entry in entries if entry.folder not in keep]
     logs = [
         path for path in sorted((root / COMMANDS).glob("*.log"))

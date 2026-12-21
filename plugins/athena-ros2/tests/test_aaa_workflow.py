@@ -1080,6 +1080,28 @@ class AAAWorkflowTests(unittest.TestCase):
             "status": "unavailable", "segments": [],
         })
 
+    def test_expected_path_uses_the_verified_replay_for_matching_launch_arguments(self) -> None:
+        job_dir, _ = self._flight_inputs()
+        evidence = aaa.SimulationEvidence(
+            str(self.simulation_path), "revision", "offboard-helix-v1", "helix.launch.py", {"revolutions": "2"},
+        )
+        fence = self.manifest.with_name(aaa.FENCE_CONFIG_NAME)
+        segments = [[[0, 0, 1], [0.3, 0.1, 1.2]], [[0.4, 0.1, 1.2], [0.7, 0.2, 1.4]]]
+        with patch.object(aaa, "_run", return_value=json.dumps(segments)) as run:
+            path = aaa._expected_replay_path(
+                self.settings, job_dir, evidence, "offboard_helix_demo", ["revolutions:=2"], self.atlas_setup, fence,
+            )
+            self.assertIsNone(aaa._expected_replay_path(
+                self.settings, job_dir, evidence, "offboard_helix_demo", ["revolutions:=3"], self.atlas_setup, fence,
+            ))
+            run.assert_called_once()
+            command = run.call_args.args[0][-1]
+            self.assertIn("atlas_bringup.replay_path", command)
+            self.assertIn(aaa._container_path(self.settings, self.simulation_path), command)
+        _, layout = aaa._layout_prompt_content(self._passing_simulation(), "Review the arena", [0, 0, 90],
+                                               planned_path=path)
+        self.assertEqual(layout["planned_path"], {"segments": segments, "status": "expected"})
+
     def test_layout_prompt_preserves_old_replays_and_reports_omitted_objects(self) -> None:
         message = "Compare the physical layout with the replay."
         summary, layout = aaa._layout_prompt_content(self._passing_simulation(), message)

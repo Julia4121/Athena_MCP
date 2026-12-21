@@ -294,10 +294,13 @@ def _armed_on_the_pad(monkeypatch, *, altitude: float, local_up: float) -> Fligh
         "local": SimpleNamespace(z=-local_up),
     }
     session._sample = lambda key, *_args: samples.get(key)
-    session._require_active = Mock(return_value=SimpleNamespace(x=0.0, y=0.0, z=-1.165, vz=0.0, heading=0.0))
     session._wait_manual_neutral = Mock()
     session._command = Mock(return_value=True)
+    session._native_takeoff_started = Mock(return_value=True)
     clock = itertools.count(0.0, 0.1)
+    session._require_active = Mock(side_effect=lambda **_: VehicleLocalPosition(
+        z=-1.165, timestamp_sample=round(next(clock) * 1_000_000),
+    ))
     monkeypatch.setattr(atlas_flight, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
     return session
 
@@ -343,6 +346,7 @@ def test_native_takeoff_waits_until_the_climb_stops(monkeypatch):
     session._sample = lambda key, *_args: samples.get(key)
     session._wait_manual_neutral = Mock()
     session._command = Mock(return_value=True)
+    session._native_takeoff_started = Mock(return_value=True)
     now = [0.0]
 
     def tick(_seconds):
@@ -351,7 +355,10 @@ def test_native_takeoff_waits_until_the_climb_stops(monkeypatch):
     def position(**_kwargs):
         # 0.03 m/s up to 0.95 m above the pad, then a hover at 0.96 m.
         up = min(0.80 + 0.03 * now[0], 0.95) if now[0] < 5.0 else 0.96
-        return SimpleNamespace(x=0.0, y=0.0, z=-0.168 - up, vz=-0.03 if now[0] < 5.0 else 0.0, heading=0.0)
+        return VehicleLocalPosition(
+            z=-0.168 - up, vz=-0.03 if now[0] < 5.0 else 0.0,
+            timestamp_sample=round(now[0] * 1_000_000),
+        )
 
     session._require_active = position
     monkeypatch.setattr(atlas_flight, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=tick))
