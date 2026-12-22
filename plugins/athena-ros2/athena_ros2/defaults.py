@@ -2,13 +2,14 @@
 
 from typing import Literal
 
+from athena_ros2.paths import PLUGIN_ROOT
 from ros_packages.atlas_bringup.atlas_bringup import config as atlas_config
 
 # Repository creation and host checkouts. The workspace itself comes from the
 # Codex launch directory, an explicit workspace argument, or ATHENA_WORKSPACE.
 GITHUB_OWNER = "Julia4121"
 PLATFORM_ROOT = "~/drone_platform"
-ATLAS_ROOT = "~/Projects/agentic.worktrees/atlas"
+ATLAS_ROOT = str(PLUGIN_ROOT)
 DEPENDENCY_MANIFESTS = ("development.repos", "groundstation.repos", "onboard.repos")
 
 # Development container and shell commands.

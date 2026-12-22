@@ -654,7 +654,7 @@ def _wait_for_vicon(profiles: Sequence[str]) -> None:
 def _pi_disarmed(settings: Settings, address: str) -> None:
     script = settings.platform / "scripts/aaa_launching/aaa_px4_check.py"
     output = _run(
-        ["/usr/bin/python3", str(script), "disarmed", "--master", f"tcp:{address}:5760"],
+        [sys.executable, str(script), "disarmed", "--master", f"tcp:{address}:5760"],
         timeout=20,
     )
     try:
@@ -1195,7 +1195,7 @@ def _prepare_platform(
     }
     log = job_dir / "aaa_prepare.log"
     code = _run_logged(
-        ["/usr/bin/python3", str(launcher), "--prepare-only", "--dashboard-url", DASHBOARD_URL,
+        [sys.executable, str(launcher), "--prepare-only", "--dashboard-url", DASHBOARD_URL,
          "--run-id", run_id, "--fence-profile", profile,
          "--dashboard-bridge-command", sys.executable, "-m", "athena_ros2.aaa.workflow",
          "--connect-dashboard-bridge", str(job_dir), str(atlas_setup), pose_topic],

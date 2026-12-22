@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#121923" />
+    <title>Atlas run monitor</title>
+    <script>
+      if (localStorage.getItem("atlas-theme") === "light") {
+        document.documentElement.dataset.theme = "light";
+      }
+    </script>
+    <link rel="stylesheet" href="./atlas_dashboard.css" />
+  </head>
+  <body>
+    <main>
+      <header class="topbar">
+        <div class="product-title">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <strong>Atlas</strong>
+          <span class="product-divider" aria-hidden="true">/</span>
+          <span class="page-name">Autonomous test run</span>
+        </div>
+
+        <div class="header-actions">
+          <div class="header-status">
+            <span id="connection-badge" class="connection-badge" data-state="disconnected" role="status" aria-live="polite">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="connection-label">Telemetry disconnected</span>
+            </span>
+          </div>
+
+          <label class="theme-switch">
+            <input id="light-mode" type="checkbox" role="switch" />
+            <span class="theme-track" aria-hidden="true"></span>
+            Light mode
+          </label>
+
+          <details id="connection-details" class="connection-details">
+            <summary>Connection</summary>
+            <div class="connection-popover">
+              <section class="connect-panel" aria-labelledby="connect-title">
+                <div class="connect-heading">
+                  <p class="eyebrow">ATLAS BRIDGE</p>
+                  <h2 id="connect-title">Bridge connection</h2>
+                </div>
+                <form id="connect-form" class="connect-form">
+                  <label class="host-field">
+                    <span>Bridge host IP or hostname</span>
+                    <input id="drone-host" name="host" inputmode="url" value="127.0.0.1" placeholder="127.0.0.1" autocomplete="off" required />
+                  </label>
+                  <label class="port-field">
+                    <span>Port</span>
+                    <input id="drone-port" name="port" type="number" min="1" max="65535" value="8765" required />
+                  </label>
+                  <button id="connect-button" class="button primary" type="submit">Connect</button>
+                </form>
+                <p id="connect-message" class="connect-message" aria-live="polite">
+                  Enter the local address of the Atlas bridge.
+                </p>
+              </section>
+            </div>
+          </details>
+        </div>
+      </header>
+
+      <div class="dashboard-main">
+        <section class="run-heading" aria-labelledby="scenario-name">
+          <div>
+            <p class="eyebrow">SCENARIO <span id="scenario-count">— / —</span></p>
+            <h1 id="scenario-name">No active scenario</h1>
+          </div>
+          <div class="viewer-readouts" role="group" aria-label="Drone telemetry">
+            <span class="viewer-readout" title="3D speed from PX4 local velocity: green below 1 m/s, orange from 1 to 2 m/s, red above 2 m/s">Speed <strong id="speed-value">—</strong></span>
+            <span class="viewer-readout">Battery <strong id="battery-value">—</strong></span>
+            <span class="viewer-readout">RC link <strong id="rc-value">—</strong></span>
+          </div>
+        </section>
+
+        <section id="confirmation-panel" class="panel confirmation-panel" aria-labelledby="confirmation-title" hidden>
+          <div class="confirmation-copy">
+            <div class="confirmation-heading">
+              <h2 id="confirmation-title">Confirm scenario</h2>
+              <p id="readiness-message" role="status" aria-live="polite"></p>
+            </div>
+            <p id="battery-warning" role="alert"></p>
+            <p id="confirmation-objective" class="confirmation-objective">—</p>
+            <ol id="confirmation-steps" class="confirmation-steps"></ol>
+            <p id="confirmation-message" role="status" aria-live="polite"></p>
+          </div>
+          <div class="confirmation-actions">
+            <button id="confirm-scenario" class="button primary" type="button">Confirm &amp; request arm</button>
+            <button id="cancel-scenario" class="button" type="button">Cancel</button>
+          </div>
+        </section>
+        <section id="operator-prompt-panel" class="panel confirmation-panel" aria-labelledby="operator-prompt-title" hidden>
+          <h2 id="operator-prompt-title">AAA operator action</h2>
+          <p id="operator-prompt-message"></p>
+          <div id="operator-prompt-layout" hidden>
+            <p id="operator-layout-units">F and R are forward and right from takeoff. Z is Gazebo world height. Size is model X × Y × Z. Positive yaw turns left.</p>
+            <div class="operator-layout-scroll">
+              <table aria-label="Replay obstacles and fixtures" aria-describedby="operator-layout-units">
+                <thead>
+                  <tr><th scope="col">Object</th><th scope="col">Position</th><th scope="col">Size</th><th scope="col">Yaw</th></tr>
+                </thead>
+                <tbody id="operator-layout-objects"></tbody>
+              </table>
+            </div>
+            <p id="operator-layout-omitted" hidden></p>
+          </div>
+          <div id="operator-prompt-choices"></div>
+        </section>
+
+        <div class="content-grid">
+          <section class="panel map-card" aria-labelledby="room-map-title">
+            <div class="panel-heading map-heading">
+              <div>
+                <h2 id="room-map-title">Room map</h2>
+                <p id="room-size" class="panel-subtitle">TripleA · 34 × 15.5 × 10.8 m</p>
+              </div>
+              <div class="map-actions">
+                <div class="view-switch" role="group" aria-label="Map view">
+                  <button class="view-button is-active" type="button" data-map-view="3d" aria-pressed="true">3D</button>
+                  <button class="view-button" type="button" data-map-view="2d" aria-pressed="false">2D + altitude</button>
+                </div>
+                <button id="clear-trajectory" class="button map-clear-button" type="button" title="Clear the past path; new movement will be drawn" disabled>Clear trajectory</button>
+              </div>
+            </div>
+
+            <div id="map-3d" class="map-view map-3d" data-view="3d">
+              <canvas id="map-canvas" tabindex="0" role="img" aria-label="Rotatable three-dimensional room with Vicon axes, PX4 geofence, drone trajectory, and replay layout and planned path when awaiting confirmation. Drag to rotate, right-button drag or Shift-drag to pan, scroll to zoom, or use arrow keys."></canvas>
+              <div id="map-empty" class="map-empty">Connect to a drone to show live telemetry.</div>
+            </div>
+            <div id="map-2d" class="map-view map-2d" data-view="2d" hidden>
+              <div class="plan-map-wrap">
+                <svg id="plan-map" viewBox="0 0 900 480" role="img" aria-label="Top-down room with Vicon axes, PX4 geofence, drone trajectory, and replay layout when awaiting confirmation.">
+                  <defs>
+                    <marker id="map-x-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="axis-x-tip" d="M 0 0 L 10 5 L 0 10 Z"></path></marker>
+                    <marker id="map-y-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto"><path class="axis-y-tip" d="M 0 0 L 10 5 L 0 10 Z"></path></marker>
+                    <marker id="map-takeoff-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 Z" class="takeoff-arrow-tip"></path></marker>
+                  </defs>
+                  <g id="plan-grid"></g>
+                  <rect id="room-outline" class="room-outline" x="0" y="0" width="0" height="0"></rect>
+                  <polygon id="geofence-area" class="geofence-area" points=""></polygon>
+                  <polyline id="trajectory-line" class="trajectory-line" points=""></polyline>
+                  <g id="plan-axes">
+                    <line id="plan-axis-x" class="coordinate-axis axis-x" marker-end="url(#map-x-arrow)"></line>
+                    <line id="plan-axis-y" class="coordinate-axis axis-y" marker-end="url(#map-y-arrow)"></line>
+                    <text id="plan-axis-x-label" class="coordinate-label axis-x">X</text>
+                    <text id="plan-axis-y-label" class="coordinate-label axis-y">Y</text>
+                  </g>
+                  <g id="plan-replay-layout"></g>
+                  <circle id="drone-marker" class="drone-marker" cx="0" cy="0" r="7"></circle>
+                </svg>
+                <span class="map-z-note" aria-label="Z points up from the floor">Z</span>
+              </div>
+              <div class="altitude-panel">
+                <div class="altitude-heading">
+                  <span>Altitude profile</span>
+                  <strong id="altitude-current">— m</strong>
+                </div>
+                <svg id="altitude-chart" viewBox="0 0 900 150" preserveAspectRatio="none" role="img" aria-label="Drone altitude over the current scenario">
+                  <line id="altitude-floor" class="altitude-bound" x1="0" y1="0" x2="900" y2="0"></line>
+                  <line id="altitude-ceiling" class="altitude-bound ceiling" x1="0" y1="0" x2="900" y2="0"></line>
+                  <line id="geofence-ceiling" class="altitude-bound geofence-ceiling" x1="0" y1="0" x2="900" y2="0" hidden></line>
+                  <polyline id="altitude-line" class="altitude-line" points=""></polyline>
+                </svg>
+                <div id="altitude-limits" class="altitude-limits">Room floor to ceiling · 0.0–10.8 m</div>
+              </div>
+            </div>
+
+            <div class="map-footer">
+              <div class="map-legend" role="group" aria-label="Map legend">
+                <span><i class="legend-swatch room-swatch" aria-hidden="true"></i>Room</span>
+                <span id="fence-legend" title="PX4 horizontal fence and upper ceiling; no lower geofence limit" hidden><i class="legend-swatch geofence-swatch" aria-hidden="true"></i>PX4 flight area</span>
+                <span id="replay-objects-legend" hidden><i class="legend-swatch replay-obstacle-swatch" aria-hidden="true"></i>Replay obstacles</span>
+                <span id="replay-takeoff-legend" hidden><i class="legend-swatch replay-takeoff-swatch" aria-hidden="true"></i>Planned takeoff</span>
+                <span id="planned-path-legend" hidden><i class="legend-swatch planned-path-swatch" aria-hidden="true"></i><span id="planned-path-label">Planned path</span></span>
+                <span><i class="legend-swatch path-swatch" aria-hidden="true"></i>Trajectory</span>
+                <span><i class="legend-swatch drone-swatch" aria-hidden="true"></i>Drone</span>
+              </div>
+              <span class="map-gesture-hint">Drag rotate · Right-drag pan · Scroll zoom · Double-click reset</span>
+            </div>
+            <p id="map-message" class="map-message" aria-live="polite"></p>
+          </section>
+
+          <aside class="summary-stack" aria-label="Run status">
+            <section class="panel info-card flight-panel" aria-labelledby="flight-title">
+              <div class="info-heading"><h2 id="flight-title">Flight</h2></div>
+              <div class="flight-state">
+                <i id="flight-dot" class="flight-dot" aria-hidden="true"></i>
+                <strong id="flight-state">—</strong>
+                <span id="flight-mode" class="mode-label">Mode unavailable</span>
+              </div>
+              <div class="position">
+                <div class="pose-reading">
+                  <span>Position</span>
+                  <strong id="position-value">—</strong>
+                </div>
+                <div class="pose-reading">
+                  <span>Yaw</span>
+                  <strong id="yaw-value">—</strong>
+                </div>
+              </div>
+              <div class="frame-line">
+                <span>frame:</span>
+                <strong id="position-frame">Waiting for position</strong>
+              </div>
+            </section>
+
+            <section class="panel info-card progress-panel" aria-labelledby="progress-title">
+              <div class="info-heading">
+                <h2 id="progress-title">Progress</h2>
+                <span id="progress-summary" class="progress-summary">No run data</span>
+              </div>
+              <div id="progress-track" class="progress-track" role="progressbar" aria-label="Scenario steps completed" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0">
+                <span id="progress-fill"></span>
+              </div>
+              <div class="active-step">
+                <i id="current-step-dot" class="step-dot" aria-hidden="true"></i>
+                <span class="active-step-copy">
+                  <small>Current step</small>
+                  <strong id="current-step-label">No active step</strong>
+                </span>
+                <span id="current-step-state" class="step-state">—</span>
+              </div>
+              <details class="step-details">
+                <summary>All scenario steps</summary>
+                <ol id="step-list" class="step-list">
+                  <li class="empty-row">Connect to a drone to see scenario steps.</li>
+                </ol>
+              </details>
+            </section>
+          </aside>
+
+          <section class="panel activity-card" aria-labelledby="event-title">
+            <header class="activity-heading">
+              <h2 id="event-title">Live event log</h2>
+              <span id="event-count" class="event-count">0 events</span>
+            </header>
+            <ol id="event-list" class="event-list">
+              <li class="empty-row">Events will appear here when the run starts.</li>
+            </ol>
+          </section>
+        </div>
+
+        <footer class="dashboard-footer">
+          <span>Scenario confirmation and flight monitor</span>
+          <span id="last-updated">No telemetry received</span>
+        </footer>
+      </div>
+    </main>
+    <script type="module" src="./atlas_dashboard.js"></script>
+  </body>
+</html>

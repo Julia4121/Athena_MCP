@@ -1,0 +1,51 @@
+.app-nav {
+  --nav-active: var(--primary, var(--cyan, var(--accent)));
+  display: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 31px;
+}
+
+body[data-startup-ui="true"] .app-nav {
+  display: flex;
+}
+
+.app-nav-link {
+  display: inline-flex;
+  min-height: 36px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 8px 13px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-decoration: none;
+  transition: color 140ms ease, border-color 140ms ease, background 140ms ease, transform 140ms ease;
+}
+
+.app-nav-link:hover {
+  color: var(--ink);
+  border-color: var(--line-bright, var(--line));
+  transform: translateY(-1px);
+}
+
+.app-nav-link[aria-current="page"] {
+  border-color: color-mix(in srgb, var(--nav-active) 58%, var(--line));
+  color: var(--nav-active);
+  background: color-mix(in srgb, var(--nav-active) 13%, var(--surface));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--nav-active) 10%, transparent);
+}
+
+.app-nav-link:focus-visible {
+  outline: 2px solid var(--nav-active);
+  outline-offset: 3px;
+}
+
+@media (max-width: 500px) {
+  .app-nav-link {
+    flex: 1 1 140px;
+  }
+}

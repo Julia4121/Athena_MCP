@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#141415" />
+    <title>Drone sensor configurator</title>
+    <link rel="stylesheet" href="/shared/configurator.css" />
+    <link rel="stylesheet" href="/drone_configurator/drone.css" />
+    <link rel="stylesheet" href="/shared/navigation.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "/vendor/three/build/three.module.js",
+          "three/addons/": "/vendor/three/examples/jsm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <main class="configurator-shell">
+      <header class="page-header">
+        <nav class="app-nav" aria-label="Primary navigation">
+          <a class="app-nav-link" href="/drone_configurator/drone.html" aria-current="page">Drone configurator</a>
+          <a class="app-nav-link" href="/env_configurator/environment.html">Environment configurator</a>
+        </nav>
+        <div class="header-row">
+          <div class="header-copy">
+            <h1>Drone configuration</h1>
+            <p class="intro">
+              Choose the sensor configuration for the drone and export a Gazebo SDF model from the preview.
+            </p>
+          </div>
+          <label class="model-chip" for="drone-model">
+            <span>Model</span>
+            <select id="drone-model" disabled>
+              <option value="x500">X500</option>
+              <option value="dev_drone">Dev drone</option>
+            </select>
+          </label>
+        </div>
+      </header>
+
+      <section class="configurator-grid" aria-label="Drone sensor configuration">
+        <aside class="surface configuration-card" aria-labelledby="sensor-title">
+          <div class="card-heading">
+            <div>
+              <p class="eyebrow">SENSOR MANIFEST</p>
+              <h2 id="sensor-title">Choose your payload</h2>
+            </div>
+            <span id="sensor-count" class="count-pill">3 active</span>
+          </div>
+
+          <form id="sensor-form" novalidate>
+            <fieldset class="sensor-section">
+              <legend>
+                <span>Included by default</span>
+                <span class="legend-detail">3 sensors</span>
+              </legend>
+              <div id="default-sensors" class="sensor-list"></div>
+            </fieldset>
+
+            <fieldset class="sensor-section optional-section">
+              <legend>
+                <span>Optional sensors</span>
+                <span class="legend-detail">Select any</span>
+              </legend>
+              <div id="optional-sensors" class="option-grid"></div>
+            </fieldset>
+
+            <section id="selected-sensor-panel" class="selected-sensor-panel" hidden aria-labelledby="selected-sensor-title">
+              <div class="selected-sensor-heading">
+                <div>
+                  <p class="eyebrow">SELECTED SENSOR</p>
+                  <h3 id="selected-sensor-title">No sensor selected</h3>
+                </div>
+                <span id="selected-sensor-kind" class="selected-kind">—</span>
+              </div>
+              <p class="selected-sensor-help">Select Move, Rotate, or Scale, then drag the gizmo attached to the selected sensor.</p>
+              <section id="radar-orientation-panel" class="radar-orientation-panel" hidden aria-labelledby="radar-orientation-title">
+                <div class="radar-orientation-heading">
+                  <div>
+                    <p class="eyebrow">RADAR ORIENTATION</p>
+                    <h4 id="radar-orientation-title">Aim the radar</h4>
+                  </div>
+                  <span class="configuration-unit-note">degrees</span>
+                </div>
+                <div class="radar-orientation-fields">
+                  <label class="radar-orientation-field" for="radar-rotation-y">
+                    <span>Y axis <output id="radar-rotation-y-value" for="radar-rotation-y">0°</output></span>
+                    <input id="radar-rotation-y" type="range" min="-180" max="180" step="1" value="0" />
+                  </label>
+                  <label class="radar-orientation-field" for="radar-rotation-z">
+                    <span>Z axis <output id="radar-rotation-z-value" for="radar-rotation-z">0°</output></span>
+                    <input id="radar-rotation-z" type="range" min="-180" max="180" step="1" value="0" />
+                  </label>
+                </div>
+              </section>
+              <section id="selected-sensor-configuration" class="sensor-configuration-panel" hidden aria-labelledby="sensor-configuration-title">
+                <div class="sensor-configuration-heading">
+                  <div>
+                    <p class="eyebrow">SENSOR PARAMETERS</p>
+                    <h4 id="sensor-configuration-title">Configure this sensor</h4>
+                  </div>
+                  <span class="configuration-unit-note">rate Hz · FOV ° · range m</span>
+                </div>
+                <div id="sensor-configuration-fields" class="sensor-configuration-fields"></div>
+              </section>
+            </section>
+          </form>
+
+          <div class="configuration-note">
+            <span class="note-icon" aria-hidden="true">↗</span>
+            <p>Selections are visualized immediately in the live preview.</p>
+          </div>
+        </aside>
+
+        <section class="surface preview-card" aria-labelledby="preview-title">
+          <div class="preview-heading">
+            <div>
+              <p class="eyebrow">LIVE PREVIEW</p>
+              <h2 id="preview-title">X500 sensor layout</h2>
+            </div>
+            <div class="preview-heading-actions">
+              <div id="transform-toolbar" class="transform-toolbar" role="toolbar" aria-label="Sensor transform mode">
+                <button class="mode-button active" type="button" data-transform-mode="translate" title="Move sensor (W)">Move</button>
+                <button class="mode-button" type="button" data-transform-mode="rotate" title="Rotate sensor (E)">Rotate</button>
+                <button class="mode-button" type="button" data-transform-mode="scale" title="Scale sensor (R)">Scale</button>
+              </div>
+              <div id="camera-toolbar" class="camera-toolbar" role="toolbar" aria-label="Preview camera view">
+                <button class="view-button" type="button" data-camera-view="front" aria-pressed="false" disabled>Front</button>
+                <button class="view-button" type="button" data-camera-view="back" aria-pressed="false" disabled>Back</button>
+                <button class="view-button" type="button" data-camera-view="left" aria-pressed="false" disabled>Left</button>
+                <button class="view-button" type="button" data-camera-view="right" aria-pressed="false" disabled>Right</button>
+                <button class="view-button" type="button" data-camera-view="top" aria-pressed="false" disabled>Top</button>
+                <button class="view-button" type="button" data-camera-view="bottom" aria-pressed="false" disabled>Bottom</button>
+                <button class="view-button" type="button" data-camera-view="isometric" aria-pressed="false" disabled title="Isometric view">Iso</button>
+              </div>
+              <span id="preview-status" class="status-pill" data-state="loading">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="preview-status-label">Loading model</span>
+              </span>
+            </div>
+          </div>
+
+          <div id="preview-stage" class="preview-stage">
+            <canvas id="preview-canvas" aria-label="Interactive 3D preview of the X500 drone"></canvas>
+            <div id="loading-overlay" class="preview-overlay loading-overlay">
+              <span class="spinner" aria-hidden="true"></span>
+              <span id="loading-label">Loading X500 model…</span>
+            </div>
+            <div id="preview-error" class="preview-overlay error-overlay" hidden>
+              <strong>Preview unavailable</strong>
+              <span id="preview-error-detail">The drone model could not be displayed.</span>
+            </div>
+            <p class="camera-hint">Drag to orbit <span aria-hidden="true">·</span> Scroll to zoom</p>
+          </div>
+
+          <div class="preview-footer">
+            <div id="preview-legend" class="legend" aria-label="Preview sensor color legend"></div>
+            <div id="active-sensors" class="active-sensors" aria-live="polite"></div>
+          </div>
+
+          <section class="json-panel" aria-labelledby="json-title">
+            <div class="json-heading">
+              <div>
+                <p class="eyebrow">CONFIGURATION OUTPUT</p>
+                <h3 id="json-title">Sensor transforms</h3>
+              </div>
+              <div class="json-actions">
+                <button id="copy-json" class="copy-button" type="button" disabled>Copy JSON</button>
+                <button id="generate-sdf" class="copy-button generate-button" type="button" disabled>
+                  Generate SDF
+                </button>
+              </div>
+            </div>
+            <p class="json-help">Model-frame positions and XYZ Euler rotations in radians.</p>
+            <p id="sdf-status" class="sdf-status" role="status" aria-live="polite" hidden></p>
+            <pre id="sensor-json" class="sensor-json"></pre>
+          </section>
+        </section>
+      </section>
+
+      <noscript>
+        <p class="noscript-message">Enable JavaScript to use the interactive sensor configurator.</p>
+      </noscript>
+    </main>
+
+    <script type="module" src="/drone_configurator/drone.js"></script>
+  </body>
+</html>

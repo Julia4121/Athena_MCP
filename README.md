@@ -15,13 +15,6 @@ git clone git@github.com:Julia4121/drone_platform.git "$HOME/drone_platform"
 "$HOME/drone_platform/containers/development/build_image.sh"
 ```
 
-For supervised AAA flights, also clone the Atlas dashboard.
-
-```bash
-mkdir -p "$HOME/Projects/agentic.worktrees"
-git clone git@github.com:Julia4121/agentic_ai_thesis.git "$HOME/Projects/agentic.worktrees/atlas"
-```
-
 ### Install from Git
 
 ```bash
@@ -29,7 +22,7 @@ codex plugin marketplace add ssh://git@github.com/Julia4121/Athena_MCP.git
 codex plugin add athena-ros2@athena-mcp
 ```
 
-Restart Codex after installing the plugin.
+Restart Codex after installing the plugin. Athena ships the Atlas dashboard and the drone and environment SDF configurators.
 
 ## Complete `athena.toml` example
 
@@ -40,7 +33,6 @@ github_owner = "octocat"
 
 [paths]
 platform_root = "~/drone_platform"
-atlas_root = "~/Projects/agentic.worktrees/atlas"
 
 [simulation]
 drone_model = "dev_drone"
@@ -55,7 +47,7 @@ Athena applies explicit tool or CLI arguments first, then environment variables,
 | --- | --- | --- |
 | `github_owner` | `ATHENA_GITHUB_OWNER` | GitHub username for new private feature repositories. Pass `--owner` to override it when creating a repository. |
 | `paths.platform_root` | `ATHENA_PLATFORM_ROOT` | `drone_platform` checkout. |
-| `paths.atlas_root` | `ATHENA_ATLAS_ROOT` | Atlas dashboard checkout. |
+| `paths.atlas_root` | `ATHENA_ATLAS_ROOT` | Optional external Atlas dashboard checkout. Athena uses the bundled dashboard by default. |
 | `simulation.drone_model` | `ATHENA_SIMULATION_DRONE_MODEL` | Use `x500` with a compatible `drone_sdf`, or `dev_drone` with the bundled or a custom SDF. |
 | `simulation.headed` | `ATHENA_SIMULATION_HEADED` | Open the Gazebo viewer when `true`. |
 | `simulation.background` | `ATHENA_SIMULATION_BACKGROUND` | Return a job ID for `simulation_status` when `true`. Wait for the result when `false`. |

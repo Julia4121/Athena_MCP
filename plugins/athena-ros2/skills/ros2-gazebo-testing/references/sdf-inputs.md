@@ -2,41 +2,37 @@
 
 Preserve supplied SDFs and manifests. Validate and use any supplied SDF path. Confirm the airframe of a configured drone so the runner applies the correct PX4 setup.
 
-On the laptop, set `sdf_tool` to the absolute path of [configure_sdf.py](../../../scripts/configure_sdf.py). Use the same Mission Chat checkout for the configurator frontend and exports.
-
-```bash
-configurator_root="${ATHENA_CONFIGURATOR_ROOT:-$HOME/Projects/agentic.worktrees/sim_gap_reduction}"
-```
+On the laptop, set `sdf_tool` to the absolute path of [configure_sdf.py](../../../scripts/configure_sdf.py) in the installed plugin. Set `workspace` to the host ROS workspace path.
 
 ## Let the user configure an input
 
-Reuse the running frontend. If it is down, run `npm run dev` in `$configurator_root/mission-chat` when a persistent local process is available. If the user needs to start it, give them the command and directory.
-
-Create a fresh link for each requested input. Check that the page is reachable and share the full URL with its `request_id` in the conversation.
+Create a fresh link for each requested input. Athena starts or reuses the local configurator for this workspace. Check that the page is reachable and share the full URL with its `request_id` in the conversation.
 
 ```bash
-python3 "$sdf_tool" request-sdf drone
-python3 "$sdf_tool" request-sdf environment
+python3 "$sdf_tool" request-sdf drone --workspace "$workspace"
+python3 "$sdf_tool" request-sdf environment --workspace "$workspace"
 ```
 
 Ask the user to choose the airframe and sensors or the room and objects, click **Generate SDF** or **Generate environment.sdf**, then say **done** in the same conversation. Resolve each input using the `request_id` from its link.
 
 ```bash
-python3 "$sdf_tool" resolve-sdf drone "$drone_request_id"
-python3 "$sdf_tool" resolve-sdf environment "$environment_request_id"
+python3 "$sdf_tool" resolve-sdf drone "$drone_request_id" --workspace "$workspace"
+python3 "$sdf_tool" resolve-sdf environment "$environment_request_id" --workspace "$workspace"
 ```
 
-The resolver checks the XML and expected model or world, then prints the latest successful export's absolute path. Use those exact paths in the plan. If an export is pending, keep the resolved paths and ask the user to generate the missing input from its original link.
+The resolver checks the XML and expected model or world, then prints the latest successful export's absolute path under `agent/athena/fixtures/` in the workspace. Use those exact paths in the plan. If an export is pending, keep the resolved paths and ask the user to generate the missing input from its original link.
 
 ## Generate from manifests and inspect
 
-Use the configurator's JSON format and Python environment. Pass the selected drone SDF as `--model-sdf` so the generator includes the Gazebo systems its sensors need.
+Use the configurator's JSON format. Pass the selected drone SDF as `--model-sdf` so the generator includes the Gazebo systems its sensors need.
 
 ```bash
-"$configurator_root/.venv/bin/python" "$sdf_tool" drone --output "$drone_sdf" < drone.json
-"$configurator_root/.venv/bin/python" "$sdf_tool" environment --model-sdf "$drone_sdf" --output "$world_sdf" < environment.json
+python3 "$sdf_tool" drone --output "$drone_sdf" < drone.json
+python3 "$sdf_tool" environment --model-sdf "$drone_sdf" --output "$world_sdf" < environment.json
 python3 "$sdf_tool" inspect-drone "$drone_sdf"
 ```
+
+An explicit `ATHENA_CONFIGURATOR_ROOT` points to a legacy Mission Chat checkout. For browser exports in that mode, run its frontend and resolve exports from the same checkout. For manifest generation, use that checkout's Python environment.
 
 For an empty room, use this manifest with `"environment"` set to `"tripleA"` (34 × 15.5 × 10.8 m) or `"basement"` (30 × 2.5 × 3.5 m). Keep the pillar shape and dimensions even when the count is zero.
 

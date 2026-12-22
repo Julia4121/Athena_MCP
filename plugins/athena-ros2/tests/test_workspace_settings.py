@@ -4,6 +4,7 @@ import pytest
 
 from athena_ros2.aaa.workflow import Settings
 from athena_ros2.development_container import DevelopmentContainer
+from athena_ros2.paths import PLUGIN_ROOT
 from athena_ros2.workspace_settings import simulation_options
 
 
@@ -18,6 +19,9 @@ def test_checkout_paths_use_the_workspace_and_environment(monkeypatch, tmp_path)
     for marker in (platform / "scripts/aaa_launching/drone_in_AAA_launch", atlas / "scripts/startup_atlas_dashboard.py"):
         marker.parent.mkdir(parents=True)
         marker.touch()
+    (workspace / "athena.toml").write_text('[paths]\nplatform_root = "platform"\n')
+    assert Settings.from_env(str(workspace)) == Settings(platform, PLUGIN_ROOT, workspace)
+
     (workspace / "athena.toml").write_text('[paths]\nplatform_root = "platform"\natlas_root = "~/atlas"\n')
 
     assert DevelopmentContainer(workspace=workspace).platform == platform

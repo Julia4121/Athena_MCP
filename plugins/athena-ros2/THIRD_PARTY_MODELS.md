@@ -9,3 +9,5 @@ The `x500_base` resources come from the PX4 model already used by the drone conf
 The `dev_drone` SDF and assets come from the `sim_agent` Dev quadrotor model. The bundled license is in `models/dev_drone/LICENSE`. The Dev frame uses the carbon-fiber texture from `x500_base`.
 
 The floor, wall, and brick textures preserve the configurator's room appearance. The model and texture files are bundled solely to resolve local `model://` references during offline tests; no network model download is required.
+
+The browser configurators use the X500 and Dev drone GLB previews from the same source model library. The X500 motor template and its original license are in `athena_ros2/configurator/templates/x500/`. The configurators serve the required modules from Three.js 0.180.0 locally. The Three.js license is bundled in `frontend/vendor/three/LICENSE`.

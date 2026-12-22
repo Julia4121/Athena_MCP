@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#141415" />
+    <title>Environment configurator</title>
+    <link rel="stylesheet" href="/shared/configurator.css" />
+    <link rel="stylesheet" href="/env_configurator/environment.css" />
+    <link rel="stylesheet" href="/shared/navigation.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "/vendor/three/build/three.module.js",
+          "three/addons/": "/vendor/three/examples/jsm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <main class="configurator-shell">
+      <header class="page-header">
+        <nav class="app-nav" aria-label="Primary navigation">
+          <a class="app-nav-link" href="/drone_configurator/drone.html">Drone configurator</a>
+          <a class="app-nav-link" href="/env_configurator/environment.html" aria-current="page">Environment configurator</a>
+        </nav>
+        <div class="header-row">
+          <div class="header-copy">
+            <h1>Simulation environment</h1>
+            <p class="intro">
+              Choose a room, arrange pillars and furniture, and export a Gazebo
+              environment from the live three-dimensional preview.
+            </p>
+          </div>
+        </div>
+      </header>
+
+      <section class="configurator-grid" aria-label="Environment configuration">
+        <aside class="surface configuration-card" aria-labelledby="environment-title">
+          <div class="card-heading">
+            <div>
+              <p class="eyebrow">ROOM PRESET</p>
+              <h2 id="environment-title">Choose an environment</h2>
+            </div>
+            <span id="environment-status" class="status-pill" data-state="ready">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="environment-status-label">Ready</span>
+            </span>
+          </div>
+
+          <div id="environment-options" class="environment-options" role="radiogroup" aria-label="Environment presets"></div>
+
+          <section class="configuration-section" aria-labelledby="room-details-title">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">FIXED ROOM DIMENSIONS</p>
+                <h3 id="room-details-title">Room details</h3>
+              </div>
+              <span class="configuration-unit-note">meters</span>
+            </div>
+            <div id="room-details" class="room-details"></div>
+            <label class="toggle-option">
+              <input id="show-ceiling" type="checkbox" />
+              <span>Show ceiling in preview</span>
+            </label>
+          </section>
+
+          <section class="configuration-section" aria-labelledby="pillar-title">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">STATIC OBSTACLES</p>
+                <h3 id="pillar-title">Pillars</h3>
+              </div>
+              <span id="pillar-count" class="count-pill">0 placed</span>
+            </div>
+            <div id="pillar-fields" class="field-grid"></div>
+            <p id="pillar-feedback" class="pillar-feedback" role="alert" aria-live="assertive" hidden></p>
+            <div class="placement-options" role="radiogroup" aria-label="Pillar placement mode">
+              <label class="choice-card">
+                <input type="radio" name="pillar-placement" value="manual" checked />
+                <span class="choice-copy"><strong>Hand place</strong><small>Drag each pillar on the floor</small></span>
+              </label>
+              <label class="choice-card">
+                <input type="radio" name="pillar-placement" value="random" />
+                <span class="choice-copy"><strong>Randomize</strong><small>Keep every pillar inside and separate</small></span>
+              </label>
+            </div>
+            <button id="randomize-pillars" class="button secondary full-width" type="button">Randomize pillar positions</button>
+            <div id="pillar-list" class="entity-list" aria-live="polite"></div>
+          </section>
+
+          <section class="configuration-section" aria-labelledby="objects-title">
+            <div class="section-heading">
+              <div>
+                <p class="eyebrow">HAND-PLACED ASSETS</p>
+                <h3 id="objects-title">Other objects</h3>
+              </div>
+              <span id="object-count" class="count-pill">0 added</span>
+            </div>
+            <div class="object-palette">
+              <button class="object-add" type="button" data-object-type="cardboard_box"><span class="object-icon box-icon">□</span><span><strong>Cardboard box</strong><small>Add and move by hand</small></span><b>+</b></button>
+              <button class="object-add" type="button" data-object-type="table"><span class="object-icon table-icon">┳</span><span><strong>Table</strong><small>Add and move by hand</small></span><b>+</b></button>
+              <button class="object-add" type="button" data-object-type="chair"><span class="object-icon chair-icon">♧</span><span><strong>Office chair</strong><small>Add and move by hand</small></span><b>+</b></button>
+            </div>
+            <div id="object-list" class="entity-list" aria-live="polite"></div>
+          </section>
+
+          <div class="configuration-note">
+            <span class="note-icon" aria-hidden="true">↗</span>
+            <p>The room center is the origin. Pillars cannot be moved outside the room or into one another.</p>
+          </div>
+        </aside>
+
+        <section class="surface preview-card" aria-labelledby="preview-title">
+          <div class="preview-heading">
+            <div>
+              <p class="eyebrow">LIVE PREVIEW</p>
+              <h2 id="preview-title">Environment layout</h2>
+            </div>
+            <div class="preview-heading-actions">
+              <div class="transform-toolbar" role="toolbar" aria-label="Object transform mode">
+                <button class="mode-button active" type="button" data-transform-mode="translate">Move</button>
+                <button class="mode-button" type="button" data-transform-mode="rotate">Rotate</button>
+              </div>
+              <div class="camera-toolbar" role="toolbar" aria-label="Preview camera view">
+                <button class="view-button" type="button" data-camera-view="top">Top</button>
+                <button class="view-button active" type="button" data-camera-view="isometric">Iso</button>
+                <button class="view-button" type="button" data-camera-view="front">Front</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="preview-stage" class="preview-stage">
+            <canvas id="preview-canvas" aria-label="Interactive 3D environment preview"></canvas>
+            <div id="loading-overlay" class="preview-overlay loading-overlay">
+              <span class="spinner" aria-hidden="true"></span>
+              <span>Preparing environment preview…</span>
+            </div>
+            <div id="preview-error" class="preview-overlay error-overlay" hidden>
+              <strong>Preview unavailable</strong>
+              <span>Check that the UI server can serve the environment assets.</span>
+            </div>
+            <div id="placement-feedback" class="placement-feedback" role="alert" aria-live="assertive" hidden>
+              <strong id="placement-feedback-title">Placement rejected</strong>
+              <span id="placement-feedback-message"></span>
+            </div>
+            <p class="camera-hint">Drag to orbit <span aria-hidden="true">·</span> Scroll to zoom</p>
+          </div>
+
+          <div class="preview-footer">
+            <div class="legend"><span><i class="legend-swatch room-swatch"></i>Room shell</span><span><i class="legend-swatch pillar-swatch"></i>Pillars</span><span><i class="legend-swatch object-swatch"></i>Objects</span></div>
+            <div class="selection-actions"><span id="selection-label" class="selection-label">Nothing selected</span><button id="delete-selected" class="remove-button" type="button" disabled>Remove selected</button></div>
+          </div>
+
+          <section class="output-panel" aria-labelledby="output-title">
+            <div class="output-heading">
+              <div>
+                <p class="eyebrow">CONFIGURATION OUTPUT</p>
+                <h3 id="output-title">Environment manifest</h3>
+              </div>
+              <button id="generate-sdf" class="button primary" type="button">Generate environment.sdf</button>
+            </div>
+            <p id="sdf-status" class="sdf-status" role="status" aria-live="polite" hidden></p>
+            <pre id="environment-json" class="environment-json"></pre>
+          </section>
+        </section>
+      </section>
+
+      <noscript><p class="noscript-message">Enable JavaScript to use the interactive environment configurator.</p></noscript>
+    </main>
+    <script type="module" src="/env_configurator/environment.js"></script>
+  </body>
+</html>
