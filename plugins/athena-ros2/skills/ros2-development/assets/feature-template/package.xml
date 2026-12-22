@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>athena_feature_template</name>
+  <version>0.1.0</version>
+  <description>Template for an Athena feature package: PX4 local position republished as an ENU pose.</description>
+  <maintainer email="maintainer@example.com">Maintainer</maintainer>
+  <license>Apache-2.0</license>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>px4_msgs</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <test_depend>python3-pytest</test_depend>
+  <export><build_type>ament_python</build_type></export>
+</package>

@@ -443,28 +443,6 @@
           </pressure>
         </air_pressure>
       </sensor>
-      <sensor name="rgb-camera_sensor" type="camera">
-        <!-- The optical center sits just ahead of the CAD lens face. -->
-        <pose>0.122 -0.000105 0.0265 0 0 0</pose>
-        <gz_frame_id>base_link</gz_frame_id>
-        <always_on>1</always_on>
-        <update_rate>15</update_rate>
-        <topic>/rgb_camera/image</topic>
-        <camera>
-          <camera_info_topic>/rgb_camera/camera_info</camera_info_topic>
-          <horizontal_fov>1.0471975512</horizontal_fov>
-          <image>
-            <width>320</width>
-            <height>240</height>
-            <format>R8G8B8</format>
-            <anti_aliasing>0</anti_aliasing>
-          </image>
-          <clip>
-            <near>0.05</near>
-            <far>100</far>
-          </clip>
-        </camera>
-      </sensor>
       <sensor name="navsat_sensor" type="navsat">
         <pose>0 0 0.08 0 0 0</pose>
         <gz_frame_id>base_link</gz_frame_id>

@@ -886,6 +886,7 @@ def _start_bringup(
 ) -> None:
     run.enter_phase("bringup")
     result = run.result
+    prototype_imu = result["inputs"].get("drone_model") == "dev_drone"
     bringup = run.start("bringup", [
         "ros2", "launch", "sim_bringup", "simulation.launch.py",
         f"world_sdf:={world}", f"drone_sdf:={drone}",
@@ -893,6 +894,7 @@ def _start_bringup(
         f"spawn_z:={spawn_pose.z_m}", f"spawn_yaw:={spawn_pose.yaw_rad}",
         f"log_dir:={run.run_dir / 'process_logs'}", f"status_file:={run.status_path}",
         f"px4_parameters:={json.dumps(parameters, separators=(',', ':'))}",
+        f"prototype_imu:={str(prototype_imu).lower()}",
     ])
     result["artifacts"]["process_logs"] = str(run.run_dir / "process_logs")
     result["artifacts"]["startup_status"] = str(run.status_path)

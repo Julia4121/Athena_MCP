@@ -1,0 +1,6 @@
+# Package defaults. Override them in a copy passed as params_file, not here.
+feature_pose:
+  ros__parameters:
+    publish_rate_hz: 10.0
+    stale_timeout_s: 0.5
+    frame_id: px4_local_enu

@@ -163,6 +163,7 @@ def check_onboard(
     duration_seconds: int = 10,
     observe_seconds: int = 1,
     project_dir: str | None = None,
+    minimum_rates_hz: dict[str, float] | None = None,
 ) -> dict[str, str]:
     """Briefly run the deployed launch on a grounded, disarmed vehicle.
 
@@ -173,6 +174,13 @@ def check_onboard(
     (topic to node). The observation window starts once the supervisor sees
     disarmed PX4 status and the expected publishers are available. Checks
     disarm before launch and after shutdown. run_aaa_test reuses this launch.
+
+    The outcome reports each expected topic's message count, rate, and largest
+    gap over the observation window, plus Pi and launch CPU load. A publisher
+    can exist without sending anything, so for each periodic output list the
+    lowest acceptable rate in minimum_rates_hz (topic to Hz, below the nominal
+    rate); the check then fails when that topic publishes slower. Rate checks
+    need observe_seconds of at least 2.
     """
 
     return start_job("check", {
@@ -182,6 +190,7 @@ def check_onboard(
         "expected_publishers": expected_publishers,
         "duration_seconds": duration_seconds,
         "observe_seconds": observe_seconds,
+        "minimum_rates_hz": minimum_rates_hz,
     }, project_dir)
 
 

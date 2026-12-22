@@ -2,7 +2,7 @@
 
 ## Replay
 
-Commit the [Atlas scenario](../SKILL.md#atlas-scenario-files) and feature together on the feature repository's main branch and publish the exact revision to be flown. Use the same fixtures, limits, checkpoints, hand-offs, launch parameters, and acceptance criteria as physical AAA. Take the spawn position and heading from the selected fence's saved Home and express them in Gazebo ENU. The `original` profile uses `original_fence.plan` and faces Vicon +X. The `alternative` profile uses `vicon_room_fence.plan` and faces Vicon +Y.
+Commit the [Atlas scenario](../SKILL.md#atlas-scenario-files) and feature together on the feature repository's main branch. The replay needs a clean checkout, not a published one. Replay local commits while iterating, then push the commit that passed unchanged before preflight, which requires it at the head of the published main branch. Use the same fixtures, limits, checkpoints, hand-offs, launch parameters, and acceptance criteria as physical AAA. Take the spawn position and heading from the selected fence's saved Home and express them in Gazebo ENU. The `original` profile uses `original_fence.plan` and faces Vicon +X. The `alternative` profile uses `vicon_room_fence.plan` and faces Vicon +Y.
 
 Pass the agreed world and spawn pose to `run_simulation_test`. Set `background=true`, `drone_model="dev_drone"`, `px4_parameters={"COM_RC_IN_MODE": 1}`, the shared `application_launch`, and `aaa_scenario_id`. Pass the selected custom Dev SDF if configured. Set `source_repository_path` to the clean Git root in the container, either `/home/ws` or `/home/ws/src/<feature-repository>`. Follow the job to its terminal result with `simulation_status`. Use the scenario manifest path and selected fence profile in `test_argv`, as in this example for the original fence.
 
@@ -16,7 +16,7 @@ A qualifying replay passes Atlas startup and scenario assertions, verifies airbo
 
 ## Preflight
 
-Pass `repository_path`, `package_name`, `source_sha`, `platform_sha`, `simulation_result_path`, and the `world_sha256` from `sha256sum` of the agreed Gazebo world SDF to `preflight_onboard`. Supply the planned `scenario_id`, `pi_launch_file`, and `pi_launch_arguments`, or use their replay values. List agreed argument names whose Pi values differ in `environment_launch_arguments`. Save the returned `preflight_id` and use the same inputs for deployment. The Pi needs SSH access to the published repositories.
+Pass `repository_path`, `package_name`, `source_sha`, `platform_sha`, `simulation_result_path`, and the `world_sha256` from `sha256sum` of the agreed Gazebo world SDF to `preflight_onboard`. Supply the planned `scenario_id`, `pi_launch_file`, and `pi_launch_arguments`, or use their replay values. List agreed argument names whose Pi values differ in `environment_launch_arguments`. Without `pi_launch_arguments`, the Pi gets the replay's values. Preflight refuses `use_sim_time:=true` for the Pi, so pass `use_sim_time:=false` and list `use_sim_time` as environment-specific when the replay set it. Save the returned `preflight_id` and use the same inputs for deployment. The Pi needs SSH access to the published repositories.
 
 If preflight reports `hotspot_switch_required`, verify the laptop has the `DronePiNet` profile on a separate adapter and the Pi has the `aaa-deploy-network` helper from `deploy.py platform`. Use a band and channel the Pi can see. Athena uses timed NetworkManager checkpoints and verifies connectivity and live disarm before confirming the switch. An unconfirmed switch rolls back. If installation fails, the active route stays available for recovery.
 
@@ -34,6 +34,8 @@ Every report includes `flight_job_id`, `baseline_sha` (the failed flight's featu
 ## Bench supervision
 
 Prefer `expected_publishers` with topic-to-node mappings. Use `expected_topics` when node names are unavailable. The `observe_seconds` window starts after the arming watch sees disarmed PX4 status and the expected publishers appear. The supervisor stops the application and fails the check if PX4 arms or its status is absent for more than 5 s. Verify the launch stopped and PX4 is disarmed.
+
+A publisher can exist without sending anything, for example when its timers wait for a `/clock` that never comes. For each periodic output, pass `minimum_rates_hz` with a rate below the nominal one, such as 80% of it, and use `observe_seconds` of at least 2. The check then fails for a slower topic. Leave event-driven topics without a minimum. The outcome's `message_traffic` reports each expected topic's message count, rate, and largest gap, including the age of its last message at the end of the window. `pi_cpu` reports system load across all cores and the launch's load as a percentage of one core. Gazebo runs on the laptop, so compare these with the replay before flight and report high load or slow topics as risks.
 
 ## Layout confirmation
 

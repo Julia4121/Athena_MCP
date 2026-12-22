@@ -16,6 +16,7 @@ from pathlib import Path
 SENSOR_BRIDGES = {
     "air_pressure": ("gz.msgs.FluidPressure", "sensor_msgs/msg/FluidPressure"),
     "camera": ("gz.msgs.Image", "sensor_msgs/msg/Image"),
+    "thermal_camera": ("gz.msgs.Image", "sensor_msgs/msg/Image"),
     "depth_camera": ("gz.msgs.Image", "sensor_msgs/msg/Image"),
     "gps": ("gz.msgs.NavSat", "sensor_msgs/msg/NavSatFix"),
     "navsat": ("gz.msgs.NavSat", "sensor_msgs/msg/NavSatFix"),
@@ -88,6 +89,21 @@ def _sensor_bridges(drone_sdf: Path) -> list[str]:
             if camera_info_topic:
                 topics[camera_info_topic] = ("gz.msgs.CameraInfo", "sensor_msgs/msg/CameraInfo")
     return [f"{topic}@{ros_type}[{gz_type}" for topic, (gz_type, ros_type) in topics.items()]
+
+
+def _sensor_relay_arguments(drone_sdf: Path, prototype_imu: bool) -> tuple[list[str], list[str]]:
+    sensors = ET.parse(drone_sdf).getroot().findall(".//sensor")
+    remaps, relay = [], []
+    for sensor in sensors:
+        topic = (sensor.findtext("topic") or "").strip()
+        if prototype_imu and sensor.get("type") == "imu" and sensor.get("name") == "imu_sensor" and topic:
+            raw_imu = "/athena/sim/raw_imu"
+            remaps.extend(("-r", f"{topic}:={raw_imu}"))
+            relay.extend(("--imu-input", raw_imu, "--imu-output", topic))
+        if (sensor.get("type") == "thermal_camera" and topic == "/thermal_camera/image"
+                and sensor.findtext("camera/image/format") == "L16"):
+            relay.extend(("--thermal-input", topic))
+    return remaps, relay
 
 
 class Supervisor:
@@ -305,9 +321,16 @@ class Supervisor:
             px4_env,
             px4=True,
         )
-        bridges = _sensor_bridges(Path(self.args.drone_sdf))
-        self._start("ros_gz_bridge", ["ros2", "run", "ros_gz_bridge", "parameter_bridge", *bridges], self.env)
+        drone_sdf = Path(self.args.drone_sdf)
+        bridges = _sensor_bridges(drone_sdf)
+        remaps, relay = _sensor_relay_arguments(drone_sdf, self.args.prototype_imu == "true")
+        bridge_command = ["ros2", "run", "ros_gz_bridge", "parameter_bridge", *bridges]
+        if remaps:
+            bridge_command.extend(("--ros-args", *remaps))
+        self._start("ros_gz_bridge", bridge_command, self.env)
         self._wait("px4_telemetry", self._ros_probe, seconds=110)
+        if relay:
+            self._start("prototype_sensor_relay", ["ros2", "run", "sim_bringup", "sensor_relay", *relay], self.env)
         # PX4 skips a write when the requested value equals the current default.
         # Apply the values again after the airframe has set its own defaults.
         self.phase = "px4_parameters"
@@ -354,6 +377,7 @@ def main() -> None:
     for field in ("spawn_x", "spawn_y", "spawn_z", "spawn_yaw"):
         parser.add_argument("--" + field.replace("_", "-"), type=float, required=True)
     parser.add_argument("--px4-parameters", default="{}")
+    parser.add_argument("--prototype-imu", choices=("true", "false"), default="false")
     args, _ = parser.parse_known_args()
     supervisor = Supervisor(args)
 

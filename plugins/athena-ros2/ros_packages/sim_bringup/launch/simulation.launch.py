@@ -19,9 +19,11 @@ def generate_launch_description():
         "px4_parameters",
     )
     arguments = [DeclareLaunchArgument(name) for name in names]
+    arguments.append(DeclareLaunchArgument("prototype_imu", default_value="false"))
     command = []
     for name in names:
         command.extend(("--" + name.replace("_", "-"), LaunchConfiguration(name)))
+    command.extend(("--prototype-imu", LaunchConfiguration("prototype_imu")))
     return LaunchDescription(
         [
             *arguments,

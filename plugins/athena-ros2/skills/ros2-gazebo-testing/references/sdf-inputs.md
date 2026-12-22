@@ -44,7 +44,9 @@ For an empty room, use this manifest with `"environment"` set to `"tripleA"` (34
 {"environment": "tripleA", "pillars": {"shape": "circular", "radius_m": 0.2, "length_m": 0.4, "width_m": 0.4, "count": 0, "placement": "manual", "positions": []}, "objects": []}
 ```
 
-Drone manifest entries specify each sensor's ID, position, and rotation in configurator coordinates. Include the sensors needed for the agreed localization method. The bundled Dev SDF includes an RGB camera and NavSat.
+Drone manifest entries specify each sensor's ID, position, and rotation in configurator coordinates. The bundled Dev SDF includes NavSat. Add `rgb-camera` in the drone configurator for visible-camera VIO. It defaults to the deployed OV9281's calibrated 640 × 400 monochrome stream at 20 Hz on `/rgb_camera/image` and `/rgb_camera/camera_info`. Add `thermal-camera` for a Lepton 3.5 preset at 160 × 120, 57° horizontal, and 8.7 Hz. The thermal bridge publishes the Gazebo image on `/thermal_camera/image` and the prototype's 32FC1 Celsius format on `/thermal/temperature` with the default L16 preset.
+
+For `drone_model="dev_drone"`, the ROS IMU relay resamples the unmodified Gazebo/PX4 IMU feed on a 9, 9, 12 ms cadence. It applies a 95.907 ms sample interval at the observed PX4 arming transition. These values approximate the sensor timestamps of three prototype VIO bags, which averaged about 100 Hz with 63–237 ms gaps around arming. The simulated gap uses the latest recording's duration. Its onset is aligned to the simulator's observed armed status. ROS consumers can use `/imu/data` or the existing simulated IMU topic.
 
 The runner requires an IMU, a magnetometer, and an air-pressure sensor. AAA replay can omit the air-pressure sensor when `EKF2_BARO_CTRL=0`. Simulated Vicon supplies position, height, and yaw through the bridge, and Athena sets `SYS_HAS_BARO=0` in PX4 SITL for a model without a barometer. A world with a simulated magnetometer needs `<spherical_coordinates>` even without NavSat.
 

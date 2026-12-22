@@ -17,6 +17,7 @@ setup(
     zip_safe=True,
     entry_points={"console_scripts": [
         "startup = sim_bringup.startup:main",
+        "sensor_relay = sim_bringup.sensor_relay:main",
         "contact_monitor = sim_bringup.contact_monitor:main",
         "vicon_relay = sim_bringup.vicon_relay:main",
         "flight_report = sim_bringup.flight_report:main",

@@ -102,12 +102,10 @@ def test_bundled_dev_assets_resolve_after_nonvisual_preparation(tmp_path: Path) 
     assert runner.contact_topics(prepared) == ["/drone/contact"]
     assert runner._collision_geometry(original) == runner._collision_geometry(nonvisual)
 
-    camera_bridges = {
-        "/rgb_camera/image@sensor_msgs/msg/Image[gz.msgs.Image",
-        "/rgb_camera/camera_info@sensor_msgs/msg/CameraInfo[gz.msgs.CameraInfo",
-    }
-    assert camera_bridges <= set(_sensor_bridges(DEV_DRONE_SDF))
-    assert camera_bridges.isdisjoint(_sensor_bridges(prepared))
+    # The bundled Dev model has no camera; the OV9281 is added through the drone configurator.
+    assert not original.findall(".//sensor[@type='camera']")
+    for sdf in (DEV_DRONE_SDF, prepared):
+        assert not [bridge for bridge in _sensor_bridges(sdf) if bridge.startswith("/rgb_camera/")]
 
 
 def test_model_selection_errors_are_preflight_diagnostics(tmp_path: Path) -> None:

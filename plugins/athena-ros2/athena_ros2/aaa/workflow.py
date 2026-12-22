@@ -448,6 +448,9 @@ def _launch_arguments(arguments: list[str]) -> dict[str, str]:
     return parsed
 
 
+SIM_TIME_TRUE = frozenset({"true", "1", "yes", "on"})
+
+
 def _planned_pi_launch(evidence: SimulationEvidence, request: dict) -> list[str]:
     if request.get("scenario_id") not in (None, evidence.scenario_id):
         raise ValueError("The planned AAA scenario differs from the passing simulation")
@@ -464,6 +467,12 @@ def _planned_pi_launch(evidence: SimulationEvidence, request: dict) -> list[str]
     changed = sorted(name for name in names - environment if evidence.launch_arguments.get(name) != planned.get(name))
     if changed:
         raise ValueError(f"Pi launch arguments differ from simulation: {', '.join(changed)}")
+    if planned.get("use_sim_time", "").strip().lower() in SIM_TIME_TRUE:
+        # Nothing publishes /clock on the Pi, so ROS-time timers would never fire.
+        raise ValueError(
+            "The Pi launch would run with use_sim_time:=true, but nothing publishes /clock on the Pi. "
+            "Pass use_sim_time:=false in pi_launch_arguments and list use_sim_time in environment_launch_arguments."
+        )
     return arguments
 
 
@@ -1458,6 +1467,45 @@ def _pi_publisher_probe(
     return json.loads(_ssh(AAA_PI, "bash -lc " + shlex.quote(command), timeout=timeout + 15))
 
 
+# Rates measured over a shorter window are too coarse to judge.
+MINIMUM_RATE_WINDOW_SECONDS = 2
+
+
+def _minimum_rates(value: object, expected: dict, observe_seconds: int) -> dict[str, float]:
+    """Validate minimum_rates_hz: positive rates for topics the check already expects."""
+
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or any(
+        not isinstance(topic, str) or isinstance(rate, bool) or not isinstance(rate, (int, float))
+        or not math.isfinite(rate) or rate <= 0
+        for topic, rate in value.items()
+    ):
+        raise ValueError("minimum_rates_hz must map ROS topics to positive rates in Hz")
+    if unknown := sorted(set(value) - set(expected)):
+        raise ValueError(f"Add {', '.join(unknown)} to expected_topics or expected_publishers to check its rate")
+    if value and observe_seconds < MINIMUM_RATE_WINDOW_SECONDS:
+        raise ValueError(f"Checking minimum_rates_hz needs observe_seconds of at least {MINIMUM_RATE_WINDOW_SECONDS}")
+    return {topic: float(rate) for topic, rate in value.items()}
+
+
+def _slow_topics(minimum_rates: dict[str, float], traffic: dict, window_seconds: object) -> list[str]:
+    """One problem per topic that published slower than agreed during the observation window."""
+
+    problems = []
+    for topic, minimum in sorted(minimum_rates.items()):
+        observed = traffic.get(topic) or {}
+        if observed.get("error"):
+            problems.append(f"{topic} rate could not be measured: {observed['error']}")
+        elif (observed.get("rate_hz") or 0.0) < minimum:
+            window = f" over {window_seconds:.1f} s" if isinstance(window_seconds, (int, float)) else ""
+            problems.append(
+                f"{topic} published {observed.get('messages', 0)} messages ({observed.get('rate_hz', 0.0):.1f} Hz)"
+                f"{window}; expected at least {minimum:g} Hz"
+            )
+    return problems
+
+
 def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     """Exercise the deployed launch on a grounded, disarmed vehicle."""
 
@@ -1485,6 +1533,7 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     observe_seconds = request.get("observe_seconds", 1)
     if type(observe_seconds) is not int or not 0 <= observe_seconds < duration:
         raise ValueError("observe_seconds must be a nonnegative integer below duration_seconds")
+    minimum_rates = _minimum_rates(request.get("minimum_rates_hz"), expected, observe_seconds)
     pi_sha = _require_pi_source(deployed["repository_path"], deployed["source_sha"])
     _set_job_phase(job_dir, "checking_existing_publishers")
     baseline = _pi_publisher_probe(expected) if expected else {}
@@ -1494,6 +1543,8 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
     pid, remote_log = _start_pi_launch(job_dir.name, package, launch_file, arguments, arm_watch=ARM_WATCH_ALWAYS)
     error: str | None = None
     publishers: dict = {}
+    traffic: dict = {}
+    pi_cpu: dict | None = None
     disarmed = False
     stopped = False
     supervisor_ready = False
@@ -1506,6 +1557,8 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
             supervisor_ready_file=str(PurePosixPath(remote_log).with_name(BENCH_READY_FILE)),
         )
         publishers = readiness["publishers"]
+        traffic = readiness.get("traffic") or {}
+        pi_cpu = readiness.get("cpu")
         supervisor_ready = readiness.get("supervisor_ready") is True
         problems = []
         # Missing publishers come first: a feature that failed to start is the likelier cause.
@@ -1515,6 +1568,8 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
             problems.append("The feature supervisor did not confirm a disarmed PX4 status during the bench check")
         if not problems and not readiness["ready"]:
             problems.append(f"Pi launch readiness did not persist for {observe_seconds} seconds")
+        if not problems:
+            problems.extend(_slow_topics(minimum_rates, traffic, readiness.get("window_seconds")))
         if problems:
             raise RuntimeError("; ".join(problems))
     except Exception as exc:  # noqa: BLE001 - any failure must still reach cleanup and the job report
@@ -1561,6 +1616,9 @@ def check_onboard(settings: Settings, job_dir: Path, request: dict) -> dict:
         "expected_topics": expected_topics,
         "observed_publishers": publishers,
         "expected_publishers": expected_publishers,
+        "minimum_rates_hz": minimum_rates,
+        "message_traffic": traffic,
+        "pi_cpu": pi_cpu,
         "disarmed_confirmed": disarmed,
         "pi_launch_stopped": stopped,
         "armed_during_check": supervisor_kill == ARMED_REASON,

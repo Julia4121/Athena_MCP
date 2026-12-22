@@ -250,6 +250,19 @@ class AAAWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "scenario differs"):
             aaa._planned_pi_launch(evidence, request | {"scenario_id": "other"})
 
+    def test_pi_launch_refuses_simulation_time(self) -> None:
+        evidence = aaa.SimulationEvidence("/tmp/result.json", "hash", "test-hover", "test.launch.py", {
+            "scenario": "hover", "use_sim_time": "True",
+        })
+        # By default the Pi gets the replay's arguments, including Gazebo's simulation time.
+        for request in (
+            {"scenario_id": "test-hover"},
+            {"pi_launch_arguments": ["use_sim_time:=True", "scenario:=hover"],
+             "environment_launch_arguments": ["use_sim_time"]},
+        ):
+            with self.subTest(request=request), self.assertRaisesRegex(ValueError, "nothing publishes /clock on the Pi"):
+                aaa._planned_pi_launch(evidence, request)
+
     def test_network_preflight_keeps_vicon_when_git_works(self) -> None:
         with patch.object(aaa, "_probe_pi", return_value=(aaa.VICON_PROFILES[0], None)) as probe, patch.object(
             aaa, "_pi_git_error", return_value=None,
@@ -875,10 +888,14 @@ class AAAWorkflowTests(unittest.TestCase):
         ])
 
     def _failing_check(self, *, disarmed, stop=None, log_text=None, copy_error=None,
-                       supervisor_ready=True) -> tuple[Mock, dict]:
+                       supervisor_ready=True, request=None, readiness=None) -> tuple[Mock, dict]:
         """Run check_onboard with the given cleanup results; return the stop mock and the outcome."""
 
-        request = {"deploy_job_id": "d" * 32, "expected_topics": [], "duration_seconds": 5, "ground_setup_confirmed": True}
+        request = {
+            "deploy_job_id": "d" * 32, "expected_topics": [], "duration_seconds": 5, "ground_setup_confirmed": True,
+            **(request or {}),
+        }
+        readiness = readiness or {"ready": True, "publishers": {}, "supervisor_ready": supervisor_ready}
 
         def copy_log(_remote, local) -> None:
             if log_text is not None:
@@ -891,7 +908,7 @@ class AAAWorkflowTests(unittest.TestCase):
         ), patch.object(aaa, "_pi_disarmed", side_effect=disarmed), patch.object(
             aaa, "_start_pi_launch", return_value=(123, PI_TEST_LOG),
         ), patch.object(aaa, "_stop_pi_launch", side_effect=stop) as stop_launch, patch.object(
-            aaa, "_pi_publisher_probe", return_value={"ready": True, "publishers": {}, "supervisor_ready": supervisor_ready},
+            aaa, "_pi_publisher_probe", return_value=readiness,
         ), patch.object(aaa, "_copy_pi_log", side_effect=copy_log):
             with self.assertRaisesRegex(RuntimeError, "Pi check failed"):
                 aaa.check_onboard(self.settings, self.workspace, request)
@@ -903,6 +920,47 @@ class AAAWorkflowTests(unittest.TestCase):
         self.assertTrue(outcome["disarmed_confirmed"])
         self.assertFalse(outcome["supervisor_ready"])
         self.assertIn("supervisor did not confirm a disarmed PX4 status", outcome["error"])
+
+    def test_pi_check_fails_a_publisher_that_sends_too_slowly(self) -> None:
+        # A node whose timers never fire, for example under use_sim_time without /clock, still has publishers.
+        traffic = {
+            "/feature/pose": {"type": "geometry_msgs/msg/PoseStamped", "messages": 1, "rate_hz": 0.0, "largest_gap_s": 2.9},
+            "/feature/status": {"type": "std_msgs/msg/String", "messages": 0, "rate_hz": 0.0, "largest_gap_s": 3.0},
+        }
+        cpu = {"cores": 4, "window_seconds": 3.0, "system_percent": 21.0, "launch_percent_of_one_core": 4.0}
+        _stop, outcome = self._failing_check(
+            disarmed=[None, None], log_text="feature output\n",
+            request={"expected_topics": ["/feature/pose", "/feature/status"], "observe_seconds": 3,
+                     "minimum_rates_hz": {"/feature/pose": 8}},
+            readiness={"ready": True, "supervisor_ready": True, "missing": [], "window_seconds": 3.0,
+                       "publishers": {"/feature/pose": ["/feature"], "/feature/status": ["/feature"]},
+                       "traffic": traffic, "cpu": cpu},
+        )
+        self.assertIn("/feature/pose published 1 messages (0.0 Hz) over 3.0 s; expected at least 8 Hz", outcome["error"])
+        # Event topics without an agreed rate are reported, not judged.
+        self.assertNotIn("/feature/status", outcome["error"])
+        self.assertEqual(outcome["minimum_rates_hz"], {"/feature/pose": 8.0})
+        self.assertEqual(outcome["message_traffic"], traffic)
+        self.assertEqual(outcome["pi_cpu"], cpu)
+
+    def test_pi_check_passes_a_publisher_at_its_agreed_rate(self) -> None:
+        self.assertEqual(aaa._slow_topics({"/feature/pose": 8.0}, {"/feature/pose": {"rate_hz": 9.6}}, 3.0), [])
+        self.assertEqual(
+            aaa._slow_topics({"/feature/pose": 8.0}, {"/feature/pose": {"error": "Cannot import x"}}, 3.0),
+            ["/feature/pose rate could not be measured: Cannot import x"],
+        )
+
+    def test_pi_check_validates_minimum_rates_before_launch(self) -> None:
+        expected = {"/feature/pose": None}
+        self.assertEqual(aaa._minimum_rates(None, expected, 1), {})
+        self.assertEqual(aaa._minimum_rates({"/feature/pose": 10}, expected, 2), {"/feature/pose": 10.0})
+        with self.assertRaisesRegex(ValueError, "Add /other to expected_topics"):
+            aaa._minimum_rates({"/other": 10}, expected, 3)
+        with self.assertRaisesRegex(ValueError, "observe_seconds of at least 2"):
+            aaa._minimum_rates({"/feature/pose": 10}, expected, 1)
+        for rate in (0, -1, True, float("nan"), "10"):
+            with self.subTest(rate=rate), self.assertRaisesRegex(ValueError, "positive rates"):
+                aaa._minimum_rates({"/feature/pose": rate}, expected, 3)
 
     def test_pi_check_stops_the_feature_even_if_disarm_is_uncertain(self) -> None:
         stop, outcome = self._failing_check(disarmed=[None, RuntimeError("status unavailable")], log_text="feature output\n")
