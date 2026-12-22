@@ -9,7 +9,7 @@ from pathlib import Path
 
 from athena_ros2.aaa import workflow as aaa
 
-TEMPLATE = Path(__file__).resolve().parents[1] / "skills/ros2-development/assets/feature-template"
+TEMPLATE = Path(__file__).resolve().parents[1] / "ros_packages/templates/feature-template"
 PACKAGE = "athena_feature_template"
 
 

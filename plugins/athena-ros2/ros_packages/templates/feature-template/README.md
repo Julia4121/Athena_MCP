@@ -15,14 +15,17 @@ feature's own behavior, and keep the structure.
 
 ## Copy and rename
 
-From the workspace, with `new_feature` as the new package name:
+Set `package_path` to the path returned by the ROS 2 development skill's feature
+command. The example below uses `new_feature` as the package name.
 
 ```bash
-cp -r "<plugin>/skills/ros2-development/assets/feature-template" src/new_feature
-cd src/new_feature
+package_path="<package_path>"
+mkdir -p "$package_path"
+cp -R "<plugin>/ros_packages/templates/feature-template/." "$package_path/"
+cd "$package_path"
 mv athena_feature_template new_feature
 mv resource/athena_feature_template resource/new_feature
-grep -rl athena_feature_template . | xargs sed -i 's/athena_feature_template/new_feature/g'
+grep -rl --exclude-dir=.git athena_feature_template . | xargs sed -i 's/athena_feature_template/new_feature/g'
 ```
 
 Then update the description, maintainer, and license in `package.xml`, and

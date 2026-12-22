@@ -13,7 +13,7 @@ Where that guidance differs, follow this skill. Python launch files are fine. Pa
 
 For a new feature package, run `uv run --directory "<plugin>" --locked python -m athena_ros2.repositories feature --workspace "<host-workspace>" --package <ros_package_name>`. Omit `--workspace` to use `ATHENA_WORKSPACE`. In a mixed workspace, agree on the package repository with the user. Creating a private repository requires `GITHUB_TOKEN` for the selected account. `--owner` takes precedence over `ATHENA_GITHUB_OWNER`, which overrides `github_owner` in the workspace's `athena.toml`.
 
-Start the package from the [feature template](assets/feature-template/README.md). It separates pure logic from the node and keeps defaults in YAML. Its launch file has a `use_sim_time` argument that defaults to `false`, and its tests run through `colcon test`. Rename it and replace the example logic.
+Copy the [feature template](../../ros_packages/templates/feature-template/README.md) into the `package_path` returned by the feature command. It separates pure logic from the node and keeps defaults in YAML. Its launch file has a `use_sim_time` argument that defaults to `false`, and its tests run through `colcon test`. Rename it and replace the example logic.
 
 ## Implement the flight scenario
 
