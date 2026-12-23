@@ -9,7 +9,9 @@ description: Plan an Athena ROS 2 task with the user and agree on measurable che
 
 Begin the [workflow evaluation](references/workflow.md#record-the-evaluation) and start the `planning` phase before inspecting inputs. Keep planning read-only. Inspect relevant packages and launches, and agree whether package checks, Gazebo, or supervised AeroAquaArena (AAA) are in scope before inspecting environment settings.
 
-Use Codex Plan mode for blocking question cards and log each wait. Ask only about material decisions the user has left open and needs to make. Group related choices, explain their practical effects, and continue independent read-only checks while waiting for a decision or mode switch.
+Use the blocking `message_user__request_user_input` tool in Codex Plan mode for every planning card. Call it as `tools.message_user__request_user_input` in `functions.exec`. If the cell yields, use `functions.wait` on that cell until the tool returns or the request ends. Log each wait and resolve the choice from the returned answer. If the tool is unavailable or the card closes without an answer, report the open choice and keep dependent work pending.
+
+Ask only about material decisions the user has left open and needs to make. Group related choices, explain their practical effects, and continue independent read-only checks while waiting for a decision or mode switch.
 
 When flight validation is relevant and the user has left the scope open, include all three choices on the validation question card.
 
