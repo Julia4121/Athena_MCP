@@ -120,8 +120,9 @@ def test_the_aaa_policy_bounds_targets_speed_and_stabilized(isolated):
     session = FlightSession.__new__(FlightSession)
     session._origin = (5.0, -2.0, 0.3)
     assert session._absolute(Pose(1.0, 2.0, 1.5, 0.0)) == (6.0, 0.0, -1.2, 0.0)
+    assert session._absolute(Pose(0.0, 0.0, 1.9, 0.0)) == pytest.approx((5.0, -2.0, -1.6, 0.0))
     with pytest.raises(ValueError, match="height"):
-        session._absolute(Pose(0.0, 0.0, 1.9, 0.0))
+        session._absolute(Pose(0.0, 0.0, 2.31, 0.0))
     with pytest.raises(ValueError, match="3.0 m of launch"):
         session._absolute(Pose(3.1, 0.0, 1.0, 0.0))
     with pytest.raises(ValueError, match="Speed"):

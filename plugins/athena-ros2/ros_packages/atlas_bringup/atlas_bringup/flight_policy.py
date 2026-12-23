@@ -90,7 +90,7 @@ class FlightPolicy:
 
 FlightPolicy.AAA = FlightPolicy(
     name="AAA",
-    max_up_m=1.8,  # 0.2 m below AAA's 2 m vertical fence.
+    max_up_m=2.3,  # 0.2 m below AAA's 2.5 m vertical fence.
     # Without a saved fence, targets stay inside a circle that fits the
     # original AAA fence. With one, every target is checked against the polygon.
     max_horizontal_m=3.0,
