@@ -9,6 +9,8 @@ Use this workflow when the agreed plan includes physical AAA. Carry forward the 
 
 ## Order of work
 
+Use the [confirmed flight parameters](../athena-planning/SKILL.md#confirm-flight-parameters) and [agreed tolerances](../athena-planning/references/flight-planning.md#choose-flight-tolerances) for both the qualifying replay and physical flight. Resolve any open choices before running the affected scenario.
+
 1. **Replay.** Require a [matching Dev-drone pass](#simulate-the-scenario) on a clean commit of the feature and scenario before proceeding. Iterate on local commits and publish only the commit that passed.
 2. **Preflight.** Push the replayed commit to the feature repository's main branch unchanged. If publishing changes the SHA, for example after a rebase, replay the new commit. Pin the feature SHA in the platform's `development.repos` and `onboard.repos`, run `scripts/validate_repository_set.py`, and commit and publish platform main. Call `preflight_onboard` with the pinned revisions, replay result, agreed world SHA-256, and planned scenario and Pi launch inputs. Keep `preflight_id` and resolve blockers, including any required network switch. [Platform checkout](../athena-planning/references/workflow.md#workspace) · [Preflight inputs and Wi-Fi setup](references/validation.md#preflight)
 3. **Deploy.** Obtain fresh [ground confirmation](#ground-setup-confirmation) for `operation="deployment"`. Call `deploy_onboard` with the same preflight inputs, `preflight_id`, and `ground_setup_confirmed=true`. Wait for a verified Pi deployment.
@@ -44,7 +46,7 @@ Use `recording_topics` entries with `topic` and ROS `message_type`, such as `px4
 
 For an Atlas-piloted takeoff into Position hover, use PX4 native takeoff in both replay and flight. Pass the agreed height tolerance to the takeoff and verify a continuous hover after the Position switch. Use stick takeoff when the test calls for pilot stick inputs during liftoff.
 
-For Position, Altitude, and Stabilized hover checks, use the [flight planning tolerances](../athena-planning/references/flight-planning.md#write-the-flight-steps) and verify clearance for the next maneuver from the measured hover.
+For Position, Altitude, and Stabilized hover checks, use the agreed horizontal and vertical tolerances and verify clearance for the next maneuver from the measured hover.
 
 ### Portable maneuvers
 

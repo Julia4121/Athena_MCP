@@ -11,11 +11,29 @@ Begin the [workflow evaluation](references/workflow.md#record-the-evaluation) an
 
 Use Codex Plan mode for blocking question cards and log each wait. Ask only about material decisions the user has left open and needs to make. Group related choices, explain their practical effects, and continue independent read-only checks while waiting for a decision or mode switch.
 
+When flight validation is relevant and the user has left the scope open, include all three choices on the validation question card.
+
+- **Package checks only**
+- **Package checks + Gazebo**
+- **Package checks + Gazebo + supervised AAA** (matching replay followed by physical flight with operator approval)
+
+Put the recommended choice first. Include physical AAA only when the user explicitly chooses or requests it. Carry forward any validation scope the user has already specified.
+
 ## Agree on behavior and evidence
 
-Record the application entry point, trigger, expected behavior, defaults with units, flight limits, and scenario overrides. For application-owned maneuvers, agree on prerequisites, path reference, heading, completion, and what follows.
+Record the application entry point, trigger, and expected behavior. For application-owned maneuvers, agree on prerequisites, path reference, heading, completion, and what follows.
+
+### Confirm flight parameters
+
+Show the proposed shipped defaults and the effective values for each flight scenario, with units where applicable. Include maneuver geometry, speeds, takeoff and entry targets, flight limits, and other parameters that affect the route, behavior, or acceptance checks. Identify scenario overrides and explain their effect on the flight. For AAA, show the values shared by the qualifying replay and the physical scenario.
+
+Group open parameter choices in a question card that lets the user accept the proposed values or supply changes. Treat values the user already specified as confirmed. Confirm proposed changes to agreed parameters before the affected stage runs, including changes made to fit a flight envelope.
+
+### Agree on acceptance checks
 
 For Offboard, agree when commands stop on pilot exit and how control resumes, including progress and pose reference. Test a mid-run exit, hand-back, and re-entry as applicable. Agree on and test unexpected-loss recovery separately when it is in scope.
+
+Use the [standard flight tolerances](references/flight-planning.md#choose-flight-tolerances) in the checklist. Include any proposed tighter tolerance and its rationale in the regular plan review.
 
 Keep one acceptance checklist in the task notes or scenario plan. Give each check a stable ID, pass threshold, validation stage, and expected evidence. Pick the earliest safe stage that can answer each question. Reuse applicable logs, bags, or configuration. Use a ground-only Gazebo diagnostic for topics or fusion, simulation for maneuver behavior, and a supervised bench check for hardware signals. When flight data is needed, choose the smallest maneuver that can answer the question within the agreed limits. Record which checks still need the full scenario.
 

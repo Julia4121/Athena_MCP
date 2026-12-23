@@ -9,6 +9,8 @@ Pass the [workflow evaluation ID](../athena-planning/references/workflow.md#reco
 
 ## Choose the run
 
+Use the [confirmed flight parameters](../athena-planning/SKILL.md#confirm-flight-parameters) and [agreed tolerances](../athena-planning/references/flight-planning.md#choose-flight-tolerances). Resolve any open choices before running the affected scenario.
+
 - **Gazebo only.** Use the agreed vehicle, world, flight area, and localization. For test-owned flight, use `FlightSession` with `FlightPolicy.open()` inside isolated simulation. For a supervised feature phase, keep the test session open while the application launches under Athena's supervisor. [FlightSession reference](references/flight-session.md)
 - **AAA replay.** Follow the [AAA replay procedure](../ros2-aaa-testing/references/validation.md#replay) for the committed Atlas scenario and shared launch. Carry its qualifying result into AAA deployment.
 
