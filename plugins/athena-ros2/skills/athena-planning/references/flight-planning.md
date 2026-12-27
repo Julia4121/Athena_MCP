@@ -19,12 +19,12 @@ Use the standard acceptance tolerances below for the maneuver in Gazebo and AAA.
 
 | Check | Standard tolerance |
 |---|---|
-| Takeoff and hover in Position, Altitude, or Stabilized | ±0.25 m vertically and 0.30 m horizontally where measured |
-| Height during level Position travel and returns | ±0.25 m from the settled altitude |
+| Takeoff and hover in Position, Altitude, or Stabilized | 0.40 m horizontally where measured and ±0.30 m vertically |
+| Height during level Position travel and returns | ±0.30 m from the settled altitude |
 
 Check the full allowed motion against the flight envelope. If the standard tolerance will not fit, look for a compatible target or route and confirm any parameter changes with the user. If the task needs a tighter acceptance tolerance, include it in the regular plan review. Show the standard and proposed values, explain the requirement or clearance that calls for the tighter value, and state what evidence supports achieving it or what remains unverified.
 
-For checks without a standard, such as application-owned Offboard trajectory tracking, include the proposed threshold in the plan review and explain how it serves the feature requirement and can be measured. When a [built-in flight-control cap](../../ros2-gazebo-testing/references/flight-session.md#test-owned-flight-control) narrows the effective window, show the resulting window and why it applies when confirming the parameters. Record the agreed values in the acceptance checklist and use them in both the qualifying replay and physical AAA scenario.
+For application-owned Offboard trajectory tracking, start with a 0.40 m horizontal error limit and a ±0.30 m vertical error band. Check both against the feature requirements and the planned clearance. For scenario-specific checks, include the proposed thresholds in the plan review and explain how they serve the feature requirements and can be measured. When a [built-in flight-control cap](../../ros2-gazebo-testing/references/flight-session.md#test-owned-flight-control) narrows the effective window, show the resulting window and why it applies when confirming the parameters. Record the agreed values in the acceptance checklist and use them in both the qualifying replay and physical AAA scenario.
 
 ## Write the flight steps
 

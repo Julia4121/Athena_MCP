@@ -32,6 +32,7 @@ from .px4_topics import px4_topic_for_message
 from .scenario_context import ScenarioContext
 from .scenario_plan import (
     SCENARIO_PASS_NAME,
+    compile_scenario,
     portable_digest,
     publisher_issue,
     scenario_pass,
@@ -44,7 +45,7 @@ def _load_run(module_path: Path, source: str, scenario_id: str):
     # Execute the source directly: an import would write bytecode into the clean feature checkout.
     module = types.ModuleType(f"athena_simulated_scenario_{scenario_id.replace('-', '_')}")
     module.__file__ = str(module_path)
-    exec(compile(source, str(module_path), "exec"), module.__dict__)  # noqa: S102 - the committed scenario
+    exec(compile_scenario(source, str(module_path)), module.__dict__)  # noqa: S102 - the committed scenario
     run = getattr(module, "run", None)
     if not callable(run):
         raise ValueError("Custom scenario must define run(context, scenario)")  # noqa: TRY004 - matches scenario_child

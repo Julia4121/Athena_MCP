@@ -1,9 +1,12 @@
 """Validate an Atlas scenario plan and the simulation pass that replayed it."""
 
+import ast
 import hashlib
 import json
 import re
+from itertools import pairwise
 from pathlib import Path
+from types import CodeType
 
 from .feature_guard import (
     ATLAS_INPUT_TOPICS,
@@ -31,6 +34,42 @@ ATLAS_FLIGHT_CODE = (
 PX4_INPUT_TOPIC = re.compile(r"^/fmu/in/([a-z0-9_]+?)(_v\d+)?$")
 ATLAS_CHILD_NODE = "/atlas_scenario_child"
 ATLAS_NODES = frozenset({"/atlas_scenario_supervisor", ATLAS_CHILD_NODE})
+
+
+def _timestamp_field(expression: ast.expr) -> str | None:
+    # Recognize a timestamp with a literal tolerance, without treating a
+    # duration or an explicitly converted timestamp as a raw clock value.
+    if (
+        isinstance(expression, ast.BinOp)
+        and isinstance(expression.op, (ast.Add, ast.Sub))
+        and isinstance(expression.right, ast.Constant)
+        and type(expression.right.value) in (int, float)
+    ):
+        expression = expression.left
+    if isinstance(expression, ast.Attribute):
+        return expression.attr
+    return None
+
+
+def compile_scenario(source: str, filename: str) -> CodeType:
+    """Reject direct mixed-clock expressions before running a Python scenario."""
+    tree = ast.parse(source, filename=filename)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            operands = pairwise((node.left, *node.comparators))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+            operands = ((node.left, node.right),)
+        else:
+            continue
+        for left, right in operands:
+            if {_timestamp_field(left), _timestamp_field(right)} == {"timestamp", "nav_state_timestamp"}:
+                raise ValueError(
+                    f"{filename}:{node.lineno}: PX4 nav_state_timestamp uses boot time, while DDS can "
+                    "synchronize message timestamp fields to ROS time. Use message timestamps from the "
+                    "same clock. For an Offboard-to-Position handback, use "
+                    "atlas_bringup.flight_px4.verify_offboard_handoff."
+                )
+    return compile(tree, filename, "exec")
 
 
 def portable_digest(scenario: dict) -> str | None:

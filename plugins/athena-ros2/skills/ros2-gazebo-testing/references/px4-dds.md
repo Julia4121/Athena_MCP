@@ -5,6 +5,7 @@ For this container, inspect `/opt/PX4-Autopilot/src/modules/uxrce_dds_client/dds
 | Purpose | Topic | Message |
 | --- | --- | --- |
 | Mode and arming state | `/fmu/out/vehicle_status_v1` | `VehicleStatus` |
+| Active control flags | `/fmu/out/vehicle_control_mode` | `VehicleControlMode` |
 | Local position | `/fmu/out/vehicle_local_position` | `VehicleLocalPosition` |
 | Failsafe flags | `/fmu/out/failsafe_flags` | `FailsafeFlags` |
 | Command acknowledgement | `/fmu/out/vehicle_command_ack` | `VehicleCommandAck` |
@@ -16,6 +17,12 @@ For this container, inspect `/opt/PX4-Autopilot/src/modules/uxrce_dds_client/dds
 Confirm live names and QoS after sourcing ROS and the workspace with `ros2 topic list --no-daemon` and `ros2 topic info --verbose --no-daemon <topic>`. Use `ros2 interface show px4_msgs/msg/<Message>` before relying on fields or enum values. The bundled `sim_bringup.test_support.px4_subscription_qos()` matches PX4 telemetry in this setup. A command acknowledgement confirms receipt; check `VehicleStatus` or measured motion for the requested effect.
 
 With the scaffold, ROS nodes need `use_sim_time=true` to follow Gazebo's `/clock`; XRCE timestamp synchronization is disabled. PX4 `timestamp` fields are microseconds, so verify clock origin and units before comparing them with ROS time. Gazebo world coordinates are ENU; PX4 local coordinates are NED. See the [PX4 1.16 ROS 2 guide](https://docs.px4.io/v1.16/en/ros2/user_guide.html) for the full time and frame conventions.
+
+## Time Offboard handbacks across Gazebo and AAA
+
+`VehicleStatus.nav_state_timestamp` stays in PX4 boot time even when DDS synchronizes the message's top-level `timestamp` to ROS time. These fields can coincide in Gazebo. Atlas checks custom Python scenarios for direct comparisons and subtraction between `timestamp` and `nav_state_timestamp` during staging.
+
+For Offboard-to-Position acceptance checks, use `atlas_bringup.flight_px4.verify_offboard_handoff` with the first Position status, the first armed `VehicleControlMode` report with Offboard disabled after the leg, and the last setpoint observed through the post-handback window. Use the agreed `max_after_control_exit_us` and `max_after_position_report_us` limits. The helper compares top-level message timestamps on the shared clock and returns signed delays in microseconds for the scenario log. Record `VehicleControlMode`, `VehicleStatus`, and `TrajectorySetpoint` so the same assertion can be replayed on a flight bag.
 
 ## Node pitfalls that only show up in flight
 
@@ -30,4 +37,4 @@ With the scaffold, ROS nodes need `use_sim_time=true` to follow Gazebo's `/clock
 - **Speed ramps.** Start and end a trajectory with an acceleration ramp, for example about one second to reach cruise speed. A step from hover to full speed overshoots the route at the start of the pattern.
 - **Feedforward consistency.** When a trajectory generator returns position, velocity, and acceleration, unit-test that velocity matches the finite difference of position along the path, and acceleration the finite difference of velocity. Inconsistent feedforward fights the position loop and shows up only as route error in flight.
 
-Stamp PX4 inputs with PX4's boot time: subscribe to VehicleStatus or another live PX4 output, keep its latest `timestamp` and the monotonic time it arrived, and add the elapsed time when publishing. Stop publishing when that telemetry is stale. The [stationary Offboard heartbeat package](../assets/offboard-heartbeat/README.md) shows this in a few lines of plain rclpy. Application code must not import `sim_bringup`: it is never installed on the vehicle. In tests, the scaffold's `sim_bringup.test_support.Px4Time` does the same job; pass `clock.now_us` as `timestamp_source` to `ControlStream` and `send_vehicle_command`.
+Stamp PX4 inputs in the clock domain used by the ROS-facing PX4 telemetry. Subscribe to VehicleStatus or another live PX4 output, keep its latest top-level `timestamp` and the monotonic time it arrived, and add the elapsed time when publishing. Stop publishing when that telemetry is stale. The [stationary Offboard heartbeat package](../assets/offboard-heartbeat/README.md) shows the pattern in plain rclpy. Keep `sim_bringup` imports in tests, where the scaffold's `sim_bringup.test_support.Px4Time` supplies `clock.now_us` as a `timestamp_source` for `ControlStream` and `send_vehicle_command`.

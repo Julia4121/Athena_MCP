@@ -7,7 +7,10 @@ from pathlib import Path
 
 from athena_ros2.paths import ATLAS_BRINGUP
 from athena_ros2.workspace import git
-from ros_packages.atlas_bringup.atlas_bringup.scenario_plan import portable_digest
+from ros_packages.atlas_bringup.atlas_bringup.scenario_plan import (
+    compile_scenario,
+    portable_digest,
+)
 
 
 def read_scenario(manifest: Path, scenario_id: str, package: str) -> dict:
@@ -46,7 +49,7 @@ def stage_atlas(
         module_text = git(checkout, "show", f"{source}/scenario.py")
         module = package / "atlas_bringup/scenarios" / f"{scenario_id}.py"
         try:
-            compile(module_text, str(module), "exec")
+            compile_scenario(module_text, f"{source}/scenario.py")
         except SyntaxError as exc:
             raise ValueError(f"Invalid Atlas scenario Python in {source}/scenario.py: {exc}") from exc
         module.write_text(module_text + "\n", encoding="utf-8")

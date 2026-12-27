@@ -56,6 +56,8 @@ Put a `maneuver` in every step. Start on the ground and finish landed and disarm
 
 Place `scenario.py` beside the manifest and define `run(context, scenario)`. Use `context.run_step(step_id, callback)` in manifest order and raise when a check fails or lacks evidence. Use `context.node` for subscriptions, `wait_for_condition()` for timed observations, `context.event()` for measurements in `steps.jsonl`, and `context.artifact_dir` for files. Set `"monitor_flight_health": true` when using `context.flight` with the verified launch origin and saved polygon. See the [scenario API](../../ros_packages/atlas_bringup/atlas_bringup/scenario_context.py) and [flight session](../../ros_packages/atlas_bringup/atlas_bringup/flight.py). Script nominal pilot actions in the scenario. Reserve `ask_operator()` for agreed operator decisions, such as a physical re-arm. Replay prompts select their first choice.
 
+Use `verify_offboard_handoff` for trajectory timing when the pilot returns from Offboard to Position. Keep the compared timestamps on the same clock in both environments. [Offboard handback timing](../ros2-gazebo-testing/references/px4-dds.md#time-offboard-handbacks-across-gazebo-and-aaa)
+
 Use `flight.takeoff(up_m, method="native", mode="position", height_tolerance_m=height_tolerance_m)` for an Atlas-piloted takeoff into Position. Follow it with `flight.observe_position_hover(duration_s, tolerance_m=horizontal_tolerance_m, height_tolerance_m=height_tolerance_m, altitude_up_m=up_m)`. The check keeps Atlas's sticks centered and requires fresh PX4 and Vicon samples across the full hover window before the next maneuver.
 
 ## Simulate the scenario

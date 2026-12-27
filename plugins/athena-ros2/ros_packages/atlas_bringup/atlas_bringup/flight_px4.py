@@ -185,6 +185,48 @@ def mode_confirmed(control: Any, mode: str) -> bool:
     return False
 
 
+def verify_offboard_handoff(
+    last_setpoint: Any,
+    *,
+    position_report: Any,
+    control_exit: Any,
+    max_after_control_exit_us: int,
+    max_after_position_report_us: int,
+    max_report_gap_us: int = 500_000,
+) -> dict[str, int]:
+    """Check the last setpoint and first exit reports from the same Offboard leg.
+
+    Use the top-level DDS timestamps, which share the ROS time base when
+    synchronized. VehicleStatus.nav_state_timestamp stays in PX4 boot time.
+    Collect setpoints through the post-handback observation window before
+    selecting the last setpoint for this check.
+    """
+    if (
+        position_report.nav_state != position_report.NAVIGATION_STATE_POSCTL
+        or not control_exit.flag_armed
+        or control_exit.flag_control_offboard_enabled
+    ):
+        raise RuntimeError("Expected a Position report and an armed Offboard exit")
+    position_us = position_report.timestamp
+    control_us = control_exit.timestamp
+    setpoint_us = last_setpoint.timestamp
+    if min(position_us, control_us, setpoint_us) <= 0:
+        raise RuntimeError("Offboard handback evidence is missing a message timestamp")
+    if abs(control_us - position_us) > max_report_gap_us:
+        raise RuntimeError("PX4 control and Position reports do not describe the same handback")
+    after_control_us = setpoint_us - control_us
+    after_position_us = setpoint_us - position_us
+    if after_control_us > max_after_control_exit_us or after_position_us > max_after_position_report_us:
+        raise RuntimeError(
+            "Trajectory commands continued after PX4 handed back control "
+            f"({after_control_us} µs after control exit, {after_position_us} µs after Position report)"
+        )
+    return {
+        "last_setpoint_after_control_exit_us": after_control_us,
+        "last_setpoint_after_position_report_us": after_position_us,
+    }
+
+
 def valid_position(position: Any, *, simulation: bool) -> bool:
     """A local position fit for control.
 
