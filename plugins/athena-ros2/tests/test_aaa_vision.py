@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from athena_ros2.simulation.aaa_vision import aaa_vicon_origin, aaa_vision_parameters
-from athena_ros2.workspace import platform_root
+from athena_ros2.workspace import CONTAINER_PLATFORM
 
 
 def _platform(root: Path) -> Path:
@@ -67,9 +67,9 @@ def test_a_launcher_missing_a_required_preflight_parameter_is_rejected(tmp_path,
         aaa_vision_parameters(scripts)
 
 
-@pytest.mark.skipif(not (platform_root() / "scripts/config.py").is_file(), reason="needs the drone_platform checkout")
+@pytest.mark.skipif(not (CONTAINER_PLATFORM / "scripts/config.py").is_file(), reason="needs the drone_platform checkout")
 def test_the_real_launcher_enables_vision_position_height_and_yaw():
-    parameters = aaa_vision_parameters(platform_root() / "scripts")
+    parameters = aaa_vision_parameters(CONTAINER_PLATFORM / "scripts")
     assert parameters["EKF2_EV_CTRL"] == 11 and parameters["EKF2_HGT_REF"] == 3
     assert parameters["EKF2_GPS_CTRL"] == 0
     assert parameters["COM_ARM_BAT_MIN"] == 0.35 and parameters["COM_LOW_BAT_ACT"] == 2

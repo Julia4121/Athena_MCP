@@ -4,7 +4,7 @@ The plugin's `docs/flight-workflow.md` is for human readers only. Exclude it fro
 
 ## Workspace
 
-Pass the host folder Codex launched in as `project_dir` to Athena tools. `ATHENA_WORKSPACE` overrides the selection. Athena mounts the selected workspace at `/home/ws`. For AAA, the platform checkout defaults to `~/drone_platform`. Use `ATHENA_PLATFORM_ROOT` or the workspace's `paths.platform_root` setting when configured.
+Pass the absolute host folder Codex launched in as `project_dir` to Athena tools that use the workspace. Athena mounts that folder at `/home/ws`. Use the workspace's `paths.platform_root` setting for a custom `drone_platform` checkout. The default is `~/drone_platform`.
 
 ## Record the evaluation
 

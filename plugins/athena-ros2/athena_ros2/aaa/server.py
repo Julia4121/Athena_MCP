@@ -25,6 +25,7 @@ from athena_ros2.aaa.workflow import (
     start_job,
 )
 from athena_ros2.tool_icons import AAA_ICONS, PLANNING_ICONS
+from athena_ros2.workspace import resolve_workspace
 
 mcp = MCPServer("athena-aaa", title="Athena AAA", icons=AAA_ICONS)
 
@@ -76,7 +77,7 @@ def confirm_ground_setup(
 def preflight_onboard(
     repository_path: str, package_name: str, source_sha: str, platform_sha: str, simulation_result_path: str,
     world_sha256: str,
-    project_dir: str | None = None, scenario_id: str | None = None, pi_launch_file: str | None = None,
+    project_dir: str, scenario_id: str | None = None, pi_launch_file: str | None = None,
     pi_launch_arguments: list[str] | None = None, environment_launch_arguments: list[str] | None = None,
     retry_evidence_path: str | None = None,
 ) -> dict[str, object]:
@@ -96,7 +97,7 @@ def preflight_onboard(
     reason replay cannot test the failed criterion and a follow-up check.
     """
     try:
-        return preflight_deployment(Settings.from_env(project_dir), {
+        return preflight_deployment(Settings.for_workspace(resolve_workspace(project_dir)), {
             "repository_path": repository_path, "package_name": package_name, "source_sha": source_sha,
             "platform_sha": platform_sha, "simulation_result_path": simulation_result_path, "world_sha256": world_sha256,
             "scenario_id": scenario_id, "pi_launch_file": pi_launch_file, "pi_launch_arguments": pi_launch_arguments,
@@ -116,8 +117,8 @@ def deploy_onboard(
     simulation_result_path: str,
     preflight_id: str,
     world_sha256: str,
+    project_dir: str,
     ground_setup_confirmed: bool = False,
-    project_dir: str | None = None,
     scenario_id: str | None = None,
     pi_launch_file: str | None = None,
     pi_launch_arguments: list[str] | None = None,
@@ -148,7 +149,7 @@ def deploy_onboard(
         "retry_evidence_path": retry_evidence_path,
     }
     try:
-        require_deployment_preflight(Settings.from_env(project_dir), preflight_id, request)
+        require_deployment_preflight(Settings.for_workspace(resolve_workspace(project_dir)), preflight_id, request)
     except (OSError, ValueError) as exc:
         raise ToolError(str(exc)) from exc
     return start_job("deploy", {**request, **ground_setup, "preflight_id": preflight_id}, project_dir)
@@ -157,12 +158,12 @@ def deploy_onboard(
 @mcp.tool(icons=PLANNING_ICONS)
 def check_onboard(
     deploy_job_id: str,
+    project_dir: str,
     ground_setup_confirmed: bool = False,
     expected_topics: list[str] | None = None,
     expected_publishers: dict[str, str] | None = None,
     duration_seconds: int = 10,
     observe_seconds: int = 1,
-    project_dir: str | None = None,
     minimum_rates_hz: dict[str, float] | None = None,
 ) -> dict[str, str]:
     """Briefly run the deployed launch on a grounded, disarmed vehicle.
@@ -198,7 +199,7 @@ def check_onboard(
 def prepare_aaa(
     deploy_job_id: str,
     scenario_id: str,
-    project_dir: str | None = None,
+    project_dir: str,
     fence_profile: Literal["original", "alternative"] = defaults.AAA_FENCE_PROFILE,
 ) -> dict[str, str]:
     """Stage the verified feature scenario and start its supervised Atlas bridge.
@@ -216,7 +217,7 @@ def prepare_aaa(
 
 
 @mcp.tool(icons=AAA_ICONS)
-def run_aaa_test(prepare_job_id: str, check_job_id: str, project_dir: str | None = None) -> dict[str, str]:
+def run_aaa_test(prepare_job_id: str, check_job_id: str, project_dir: str) -> dict[str, str]:
     """Fly the prepared Atlas scenario with the Pi launch from check_onboard.
 
     The preparation job fixes the deployment and scenario. The bench check must
@@ -230,7 +231,7 @@ def run_aaa_test(prepare_job_id: str, check_job_id: str, project_dir: str | None
 
 @mcp.tool(icons=AAA_ICONS, annotations=ToolAnnotations(read_only_hint=True))
 async def aaa_status(
-    job_id: str, project_dir: str | None = None,
+    job_id: str, project_dir: str,
     wait_seconds: Annotated[int, Field(ge=0, le=30)] = 0, after_revision: str | None = None,
 ) -> dict[str, object]:
     """Read a job's phase, operator action, logs, and outcome.
@@ -242,7 +243,7 @@ async def aaa_status(
     worker exited before reporting a result and hardware state is unconfirmed.
     """
     try:
-        settings = Settings.from_env(project_dir)
+        settings = Settings.for_workspace(resolve_workspace(project_dir))
         return await to_thread.run_sync(
             lambda: read_job(job_id, settings, wait_seconds=wait_seconds, after_revision=after_revision),
             abandon_on_cancel=True,

@@ -4,14 +4,31 @@
 # Needs the development image (drone_platform/containers/development/build_image.sh)
 # and a px4_msgs build for that image and the platform pin in the Athena cache. The first
 # build_packages or run_simulation_test call that needs px4_msgs creates it.
-# Arguments are passed to pytest; the default runs every test module.
+# An optional leading --workspace PATH selects the workspace's athena.toml.
+# Remaining arguments go to pytest. The default runs every test module.
 set -euo pipefail
 
 plugin=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cache_home=${XDG_CACHE_HOME:-$HOME/.cache}
 cache=$cache_home/athena-ros2
 image=drone-development-jazzy:latest
-platform=$(cd "${ATHENA_PLATFORM_ROOT:-$HOME/drone_platform}" && pwd)
+workspace=$PWD
+if [ "${1:-}" = --workspace ]; then
+  if [ "$#" -lt 2 ]; then
+    echo "Pass a directory after --workspace." >&2
+    exit 2
+  fi
+  workspace=$2
+  shift 2
+fi
+workspace=$(cd -- "$workspace" && pwd -P)
+platform=$(cd "$plugin" && uv run --locked python -c '
+import sys
+from pathlib import Path
+from athena_ros2.workspace import platform_root
+
+print(platform_root(Path(sys.argv[1])))
+' "$workspace")
 
 image_id=$(docker image inspect -f '{{.Id}}' "$image")
 px4=$(cd "$plugin" && uv run --locked python -c '
@@ -39,7 +56,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   -e UV_PROJECT_ENVIRONMENT=/venv -e UV_CACHE_DIR=/uvcache -e UV_LINK_MODE=copy \
   -v "$plugin:/opt/athena_ros2_plugin:ro" \
   -v "$px4:/px4cache:ro" \
-  -v "$platform:/opt/drone_platform:ro" -e ATHENA_PLATFORM_ROOT=/opt/drone_platform \
+  -v "$platform:/opt/drone_platform:ro" \
   -v "$cache/test-venv:/venv" \
   -v "$cache_home/uv:/uvcache" \
   --workdir /opt/athena_ros2_plugin \

@@ -89,6 +89,7 @@ def test_request_link_resolves_only_its_saved_sdf(tmp_path, kind, page, filename
 def test_bundled_browser_exports_and_cli_use_the_same_workspace(tmp_path, kind, manifest, element):
     env = os.environ.copy()
     env.pop("ATHENA_CONFIGURATOR_ROOT", None)
+    env["ATHENA_WORKSPACE"] = str(tmp_path / "stale")
     root = tmp_path / "agent/athena/fixtures"
     with ConfiguratorServer(root) as server:
         worker = Thread(target=server.serve_forever, daemon=True)
@@ -100,7 +101,7 @@ def test_bundled_browser_exports_and_cli_use_the_same_workspace(tmp_path, kind, 
 
             def cli(*args):
                 return subprocess.run(
-                    [sys.executable, str(SCRIPT), *args], env=env, check=True, capture_output=True, text=True,
+                    [sys.executable, str(SCRIPT), *args], cwd=tmp_path, env=env, check=True, capture_output=True, text=True,
                 ).stdout.strip()
 
             link = cli("request-sdf", kind, "--workspace", str(tmp_path))
@@ -115,6 +116,7 @@ def test_bundled_browser_exports_and_cli_use_the_same_workspace(tmp_path, kind, 
                 exported = Path(json.load(response)["absolute_path"])
             assert ET.parse(exported).getroot().find(element) is not None
             request_id = parse_qs(parsed.query)["request_id"][0]
+            assert Path(cli("resolve-sdf", kind, request_id)) == exported
             assert Path(cli("resolve-sdf", kind, request_id, "--workspace", str(tmp_path))) == exported
 
             bad_request = Request(endpoint, b"[]", {"Content-Type": "application/json"})

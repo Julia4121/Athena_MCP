@@ -27,7 +27,7 @@ from athena_ros2.aaa import server as aaa_server
 from athena_ros2.aaa import workflow as aaa
 from athena_ros2.paths import FEATURE_SUPERVISOR
 from athena_ros2.runs import finalize, write_index
-from athena_ros2.workspace import Pin, git, platform_root
+from athena_ros2.workspace import CONTAINER_PLATFORM, Pin, git
 from ros_packages.atlas_bringup.atlas_bringup.scenario_plan import (
     scenario_pass,
     verify_scenario_pass,
@@ -282,13 +282,13 @@ class AAAWorkflowTests(unittest.TestCase):
                 aaa._onboard_network("platform-url", "feature-url")
 
     def test_deploy_onboard_does_not_queue_without_a_matching_preflight(self) -> None:
-        with patch.object(aaa_server.Settings, "from_env", return_value=self.settings), patch.object(
+        with patch.object(aaa_server.Settings, "for_workspace", return_value=self.settings), patch.object(
             aaa_server, "start_job",
         ) as start:
             with self.assertRaisesRegex(aaa_server.ToolError, "Unknown deployment preflight"):
                 aaa_server.deploy_onboard(
                     "src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", "f" * 32,
-                    world_sha256=self.WORLD, ground_setup_confirmed=True,
+                    world_sha256=self.WORLD, project_dir=str(self.workspace), ground_setup_confirmed=True,
                 )
         start.assert_not_called()
 
@@ -331,9 +331,10 @@ class AAAWorkflowTests(unittest.TestCase):
         request = {
             "repository_path": "src/new_sensor", "package_name": "new_sensor", "source_sha": source_sha,
             "platform_sha": platform_sha, "simulation_result_path": str(self.simulation_path), "world_sha256": self.WORLD,
+            "project_dir": str(self.workspace),
         }
         with (
-            patch.object(aaa_server.Settings, "from_env", return_value=self.settings),
+            patch.object(aaa_server.Settings, "for_workspace", return_value=self.settings),
             patch.object(aaa, "_onboard_network", return_value=aaa.OnboardNetwork(aaa.AAA_PI, aaa.VICON_PROFILES[0])) as network,
             patch.object(aaa, "_ssh", return_value="") as ssh,
             patch.object(aaa_server, "start_job") as start,
@@ -417,21 +418,45 @@ class AAAWorkflowTests(unittest.TestCase):
         ) as start:
             with self.assertRaisesRegex(aaa_server.ToolError, "fresh operator confirmation"):
                 aaa_server.deploy_onboard("src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", "f" * 32,
-                                          world_sha256=self.WORLD)
+                                          world_sha256=self.WORLD, project_dir=str(self.workspace))
             with self.assertRaisesRegex(aaa_server.ToolError, "fresh operator confirmation"):
-                aaa_server.check_onboard("d" * 32)
+                aaa_server.check_onboard("d" * 32, project_dir=str(self.workspace))
         preflight.assert_not_called()
         start.assert_not_called()
 
+    def test_dashboard_bridge_uses_the_parent_checkout_paths(self) -> None:
+        for marker in (self.settings.platform / "scripts/aaa_launching/drone_in_AAA_launch",
+                       self.settings.atlas / "scripts/startup_atlas_dashboard.py"):
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+        (self.workspace / "athena.toml").write_text('[paths]\nplatform_root = "different-checkout"\n')
+        job_dir = self.root / "job with spaces"
+        job_dir.mkdir()
+        atlas_setup = job_dir / "install/setup.bash"
+
+        def launcher(command, _log, *, timeout, env):
+            callback = command[command.index("--connect-dashboard-bridge"):]
+            with patch.object(sys, "argv", ["athena_ros2.aaa.workflow", *callback]):
+                aaa.main()
+            Path(env["ATHENA_VICON_SELECTION_FILE"]).write_text(json.dumps(self.vicon))
+            return 0
+
+        with patch.object(aaa, "_run_logged", side_effect=launcher), patch.object(
+            aaa, "_start_dashboard",
+        ), patch.object(aaa, "_get_json"), patch.object(aaa, "_connect_dashboard_bridge") as connect:
+            aaa._prepare_platform(self.settings, job_dir, "run-1", {"profile": "original"}, atlas_setup)
+
+        connect.assert_called_once_with(self.settings, job_dir, atlas_setup, self.vicon["pose_topic"])
+
     def test_deploy_and_bench_check_queue_after_ground_setup_confirmation(self) -> None:
-        with patch.object(aaa_server.Settings, "from_env", return_value=self.settings), patch.object(
+        with patch.object(aaa_server.Settings, "for_workspace", return_value=self.settings), patch.object(
             aaa_server, "require_deployment_preflight",
         ), patch.object(aaa_server, "start_job") as start:
             aaa_server.deploy_onboard(
                 "src/new_sensor", "new_sensor", "a" * 40, "b" * 40, "result.json", "f" * 32,
-                world_sha256=self.WORLD, ground_setup_confirmed=True,
+                world_sha256=self.WORLD, project_dir=str(self.workspace), ground_setup_confirmed=True,
             )
-            aaa_server.check_onboard("d" * 32, ground_setup_confirmed=True)
+            aaa_server.check_onboard("d" * 32, project_dir=str(self.workspace), ground_setup_confirmed=True)
         self.assertEqual([job.args[0] for job in start.call_args_list], ["deploy", "check"])
         for job in start.call_args_list:
             self.assertIs(job.args[1]["ground_setup_confirmed"], True)
@@ -1309,7 +1334,7 @@ class AAAWorkflowTests(unittest.TestCase):
             bridge_command = command[command.index("--dashboard-bridge-command") + 1:]
             self.assertEqual(bridge_command[:3], [sys.executable, "-m", "athena_ros2.aaa.workflow"])
             with patch.object(aaa.sys, "argv", bridge_command[2:]), patch.dict(aaa.os.environ, env), patch.object(
-                aaa.Settings, "from_env", return_value=self.settings,
+                aaa.Settings, "for_workspace", return_value=self.settings,
             ):
                 aaa.main()
             self.assertEqual(connect.call_count, 2)
@@ -1691,7 +1716,7 @@ class AAAWorkflowTests(unittest.TestCase):
             aaa._write_json(path / "outcome.json", {"disarmed_confirmed": False})
             raise RuntimeError("probe unavailable")
 
-        with patch.object(aaa.Settings, "from_env", return_value=self.settings), patch.object(
+        with patch.object(aaa.Settings, "for_workspace", return_value=self.settings), patch.object(
             aaa, "check_onboard", side_effect=failed_check
         ):
             with self.assertRaisesRegex(RuntimeError, "probe unavailable"):
@@ -1716,7 +1741,7 @@ class AAAWorkflowTests(unittest.TestCase):
             write_json(path, value)
 
         with (
-            patch.object(aaa.Settings, "from_env", return_value=self.settings),
+            patch.object(aaa.Settings, "for_workspace", return_value=self.settings),
             patch.object(aaa, "check_onboard", side_effect=RuntimeError("probe unavailable")),
             patch.object(aaa, "_write_json", side_effect=write_status),
             self.assertRaisesRegex(RuntimeError, "probe unavailable"),
@@ -1745,7 +1770,7 @@ from athena_ros2.aaa import workflow as aaa
 root, request = map(Path, sys.argv[1:])
 settings = aaa.Settings(root, root, root / 'workspace')
 with (
-    patch.object(aaa.Settings, 'from_env', return_value=settings),
+    patch.object(aaa.Settings, 'for_workspace', return_value=settings),
     patch.object(aaa, '_aaa_runtime_directory', return_value=root / 'hardware'),
     patch.object(aaa, 'check_onboard', side_effect=lambda *_: time.sleep(30)),
 ):
@@ -1863,7 +1888,7 @@ with (
         self.hardware_state.mkdir()
         with (self.hardware_state / "hardware.lock").open("a") as active:
             fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with patch.object(aaa.Settings, "from_env", return_value=self.settings), patch.object(aaa, "prepare") as prepare:
+            with patch.object(aaa.Settings, "for_workspace", return_value=self.settings), patch.object(aaa, "prepare") as prepare:
                 with self.assertRaisesRegex(RuntimeError, "physical AAA setup"):
                     aaa.run_job(request)
         prepare.assert_not_called()
@@ -1878,7 +1903,7 @@ with (
         (self.hardware_state / "prepared.json").write_text(json.dumps({
             "job_id": prepared_id, "workspace": str(self.root / "other-workspace"),
         }))
-        with patch.object(aaa.Settings, "from_env", return_value=self.settings), patch.object(aaa, "flight") as flight:
+        with patch.object(aaa.Settings, "for_workspace", return_value=self.settings), patch.object(aaa, "flight") as flight:
             with self.assertRaisesRegex(ValueError, "current AAA preparation job"):
                 aaa.run_job(request)
         flight.assert_not_called()
@@ -1888,7 +1913,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-SAVED_FENCES = platform_root() / "scripts/aaa_launching/aaa_common.py"
+SAVED_FENCES = CONTAINER_PLATFORM / "scripts/aaa_launching/aaa_common.py"
 
 
 @unittest.skipUnless(SAVED_FENCES.is_file(), "needs the drone_platform checkout with the saved AAA fences")
@@ -1896,7 +1921,7 @@ class SavedFenceTests(unittest.TestCase):
     """Preparation checks planned targets against the actual saved fence."""
 
     def setUp(self) -> None:
-        self.settings = aaa.Settings(platform_root(), Path("/unused"), Path("/unused"))
+        self.settings = aaa.Settings(CONTAINER_PLATFORM, Path("/unused"), Path("/unused"))
 
     def test_alternative_fence_rejects_a_waypoint_past_its_east_edge(self) -> None:
         clearance = aaa.FENCE_TOLERANCE_M + aaa.ORIGIN_HORIZONTAL_TOLERANCE_M

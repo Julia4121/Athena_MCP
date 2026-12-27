@@ -9,6 +9,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from athena_ros2 import server
+from athena_ros2.aaa import server as aaa_server
 from athena_ros2.paths import ATLAS_BRINGUP, SIM_BRINGUP
 from athena_ros2.simulation.jobs import publish_status
 
@@ -17,7 +18,7 @@ def _register(monkeypatch, calls):
     registered = []
     monkeypatch.setattr(server.mcp, "add_tool", lambda tool, **_: registered.append(tool))
 
-    def local_probe(value: str = "probe", project_dir: str | None = None) -> dict[str, object]:
+    def local_probe(value: str = "probe") -> dict[str, object]:
         calls.append(value)
         return {"value": value}
 
@@ -29,35 +30,33 @@ def _register(monkeypatch, calls):
 
 def test_local_runtime_calls_the_tool_without_a_development_container(monkeypatch, tmp_path):
     monkeypatch.setenv("ATHENA_LOCAL_RUNTIME", "1")
-    monkeypatch.setenv("ATHENA_WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("ATHENA_WORKSPACE", str(tmp_path / "stale"))
     monkeypatch.setattr(server, "CONTAINER_WORKSPACE", tmp_path)
     monkeypatch.setattr(server, "DevelopmentContainer", pytest.fail)
     calls = []
     tool = _register(monkeypatch, calls)
 
-    assert anyio.run(lambda: tool(value="x")) == {"value": "x"}
+    assert anyio.run(lambda: tool(value="x", project_dir=str(tmp_path))) == {"value": "x"}
     assert calls == ["x"]
     assert server.runtimes == {}
 
 
 def test_local_runtime_requires_the_container_workspace_path(monkeypatch, tmp_path):
     monkeypatch.setenv("ATHENA_LOCAL_RUNTIME", "1")
-    monkeypatch.setenv("ATHENA_WORKSPACE", str(tmp_path))
     calls = []
     tool = _register(monkeypatch, calls)
 
     with pytest.raises(ToolError, match="ValueError: ATHENA_LOCAL_RUNTIME"):
-        anyio.run(tool)
+        anyio.run(lambda: tool(project_dir=str(tmp_path)))
     assert calls == []
 
 
 def test_tool_errors_reach_the_agent_with_their_message(monkeypatch):
     monkeypatch.delenv("ATHENA_LOCAL_RUNTIME", raising=False)
-    monkeypatch.delenv("ATHENA_WORKSPACE", raising=False)
     tool = _register(monkeypatch, [])
 
-    with pytest.raises(ToolError, match="ValueError: Pass the Codex launch folder as project_dir"):
-        anyio.run(tool)
+    with pytest.raises(ToolError, match="ValueError: The Athena workspace must be an absolute host path"):
+        anyio.run(lambda: tool(project_dir="relative"))
 
 
 def test_dev_exec_can_import_bundled_sim_bringup(monkeypatch):
@@ -81,9 +80,19 @@ def test_simulation_tools_use_the_simulation_server_and_icon():
     assert all(icons == server.simulation_mcp.icons for icons in sim_tools.values())
 
 
+def test_workspace_scoped_mcp_tools_require_project_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("ATHENA_WORKSPACE", str(tmp_path))
+    for mcp in (server.mcp, server.simulation_mcp, aaa_server.mcp):
+        for tool in anyio.run(mcp.list_tools):
+            if tool.name != "confirm_ground_setup":
+                assert "project_dir" in tool.input_schema["required"], tool.name
+
+    with pytest.raises(ToolError, match="project_dir"):
+        anyio.run(server.simulation_mcp.call_tool, "simulation_status", {"job_id": "example"})
+
+
 def test_simulation_tool_startup_timeout_leaves_an_evaluation(monkeypatch, tmp_path):
     monkeypatch.delenv("ATHENA_LOCAL_RUNTIME", raising=False)
-    monkeypatch.setenv("ATHENA_WORKSPACE", str(tmp_path))
     monkeypatch.setattr(server, "runtimes", {})
 
     def fail_to_start(**_):
@@ -95,7 +104,7 @@ def test_simulation_tool_startup_timeout_leaves_an_evaluation(monkeypatch, tmp_p
             server.simulation_mcp.call_tool,
             "run_simulation_test",
             {"world_sdf": "test.sdf", "spawn_pose": {"x_m": 0, "y_m": 0, "z_m": 0},
-             "test_argv": ["true"], "background": False},
+             "test_argv": ["true"], "background": False, "project_dir": str(tmp_path)},
         )
     log = next(tmp_path.glob("agent/evaluation/*/events.jsonl"))
     events = [json.loads(line) for line in log.read_text().splitlines()]
@@ -104,12 +113,9 @@ def test_simulation_tool_startup_timeout_leaves_an_evaluation(monkeypatch, tmp_p
     assert all(row["event"] != "artifact" for row in events)
 
 
-def test_simulation_defaults_follow_tool_environment_and_workspace_precedence(monkeypatch, tmp_path):
+def test_simulation_defaults_follow_tool_and_workspace_precedence(monkeypatch, tmp_path):
     monkeypatch.setenv("ATHENA_LOCAL_RUNTIME", "1")
-    monkeypatch.delenv("ATHENA_WORKSPACE", raising=False)
     monkeypatch.setattr(server, "CONTAINER_WORKSPACE", tmp_path)
-    for key in ("DRONE_MODEL", "HEADED", "BACKGROUND", "TIMEOUT_SECONDS"):
-        monkeypatch.delenv(f"ATHENA_SIMULATION_{key}", raising=False)
     config = tmp_path / "athena.toml"
     config.write_text('[simulation]\ndrone_model = "dev_drone"\nheaded = false\nbackground = false\ntimeout_seconds = 90\n')
     received = []
@@ -133,18 +139,17 @@ def test_simulation_defaults_follow_tool_environment_and_workspace_precedence(mo
     monkeypatch.setenv("ATHENA_SIMULATION_DRONE_MODEL", "x500")
     monkeypatch.setenv("ATHENA_SIMULATION_HEADED", "1")
     monkeypatch.setenv("ATHENA_SIMULATION_TIMEOUT_SECONDS", "120")
-    run()
-    assert received[-1] == ("x500", True, 120)
-
     monkeypatch.setenv("ATHENA_SIMULATION_BACKGROUND", "true")
-    run(drone_model="dev_drone", headed=False, timeout_seconds=45, background=False)
-    assert received[-1] == ("dev_drone", False, 45)
+    run()
+    assert received[-1] == ("dev_drone", False, 90)
+
+    config.write_text('[simulation]\ndrone_model = "dev_drone"\nheaded = true\nbackground = true\ntimeout_seconds = 90\n')
+    run(drone_model="x500", headed=False, timeout_seconds=45, background=False)
+    assert received[-1] == ("x500", False, 45)
 
 
 def test_background_simulation_reports_progress_and_final_result(monkeypatch, tmp_path):
-    monkeypatch.setenv("ATHENA_WORKSPACE", str(tmp_path))
     monkeypatch.setenv("ATHENA_LOCAL_RUNTIME", "1")
-    monkeypatch.delenv("ATHENA_SIMULATION_BACKGROUND", raising=False)
     monkeypatch.setattr(server, "CONTAINER_WORKSPACE", tmp_path)
     (tmp_path / "athena.toml").write_text("[simulation]\nbackground = true\n")
     release = Event()
@@ -163,7 +168,7 @@ def test_background_simulation_reports_progress_and_final_result(monkeypatch, tm
 
     async def exercise():
         async def call(name, arguments):
-            result = await server.simulation_mcp.call_tool(name, arguments)
+            result = await server.simulation_mcp.call_tool(name, {**arguments, "project_dir": str(tmp_path)})
             assert not result.is_error
             return result.structured_content
 

@@ -2,17 +2,17 @@
 
 import pytest
 
+from athena_ros2 import defaults
 from athena_ros2.aaa.workflow import Settings
 from athena_ros2.development_container import DevelopmentContainer
 from athena_ros2.paths import PLUGIN_ROOT
 from athena_ros2.workspace_settings import simulation_options
 
 
-def test_checkout_paths_use_the_workspace_and_environment(monkeypatch, tmp_path):
-    monkeypatch.delenv("ATHENA_WORKSPACE", raising=False)
-    monkeypatch.delenv("ATHENA_PLATFORM_ROOT", raising=False)
-    monkeypatch.delenv("ATHENA_ATLAS_ROOT", raising=False)
+def test_checkout_paths_use_workspace_settings_and_ignore_old_overrides(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("ATHENA_PLATFORM_ROOT", str(tmp_path / "stale-platform"))
+    monkeypatch.setenv("ATHENA_ATLAS_ROOT", str(tmp_path / "stale-atlas"))
     workspace = tmp_path / "workspace"
     platform = workspace / "platform"
     atlas = tmp_path / "atlas"
@@ -20,20 +20,29 @@ def test_checkout_paths_use_the_workspace_and_environment(monkeypatch, tmp_path)
         marker.parent.mkdir(parents=True)
         marker.touch()
     (workspace / "athena.toml").write_text('[paths]\nplatform_root = "platform"\n')
-    assert Settings.from_env(str(workspace)) == Settings(platform, PLUGIN_ROOT, workspace)
+    assert Settings.for_workspace(workspace) == Settings(platform, PLUGIN_ROOT, workspace)
 
     (workspace / "athena.toml").write_text('[paths]\nplatform_root = "platform"\natlas_root = "~/atlas"\n')
 
     assert DevelopmentContainer(workspace=workspace).platform == platform
-    assert Settings.from_env(str(workspace)) == Settings(platform, atlas, workspace)
+    assert Settings.for_workspace(workspace) == Settings(platform, atlas, workspace)
 
-    monkeypatch.setenv("ATHENA_PLATFORM_ROOT", str(platform / "scripts"))
-    assert DevelopmentContainer(workspace=workspace).platform == platform / "scripts"
+    (workspace / "athena.toml").write_text('[paths]\nplatform_root = false\n')
+    with pytest.raises(ValueError, match=r"paths\.platform_root"):
+        Settings.for_workspace(workspace)
+    assert Settings.for_workspace(workspace, platform=platform, atlas=atlas) == Settings(platform, atlas, workspace)
     assert DevelopmentContainer(workspace=workspace, platform=platform).platform == platform
-    monkeypatch.setenv("ATHENA_PLATFORM_ROOT", str(platform))
-    monkeypatch.setenv("ATHENA_ATLAS_ROOT", str(atlas))
-    (workspace / "athena.toml").write_text('[paths]\nplatform_root = false\natlas_root = ""\n')
-    assert Settings.from_env(str(workspace)) == Settings(platform, atlas, workspace)
+    (workspace / "athena.toml").unlink()
+    assert DevelopmentContainer(workspace=workspace).platform == tmp_path / "drone_platform"
+
+
+def test_simulation_uses_built_in_values_for_omitted_or_null_arguments(tmp_path):
+    assert simulation_options(tmp_path, {"headed": None, "timeout_seconds": None}) == {
+        "drone_model": defaults.SIMULATION_DRONE_MODEL,
+        "headed": defaults.SIMULATION_HEADED,
+        "background": defaults.SIMULATION_BACKGROUND,
+        "timeout_seconds": defaults.SIMULATION_TEST_TIMEOUT_SECONDS,
+    }
 
 
 @pytest.mark.parametrize(("contents", "message"), [
@@ -44,9 +53,7 @@ def test_checkout_paths_use_the_workspace_and_environment(monkeypatch, tmp_path)
     ('[simulation]\ntimeout_seconds = 1801', r"simulation\.timeout_seconds .* must be an integer"),
     ('[simulation]\ndrone_model = "unknown"', r"simulation\.drone_model .* must be"),
 ])
-def test_invalid_workspace_settings(monkeypatch, tmp_path, contents, message):
-    for key in ("DRONE_MODEL", "HEADED", "TIMEOUT_SECONDS"):
-        monkeypatch.delenv(f"ATHENA_SIMULATION_{key}", raising=False)
+def test_invalid_workspace_settings(tmp_path, contents, message):
     (tmp_path / "athena.toml").write_text(contents)
     with pytest.raises(ValueError, match=message):
         simulation_options(tmp_path, {})

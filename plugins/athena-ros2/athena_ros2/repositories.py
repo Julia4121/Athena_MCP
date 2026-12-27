@@ -62,10 +62,6 @@ def _github_request(method: str, path: str, token: str, payload: dict | None = N
 
 
 def _repository_owner(workspace: Path) -> str:
-    owner = os.environ.get("ATHENA_GITHUB_OWNER")
-    if owner is not None:
-        return owner
-
     owner = read_settings(workspace).get("github_owner", defaults.GITHUB_OWNER)
     if not isinstance(owner, str) or not owner.strip():
         raise ValueError(f"github_owner in {workspace / 'athena.toml'} must be a non-empty string")
@@ -136,14 +132,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kind", choices=("feature",))
     parser.add_argument(
-        "--workspace", type=Path, default=os.environ.get("ATHENA_WORKSPACE") or None,
-        help="ROS workspace directory (defaults to ATHENA_WORKSPACE)",
+        "--workspace", type=Path, required=True, help="ROS workspace directory",
     )
     parser.add_argument("--package", required=True)
     parser.add_argument("--owner", help="Override the GitHub login used to create a private repository")
     args = parser.parse_args()
-    if args.workspace is None:
-        parser.error("pass --workspace or set ATHENA_WORKSPACE")
     workspace = args.workspace.expanduser().resolve()
     if not workspace.is_dir():
         parser.error(f"ROS workspace directory is missing: {workspace}")

@@ -79,7 +79,7 @@ def main() -> int:
     resolve.add_argument("kind", choices=server.PAGES)
     resolve.add_argument("request_id", help="request_id from the configurator link")
     for command in (request, resolve):
-        command.add_argument("--workspace", type=Path, help="ROS workspace, defaults to ATHENA_WORKSPACE or the current directory")
+        command.add_argument("--workspace", type=Path, help="ROS workspace, defaults to the current directory")
     inspect = commands.add_parser("inspect-drone", help="print the declared sensors as JSON")
     inspect.add_argument("input", help="drone SDF path or - for stdin")
     for kind in ("drone", "environment"):
@@ -99,7 +99,7 @@ def main() -> int:
         legacy = Path(override).expanduser().resolve() if override else None
         if args.command in ("request-sdf", "resolve-sdf"):
             if legacy is None:
-                workspace = (args.workspace or Path(os.environ.get("ATHENA_WORKSPACE") or Path.cwd())).expanduser().resolve()
+                workspace = (args.workspace or Path.cwd()).expanduser().resolve()
                 if not workspace.is_dir():
                     raise ValueError(f"ROS workspace does not exist: {workspace}")
                 root = workspace / "agent/athena/fixtures"

@@ -39,8 +39,13 @@ def test_simulation_failure_and_archive_keep_the_evaluation_link(tmp_path: Path)
 
 
 def test_job_chain_links_rehearsal_and_each_flight_attempt(tmp_path: Path, monkeypatch) -> None:
-    settings = aaa_workflow.Settings(tmp_path, tmp_path, tmp_path)
-    monkeypatch.setattr(aaa_workflow.Settings, "from_env", lambda *_args, **_kwargs: settings)
+    platform = tmp_path / "platform"
+    atlas = tmp_path / "atlas"
+    for marker in (platform / "scripts/aaa_launching/drone_in_AAA_launch", atlas / "scripts/startup_atlas_dashboard.py"):
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+    config = tmp_path / "athena.toml"
+    config.write_text('[paths]\nplatform_root = "platform"\natlas_root = "atlas"\n')
     popen = aaa_workflow.subprocess.Popen
 
     def fake_worker(command, **kwargs):
@@ -56,7 +61,8 @@ def test_job_chain_links_rehearsal_and_each_flight_attempt(tmp_path: Path, monke
     monkeypatch.setattr(aaa_workflow, "prepare", lambda *_: {"scenario_id": "hover"})
     monkeypatch.setattr(aaa_workflow, "check_onboard", lambda *_: {"status": "passed"})
 
-    def flight(_settings, directory, _payload, *, evaluation):
+    def flight(settings, directory, _payload, *, evaluation):
+        assert settings == aaa_workflow.Settings(platform, atlas, tmp_path)
         assert evaluation.id == log.id
         for folder, status in ((directory, "battery_change_required"), (directory / "resume-1", "passed")):
             result_path = folder / "flight/result.json"
@@ -72,8 +78,17 @@ def test_job_chain_links_rehearsal_and_each_flight_attempt(tmp_path: Path, monke
     monkeypatch.setattr(aaa_workflow, "_flight_with_battery_recovery", flight)
 
     def job(kind, payload):
-        handle = aaa_workflow.start_job(kind, payload)
-        aaa_workflow.run_job(Path(handle["status_path"]).with_name("request.json"))
+        handle = aaa_workflow.start_job(kind, payload, str(tmp_path))
+        request_path = Path(handle["status_path"]).with_name("request.json")
+        if kind == "deploy":
+            request = json.loads(request_path.read_text())
+            del request["platform"], request["atlas"]
+            request_path.write_text(json.dumps(request))
+        if kind == "flight":
+            config.write_text('[paths]\nplatform_root = "changed-platform"\n')
+        aaa_workflow.run_job(request_path)
+        state = json.loads(Path(handle["status_path"]).read_text())["state"]
+        assert state == "succeeded"
         assert handle["evaluation_id"] == log.id
         return handle["job_id"]
 

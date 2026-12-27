@@ -2,12 +2,12 @@
 
 import hashlib
 import json
-import os
 import shutil
 import subprocess
 from pathlib import Path
 
 from athena_ros2.workspace import (
+    CONTAINER_PLATFORM,
     PX4_MSGS_SOURCE,
     VICON_BRIDGE_SOURCES,
     cache_dir,
@@ -32,9 +32,8 @@ def pinned_dependencies(workspace: Path, discovered: list, aaa: bool, applicatio
     packages = {package.findtext("name"): manifest.parent for manifest, package in discovered}
     if any(packages.get(source.name) != workspace / source for source in sources):
         return None
-    platform = Path(os.environ.get("ATHENA_PLATFORM_ROOT", "/opt/drone_platform"))
     try:
-        pins = groundstation_pins(platform, sources)
+        pins = groundstation_pins(CONTAINER_PLATFORM, sources)
         for source, pin in pins.items():
             checkout = workspace / source
             if (git_root(checkout) != checkout or git(checkout, "rev-parse", "HEAD") != pin.sha

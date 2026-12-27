@@ -17,13 +17,13 @@ from athena_ros2 import defaults
 from athena_ros2.paths import PLUGIN_ROOT
 from athena_ros2.workspace import (
     CACHE,
+    CONTAINER_PLATFORM,
     CONTAINER_WORKSPACE,
     git,
     needs_px4,
     platform_root,
     prepare_directories,
     px4_msgs_cache,
-    resolve_workspace,
     restore_px4_msgs,
     ros_packages,
     save_px4_msgs,
@@ -86,9 +86,9 @@ def _worktree_mounts(workspace: Path, checkout: Path) -> set[tuple[Path, Path]]:
 
 
 class DevelopmentContainer:
-    def __init__(self, *, platform: Path | None = None, workspace: Path | None = None,
+    def __init__(self, *, workspace: Path, platform: Path | None = None,
                  idle_seconds: float = defaults.DEVELOPMENT_IDLE_SECONDS) -> None:
-        self.workspace = (workspace or resolve_workspace()).resolve()
+        self.workspace = workspace.resolve()
         self.platform = (platform or platform_root(self.workspace)).resolve()
         self.name = f"athena-dev-{uuid.uuid4().hex[:12]}"
         self.idle_seconds = idle_seconds
@@ -161,7 +161,7 @@ class DevelopmentContainer:
             self._stop()
         if not (self.platform / "containers/development/dev_shell.sh").is_file():
             raise ValueError(
-                "Set paths.platform_root in athena.toml or ATHENA_PLATFORM_ROOT to the drone_platform checkout. "
+                "Set paths.platform_root in athena.toml to the drone_platform checkout. "
                 f"Checked {self.platform}."
             )
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -171,7 +171,7 @@ class DevelopmentContainer:
             "--network", "bridge", "--ipc", "private",
             "--env", "ROS_DOMAIN_ID=145", "--env", "ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST",
             "--env", "TZ=" + os.environ.get("TZ", defaults.DEVELOPMENT_TIMEZONE),
-            "--volume", f"{self.platform}:/opt/drone_platform:ro",
+            "--volume", f"{self.platform}:{CONTAINER_PLATFORM}:ro",
             "--volume", f"{self.workspace}:{CONTAINER_WORKSPACE}:rw",
             "--volume", f"{PLUGIN_ROOT}:{CONTAINER_PLUGIN}:ro",
         ]
@@ -356,7 +356,6 @@ class DevelopmentContainer:
     def _call_worker(self, tool: str, arguments: dict) -> dict:
         simulation_environment = [
             "--env", f"ATHENA_SIMULATION_IMAGE_ID={self._image_id}",
-            "--env", "ATHENA_PLATFORM_ROOT=/opt/drone_platform",
         ] if tool == "run_simulation_test" else []
         result = subprocess.run([
             "docker", "exec", "--interactive", "--user", f"{os.getuid()}:{os.getgid()}",

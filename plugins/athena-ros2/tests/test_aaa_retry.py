@@ -124,22 +124,23 @@ def test_finalization_retains_the_failure_needed_for_retry(retry: Retry) -> None
 
 def test_preflight_and_worker_recheck_the_retry_report(retry: Retry) -> None:
     settings = retry.settings
+    project_dir = str(settings.workspace)
     simulation = workflow.SimulationEvidence("result.json", "hash", SCENARIO, "vio.launch.py", {})
     deployment = workflow.ValidatedDeployment(settings.platform, settings.workspace, "platform", "feature", simulation, [])
     with (
-        patch.object(server.Settings, "from_env", return_value=settings),
+        patch.object(server.Settings, "for_workspace", return_value=settings),
         patch.object(workflow, "_validate_deployment", return_value=deployment),
         patch.object(workflow, "_network_preflight", return_value={"pi_address": workflow.AAA_PI}) as network,
         patch.object(workflow, "_ssh", return_value=""),
         patch.object(server, "start_job") as queue,
     ):
         with pytest.raises(server.ToolError, match="requires retry_evidence_path"):
-            server.preflight_onboard(**retry.request)
+            server.preflight_onboard(project_dir=project_dir, **retry.request)
         network.assert_not_called()
         request = retry.evidence()
-        preflight = server.preflight_onboard(**request)
+        preflight = server.preflight_onboard(project_dir=project_dir, **request)
         deploy = request | {"preflight_id": preflight["preflight_id"], "ground_setup_confirmed": True}
-        server.deploy_onboard(**deploy)
+        server.deploy_onboard(project_dir=project_dir, **deploy)
         queue.assert_called_once()
         job = settings.jobs / "deploy-test"
         job.mkdir()
@@ -149,9 +150,9 @@ def test_preflight_and_worker_recheck_the_retry_report(retry: Retry) -> None:
                 workflow.deploy(settings, job, deploy)
             onboard.assert_not_called()
         with pytest.raises(server.ToolError, match="evidence changed"):
-            server.deploy_onboard(**deploy)
+            server.deploy_onboard(project_dir=project_dir, **deploy)
         retry.evidence()
         retry.flight("4" * 32, 2, "failed")
         with pytest.raises(server.ToolError, match="match failed flight"):
-            server.deploy_onboard(**deploy)
+            server.deploy_onboard(project_dir=project_dir, **deploy)
         queue.assert_called_once()

@@ -17,6 +17,7 @@ from athena_ros2 import defaults
 from athena_ros2.workspace_settings import checkout_paths
 
 CONTAINER_WORKSPACE = Path("/home/ws")
+CONTAINER_PLATFORM = Path("/opt/drone_platform")
 MANIFESTS = defaults.DEPENDENCY_MANIFESTS
 NUMBERED_BRINGUP = re.compile(r"athena_\d+")
 REPOSITORY_PATH = re.compile(r"src/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*")
@@ -34,19 +35,16 @@ def is_launch_filename(value: str) -> bool:
     return value not in ("", ".", "..") and not value.startswith("-") and Path(value).name == value
 
 
-def platform_root(workspace: Path | None = None) -> Path:
+def platform_root(workspace: Path) -> Path:
     return checkout_paths(workspace, platform_root=defaults.PLATFORM_ROOT)["platform_root"]
 
 
-def resolve_workspace(project_dir: str | None = None) -> Path:
-    override = os.environ.get("ATHENA_WORKSPACE")
-    if not override and not project_dir:
-        raise ValueError("Pass the Codex launch folder as project_dir or set ATHENA_WORKSPACE.")
-    path = Path(override or project_dir).expanduser()
+def resolve_workspace(project_dir: str) -> Path:
+    path = Path(project_dir).expanduser()
     if not path.is_absolute():
         raise ValueError("The Athena workspace must be an absolute host path.")
     path = path.resolve()
-    if not path.is_dir() and (not override or path.exists()):
+    if not path.is_dir():
         raise ValueError(f"Athena workspace is not a directory: {path}")
     return path
 

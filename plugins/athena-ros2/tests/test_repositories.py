@@ -70,8 +70,9 @@ class RepositoryPlacementTests(unittest.TestCase):
         for name in ("camera", "controller"):
             _repo(self.workspace / "src" / name, name)
         config = self.workspace / "athena.toml"
-        with patch.dict(os.environ), patch("athena_ros2.defaults.GITHUB_OWNER", "plugin-owner"):
-            os.environ.pop("ATHENA_GITHUB_OWNER", None)
+        with patch.dict(os.environ, {"ATHENA_GITHUB_OWNER": "stale-owner"}), patch(
+            "athena_ros2.defaults.GITHUB_OWNER", "plugin-owner",
+        ):
             with patch("athena_ros2.repositories._token_for_owner", return_value="test-token") as token, patch(
                 "athena_ros2.repositories._create_private_repository", return_value="git@github.com:Example/new_sensor.git"
             ):
@@ -91,10 +92,6 @@ class RepositoryPlacementTests(unittest.TestCase):
                 prepare_feature(self.workspace, "edited_owner")
                 token.assert_called_with("edited-owner")
 
-                os.environ["ATHENA_GITHUB_OWNER"] = "environment-owner"
-                prepare_feature(self.workspace, "environment_owner")
-                token.assert_called_with("environment-owner")
-
                 prepare_feature(self.workspace, "explicit_owner", "explicit-owner")
                 token.assert_called_with("explicit-owner")
 
@@ -102,8 +99,7 @@ class RepositoryPlacementTests(unittest.TestCase):
         for name in ("camera", "controller"):
             _repo(self.workspace / "src" / name, name)
         config = self.workspace / "athena.toml"
-        with patch.dict(os.environ), patch("athena_ros2.repositories._token_for_owner") as token:
-            os.environ.pop("ATHENA_GITHUB_OWNER", None)
+        with patch("athena_ros2.repositories._token_for_owner") as token:
             for contents in ('github_owner = "incomplete', "github_owner = 42", 'github_owne = "someone"'):
                 with self.subTest(contents=contents):
                     config.write_text(contents)
@@ -111,13 +107,19 @@ class RepositoryPlacementTests(unittest.TestCase):
                         prepare_feature(self.workspace, "new_sensor")
             token.assert_not_called()
 
-    def test_cli_defaults_to_workspace_environment(self) -> None:
+    def test_cli_requires_an_explicit_workspace(self) -> None:
         args = ["repositories", "feature", "--package", "new_sensor"]
-        with patch.dict(os.environ, {"ATHENA_WORKSPACE": str(self.workspace)}), patch("sys.argv", args), patch(
+        with patch.dict(os.environ, {"ATHENA_WORKSPACE": str(self.workspace)}), patch("sys.argv", args):
+            with self.assertRaises(SystemExit) as error:
+                main()
+            self.assertEqual(error.exception.code, 2)
+
+        args += ["--workspace", str(self.workspace), "--owner", "explicit-owner"]
+        with patch.dict(os.environ, {"ATHENA_WORKSPACE": str(self.workspace / "stale")}), patch("sys.argv", args), patch(
             "athena_ros2.repositories.prepare_feature", return_value={}
         ) as prepare:
             main()
-        prepare.assert_called_once_with(self.workspace, "new_sensor", None)
+        prepare.assert_called_once_with(self.workspace, "new_sensor", "explicit-owner")
 
     def test_mixed_layout_requires_a_choice(self) -> None:
         _repo(self.workspace / "src/multi", "camera", "controller")

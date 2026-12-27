@@ -132,10 +132,15 @@ class Settings:
     workspace: Path
 
     @classmethod
-    def from_env(cls, project_dir: str | None = None, *, workspace: Path | None = None) -> Settings:
-        workspace = workspace or resolve_workspace(project_dir)
-        paths = checkout_paths(workspace, platform_root=defaults.PLATFORM_ROOT, atlas_root=defaults.ATLAS_ROOT)
-        platform, atlas = paths["platform_root"], paths["atlas_root"]
+    def for_workspace(cls, workspace: Path, *, platform: Path | None = None, atlas: Path | None = None) -> Settings:
+        fallbacks = {}
+        if platform is None:
+            fallbacks["platform_root"] = defaults.PLATFORM_ROOT
+        if atlas is None:
+            fallbacks["atlas_root"] = defaults.ATLAS_ROOT
+        paths = checkout_paths(workspace, **fallbacks) if fallbacks else {}
+        platform = platform or paths["platform_root"]
+        atlas = atlas or paths["atlas_root"]
         for marker in (
             platform / "scripts/aaa_launching/drone_in_AAA_launch",
             atlas / "scripts/startup_atlas_dashboard.py",
@@ -144,19 +149,15 @@ class Settings:
                 raise ValueError(f"Required Athena path is missing: {marker}")
         return cls(platform, atlas, workspace)
 
-    def worker_environment(self) -> dict[str, str]:
-        # Workers and the bridge can start outside the plugin directory.
-        python_path = os.pathsep.join(
-            part for part in (str(PLUGIN_ROOT), os.environ.get("PYTHONPATH")) if part
-        )
-        return {
-            **os.environ, "PYTHONPATH": python_path,
-            "ATHENA_PLATFORM_ROOT": str(self.platform), "ATHENA_ATLAS_ROOT": str(self.atlas),
-        }
-
     @property
     def jobs(self) -> Path:
         return self.workspace / "agent/athena/aaa/jobs"
+
+
+def _worker_environment() -> dict[str, str]:
+    # Workers and the bridge can start outside the plugin directory.
+    python_path = os.pathsep.join(part for part in (str(PLUGIN_ROOT), os.environ.get("PYTHONPATH")) if part)
+    return {**os.environ, "PYTHONPATH": python_path}
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -1189,7 +1190,7 @@ def _prepare_platform(
     launcher = settings.platform / "scripts/aaa_launching/drone_in_AAA_launch"
     selection_path = job_dir / "vicon.json"
     env = {
-        **settings.worker_environment(),
+        **_worker_environment(),
         "WORKSPACE": str(settings.workspace),
         "ATHENA_VICON_SELECTION_FILE": str(selection_path),
     }
@@ -1198,7 +1199,8 @@ def _prepare_platform(
         [sys.executable, str(launcher), "--prepare-only", "--dashboard-url", DASHBOARD_URL,
          "--run-id", run_id, "--fence-profile", profile,
          "--dashboard-bridge-command", sys.executable, "-m", "athena_ros2.aaa.workflow",
-         "--connect-dashboard-bridge", str(job_dir), str(atlas_setup), pose_topic],
+         "--connect-dashboard-bridge", str(job_dir), str(atlas_setup), pose_topic,
+         str(settings.workspace), str(settings.platform), str(settings.atlas)],
         log, timeout=1800, env=env,
     )
     if code:
@@ -2102,10 +2104,10 @@ def _job_evaluation(settings: Settings, payload: dict) -> tuple[EvaluationLog, b
     return evaluation, True
 
 
-def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[str, str]:
+def start_job(kind: str, payload: dict, project_dir: str) -> dict[str, str]:
     if kind not in JOB_KINDS:
         raise ValueError(f"Unknown AAA job kind: {kind}")
-    settings = Settings.from_env(project_dir)
+    settings = Settings.for_workspace(resolve_workspace(project_dir))
     with workspace_lock(settings.workspace):
         settings.jobs.mkdir(parents=True, exist_ok=True)
         job_id = uuid.uuid4().hex
@@ -2116,6 +2118,7 @@ def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[
         evaluation, standalone = _job_evaluation(settings, payload)
         request = {"job_id": job_id, "kind": kind, "label": label, "started_at": started.timestamp(),
                    "payload": payload, "workspace": str(settings.workspace),
+                   "platform": str(settings.platform), "atlas": str(settings.atlas),
                    "evaluation_id": evaluation.id, "standalone_evaluation": standalone}
         request_path = job_dir / "request.json"
         _write_json(request_path, request)
@@ -2128,7 +2131,7 @@ def start_job(kind: str, payload: dict, project_dir: str | None = None) -> dict[
         with (job_dir / "worker.log").open("ab") as log:
             subprocess.Popen(
                 [sys.executable, "-m", "athena_ros2.aaa.workflow", "--run-job", str(request_path)],
-                stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=settings.worker_environment(),
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=_worker_environment(),
             )
     except OSError:
         evaluation.mark("operation_finished", interval_id=job_id, phase="aaa", job=kind, outcome="failed")
@@ -2317,7 +2320,11 @@ def run_job(request_path: Path) -> None:
             evaluation.mark("phase_started", interval_id="aaa", phase="aaa")
     with ExitStack() as stack:
         try:
-            settings = Settings.from_env(workspace=workspace)
+            settings = Settings.for_workspace(
+                workspace,
+                platform=Path(request["platform"]) if "platform" in request else None,
+                atlas=Path(request["atlas"]) if "atlas" in request else None,
+            )
             if job_dir.resolve() != _job_dir(settings, job_id).resolve():
                 raise ValueError("AAA job does not belong to the requested workspace")
             runtime = _aaa_runtime_directory()
@@ -2397,13 +2404,16 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     operation = parser.add_mutually_exclusive_group(required=True)
     operation.add_argument("--run-job", type=Path)
-    operation.add_argument("--connect-dashboard-bridge", nargs=3, metavar=("JOB_DIR", "ATLAS_SETUP", "POSE_TOPIC"))
+    operation.add_argument(
+        "--connect-dashboard-bridge", nargs=6,
+        metavar=("JOB_DIR", "ATLAS_SETUP", "POSE_TOPIC", "WORKSPACE", "PLATFORM", "ATLAS"),
+    )
     args = parser.parse_args()
     if args.run_job:
         run_job(args.run_job)
     else:
-        job_dir, atlas_setup, pose_topic = args.connect_dashboard_bridge
-        settings = Settings.from_env(workspace=Path(os.environ["WORKSPACE"]).resolve())
+        job_dir, atlas_setup, pose_topic, workspace, platform, atlas = args.connect_dashboard_bridge
+        settings = Settings.for_workspace(resolve_workspace(workspace), platform=Path(platform), atlas=Path(atlas))
         _connect_dashboard_bridge(settings, Path(job_dir), Path(atlas_setup), pose_topic)
 
 

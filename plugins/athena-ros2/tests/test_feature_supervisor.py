@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import signal
 import sys
 import time
@@ -10,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from athena_ros2.processes import _pid_active
 from ros_packages.atlas_bringup.atlas_bringup import feature_guard, px4_topics
 from ros_packages.sim_bringup.sim_bringup import topics as sim_topics
 from ros_packages.sim_bringup.sim_bringup.feature_supervisor import (
@@ -49,18 +49,6 @@ FAMILY = (
 )
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    # A zombie still answers kill(0); it is dead for our purposes.
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
-    except FileNotFoundError:
-        return False
-
-
 def _start_family(tmp_path: Path, **options: object) -> tuple[Supervisor, int]:
     pid_file = tmp_path / "grandchild.pid"
     supervisor = Supervisor([sys.executable, "-c", FAMILY, str(pid_file)], **options)
@@ -71,18 +59,27 @@ def _start_family(tmp_path: Path, **options: object) -> tuple[Supervisor, int]:
     return supervisor, int(pid_file.read_text())
 
 
-def _wait_dead(pid: int) -> bool:
+def _assert_exited(pid: int) -> None:
     deadline = time.monotonic() + 5
-    while _alive(pid) and time.monotonic() < deadline:
-        time.sleep(0.02)
-    return not _alive(pid)
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not _pid_active(pid):
+            return
+        time.sleep(min(0.02, remaining))
+
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return
+    state, parent, group, *_ = stat.rsplit(")", 1)[1].split()
+    if state != "Z":
+        pytest.fail(f"Grandchild PID {pid} did not exit within 5 s (state={state}, PPID={parent}, PGID={group})")
 
 
 def test_a_stop_from_atlas_kills_the_whole_feature(tmp_path):
     supervisor, grandchild = _start_family(tmp_path)
     supervisor.receive("stop:Atlas refused /fmu/in/vehicle_command")
     assert supervisor.process.wait(5) == -signal.SIGKILL
-    assert _wait_dead(grandchild)
+    _assert_exited(grandchild)
     assert supervisor.killed == "Atlas took over: Atlas refused /fmu/in/vehicle_command"
 
 
@@ -95,7 +92,8 @@ def test_heartbeat_silence_kills_the_feature_only_once_atlas_has_started(tmp_pat
         supervisor.check_watchdog()
         assert supervisor.process.poll() is None
         supervisor.check_watchdog(time.monotonic() + 1)
-        assert supervisor.process.wait(5) == -signal.SIGKILL and _wait_dead(grandchild)
+        assert supervisor.process.wait(5) == -signal.SIGKILL
+        _assert_exited(grandchild)
         assert "heartbeat stopped" in supervisor.killed
     finally:
         supervisor.kill("test cleanup")
@@ -115,7 +113,8 @@ def test_a_released_feature_keeps_running_until_the_next_heartbeat(tmp_path):
 def test_a_graceful_stop_signals_the_group_and_reports_no_kill(tmp_path):
     supervisor, grandchild = _start_family(tmp_path)
     supervisor.stop(signal.SIGTERM)
-    assert supervisor.process.poll() == -signal.SIGTERM and _wait_dead(grandchild)
+    assert supervisor.process.poll() == -signal.SIGTERM
+    _assert_exited(grandchild)
     assert supervisor.killed is None
 
 
@@ -124,7 +123,8 @@ def test_without_atlas_the_feature_is_killed_as_soon_as_px4_arms(tmp_path):
     supervisor.vehicle_status(armed=False)
     assert supervisor.process.poll() is None
     supervisor.vehicle_status(armed=True)
-    assert supervisor.process.wait(5) == -signal.SIGKILL and _wait_dead(grandchild)
+    assert supervisor.process.wait(5) == -signal.SIGKILL
+    _assert_exited(grandchild)
     assert supervisor.killed == ARMED_REASON
 
 
@@ -142,7 +142,8 @@ def test_without_px4_status_the_arming_watch_is_blind_so_the_feature_is_killed(t
     supervisor.check_status(supervisor.started_at + STATUS_TIMEOUT_SECONDS / 2)
     assert supervisor.process.poll() is None
     supervisor.check_status(supervisor.started_at + STATUS_TIMEOUT_SECONDS + 1)
-    assert supervisor.process.wait(5) == -signal.SIGKILL and _wait_dead(grandchild)
+    assert supervisor.process.wait(5) == -signal.SIGKILL
+    _assert_exited(grandchild)
     assert "no PX4 vehicle_status" in supervisor.killed
 
 
@@ -155,7 +156,8 @@ def test_in_a_flight_arming_is_watched_only_while_atlas_is_detached(tmp_path):
     assert supervisor.process.poll() is None and supervisor.killed is None
     supervisor.receive(RELEASE)
     supervisor.vehicle_status(armed=True)  # Still armed after Atlas left: nothing can take over.
-    assert supervisor.process.wait(5) == -signal.SIGKILL and _wait_dead(grandchild)
+    assert supervisor.process.wait(5) == -signal.SIGKILL
+    _assert_exited(grandchild)
     assert supervisor.killed == ARMED_REASON
 
 
@@ -167,7 +169,8 @@ def test_the_bench_watch_requires_continuous_px4_status(tmp_path):
         supervisor.check_status(last_status + STATUS_TIMEOUT_SECONDS / 2)
         assert supervisor.process.poll() is None
         supervisor.check_status(last_status + STATUS_TIMEOUT_SECONDS + 1)
-        assert supervisor.process.wait(5) == -signal.SIGKILL and _wait_dead(grandchild)
+        assert supervisor.process.wait(5) == -signal.SIGKILL
+        _assert_exited(grandchild)
         assert "vehicle_status stopped" in supervisor.killed
     finally:
         supervisor.kill("test cleanup")
@@ -176,7 +179,8 @@ def test_the_bench_watch_requires_continuous_px4_status(tmp_path):
 def test_in_a_flight_an_arm_before_atlas_attaches_kills_the_feature(tmp_path):
     supervisor, grandchild = _start_family(tmp_path, arm_watch=ARM_WATCH_WITHOUT_ATLAS)
     supervisor.vehicle_status(armed=True)
-    assert supervisor.process.wait(5) == -signal.SIGKILL and _wait_dead(grandchild)
+    assert supervisor.process.wait(5) == -signal.SIGKILL
+    _assert_exited(grandchild)
     assert supervisor.killed == ARMED_REASON
 
 

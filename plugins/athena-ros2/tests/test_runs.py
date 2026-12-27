@@ -89,9 +89,10 @@ def test_index_lists_new_and_old_folders_and_links_the_aaa_chain(tmp_path: Path)
 
 def test_jobs_start_in_readable_folders_that_their_id_still_finds(tmp_path: Path) -> None:
     settings = aaa.Settings(tmp_path / "platform", tmp_path / "atlas", tmp_path / "workspace")
-    with patch.object(aaa.Settings, "from_env", return_value=settings), patch.object(aaa, "subprocess"):
-        deploy = aaa.start_job("deploy", {"package_name": "new_sensor"})
-        check = aaa.start_job("check", {"deploy_job_id": deploy["job_id"]})
+    settings.workspace.mkdir()
+    with patch.object(aaa.Settings, "for_workspace", return_value=settings), patch.object(aaa, "subprocess"):
+        deploy = aaa.start_job("deploy", {"package_name": "new_sensor"}, str(settings.workspace))
+        check = aaa.start_job("check", {"deploy_job_id": deploy["job_id"]}, str(settings.workspace))
     folder = Path(check["status_path"]).parent
     assert folder.name.endswith(f"_check_new-sensor_{check['job_id'][:8]}")
     assert aaa._job_dir(settings, check["job_id"]) == folder

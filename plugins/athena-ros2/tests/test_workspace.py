@@ -44,19 +44,19 @@ def _pin(path: Path, sha: str) -> dict:
     return {"type": "git", "url": str(path), "version": sha}
 
 
-def test_launch_folders_and_explicit_override(tmp_path, monkeypatch) -> None:
-    monkeypatch.delenv("ATHENA_WORKSPACE", raising=False)
+def test_workspace_selection_uses_the_explicit_path(tmp_path, monkeypatch) -> None:
     first = tmp_path / "first"
     second = tmp_path / "second"
     first.mkdir()
     second.mkdir()
     assert resolve_workspace(str(first)) == first
     assert resolve_workspace(str(second)) == second
-    assert resolve_workspace(str(first)) == first
-    with pytest.raises(ValueError, match="project_dir"):
-        resolve_workspace()
     monkeypatch.setenv("ATHENA_WORKSPACE", str(first))
-    assert resolve_workspace(str(second)) == first
+    assert resolve_workspace(str(second)) == second
+    with pytest.raises(ValueError, match="absolute host path"):
+        resolve_workspace("relative")
+    with pytest.raises(ValueError, match="not a directory"):
+        resolve_workspace(str(tmp_path / "missing"))
 
 
 def test_stages_all_three_manifests_and_reuses_shared_entries(tmp_path) -> None:
@@ -225,7 +225,8 @@ def test_px4_msgs_cache_is_not_saved_from_an_incomplete_build(tmp_path) -> None:
 def test_test_runner_selects_only_the_cache_for_the_platform_pin(tmp_path, monkeypatch, pinned_cache) -> None:
     platform = tmp_path / "platform"
     _manifest(platform, "groundstation.repos", {"src/vendor/px4_msgs": _pin(tmp_path, "a" * 40)})
-    monkeypatch.setenv("ATHENA_PLATFORM_ROOT", str(platform))
+    (tmp_path / "athena.toml").write_text('[paths]\nplatform_root = "platform"\n')
+    monkeypatch.setenv("ATHENA_PLATFORM_ROOT", str(tmp_path / "stale"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     image_id = "sha256:0123456789abcdef"
     expected = px4_msgs_cache(platform, image_id)
@@ -255,9 +256,10 @@ def test_test_runner_selects_only_the_cache_for_the_platform_pin(tmp_path, monke
         executable.chmod(0o700)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     script = Path(__file__).resolve().parents[1] / "scripts/run_tests.sh"
-    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, check=False)
+    result = subprocess.run(["bash", str(script), "--workspace", str(tmp_path)], capture_output=True, text=True, check=False)
     if pinned_cache:
         assert result.returncode == 0, result.stderr
+        assert f"{platform}:/opt/drone_platform:ro" in result.stdout.splitlines()
         assert f"{expected}:/px4cache:ro" in result.stdout.splitlines()
     else:
         assert result.returncode == 1

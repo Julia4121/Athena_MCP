@@ -26,7 +26,7 @@ Restart Codex after installing the plugin. Athena ships the Atlas dashboard and 
 
 ## Complete `athena.toml` example
 
-Open Codex from your ROS workspace or set `ATHENA_WORKSPACE` before launching it. Save `athena.toml` at the workspace root. Every setting is optional. Adjust the checkout paths to match your machine.
+Open Codex from your ROS workspace. Codex passes its launch folder as `project_dir` when it calls Athena. Save `athena.toml` at the workspace root. Every setting in the file is optional. Adjust the checkout paths to match your machine.
 
 ```toml
 github_owner = "octocat"
@@ -41,21 +41,23 @@ background = true
 timeout_seconds = 600
 ```
 
-Athena applies explicit tool or CLI arguments first, then environment variables, then `athena.toml`, then its built-in defaults. [Built-in defaults](plugins/athena-ros2/athena_ros2/defaults.py)
+Athena applies explicit tool or CLI arguments first, then `athena.toml`, then its built-in defaults. Edit `athena.toml` for settings you want to reuse. Ask Codex to pass a tool argument for a one-off override. [Built-in defaults](plugins/athena-ros2/athena_ros2/defaults.py)
 
-| TOML key | Environment override | What it controls |
-| --- | --- | --- |
-| `github_owner` | `ATHENA_GITHUB_OWNER` | GitHub username for new private feature repositories. Pass `--owner` to override it when creating a repository. |
-| `paths.platform_root` | `ATHENA_PLATFORM_ROOT` | `drone_platform` checkout. |
-| `paths.atlas_root` | `ATHENA_ATLAS_ROOT` | Optional external Atlas dashboard checkout. Athena uses the bundled dashboard by default. |
-| `simulation.drone_model` | `ATHENA_SIMULATION_DRONE_MODEL` | Use `x500` with a compatible `drone_sdf`, or `dev_drone` with the bundled or a custom SDF. |
-| `simulation.headed` | `ATHENA_SIMULATION_HEADED` | Open the Gazebo viewer when `true`. |
-| `simulation.background` | `ATHENA_SIMULATION_BACKGROUND` | Return a job ID for `simulation_status` when `true`. Wait for the result when `false`. |
-| `simulation.timeout_seconds` | `ATHENA_SIMULATION_TIMEOUT_SECONDS` | Time limit for the test command, from 1 to 1800 seconds. |
+| TOML key | What it controls |
+| --- | --- |
+| `github_owner` | GitHub username for new private feature repositories. Pass `--owner` to override it when creating a repository. |
+| `paths.platform_root` | `drone_platform` checkout. |
+| `paths.atlas_root` | Optional external Atlas dashboard checkout. Athena uses the bundled dashboard by default. |
+| `simulation.drone_model` | Use `x500` with a compatible `drone_sdf`, or `dev_drone` with the bundled or a custom SDF. |
+| `simulation.headed` | Open the Gazebo viewer when `true`. |
+| `simulation.background` | Return a job ID for `simulation_status` when `true`. Wait for the result when `false`. |
+| `simulation.timeout_seconds` | Time limit for the test command, from 1 to 1800 seconds. |
 
-Checkout paths accept `~` and resolve relative paths from the workspace root. Restart Codex after changing checkout paths so its containers use the new mounts. GitHub and simulation settings apply on the next call. For boolean environment overrides, use `true` or `false`, or `1` or `0`.
+Checkout paths accept `~` and resolve relative paths from the workspace root. Restart Codex after changing checkout paths so its containers use the new mounts. GitHub and simulation settings apply on the next call.
 
-Replace `octocat` with your GitHub username and set `GITHUB_TOKEN` in the environment to a token for that account. Git pushes use the repository's configured remote and Git credentials. The `athena_ros2.repositories` helper selects the workspace with `--workspace` or, if omitted, `ATHENA_WORKSPACE`.
+Replace `octocat` with your GitHub username and set `GITHUB_TOKEN` in the environment to a token for that account. Git pushes use the repository's configured remote and Git credentials. Pass `--workspace` to the `athena_ros2.repositories` helper.
+
+When upgrading, move any checkout, GitHub owner, or simulation settings from your shell into the matching TOML keys above. Replace any use of `ATHENA_WORKSPACE` with `project_dir` in scripted MCP calls or `--workspace` in CLI scripts. The SDF configurator uses the current directory when `--workspace` is omitted.
 
 ## Use Athena
 

@@ -64,7 +64,8 @@ def local_runtime() -> bool:
 def development_tool(function, *, mcp_server=mcp, name=None, icons=DEVELOPMENT_ICONS, worker_only=()):
     signature = inspect.signature(function)
     signature = signature.replace(parameters=[
-        parameter for parameter in signature.parameters.values() if parameter.name not in worker_only
+        *(parameter for parameter in signature.parameters.values() if parameter.name not in worker_only),
+        inspect.Parameter("project_dir", inspect.Parameter.KEYWORD_ONLY, annotation=str),
     ])
     WORKER_TOOLS[function.__name__] = validate_call(function)
 
@@ -84,7 +85,7 @@ def development_tool(function, *, mcp_server=mcp, name=None, icons=DEVELOPMENT_I
 
     async def run_tool(*args, **kwargs):
         arguments = signature.bind(*args, **kwargs).arguments
-        workspace = resolve_workspace(arguments.pop("project_dir", None))
+        workspace = resolve_workspace(arguments.pop("project_dir"))
         if function.__name__ != "run_simulation_test":
             return await to_thread.run_sync(invoke, workspace, arguments)
         arguments.update(simulation_options(workspace, arguments))
@@ -163,8 +164,9 @@ OUTPUT_TAIL_BYTES = 32000
 
 
 @development_tool
-def dev_exec(command: str, cwd: str = "/home/ws", timeout_seconds: int = defaults.DEVELOPMENT_EXEC_TIMEOUT_SECONDS,
-             project_dir: str | None = None) -> dict[str, object]:
+def dev_exec(
+    command: str, cwd: str = "/home/ws", timeout_seconds: int = defaults.DEVELOPMENT_EXEC_TIMEOUT_SECONDS,
+) -> dict[str, object]:
     """Run a bash command in this server's ROS 2 Jazzy container.
 
     The workspace is mounted at /home/ws. ROS and, once built, the workspace's
@@ -216,7 +218,7 @@ simulation_tool(dev_exec, name="sim_exec")
 
 
 @development_tool
-def build_packages(packages: list[str], project_dir: str | None = None) -> dict[str, object]:
+def build_packages(packages: list[str]) -> dict[str, object]:
     """Build named ROS packages and their workspace dependencies with colcon.
 
     Stages the pinned px4_msgs first when a package depends on it. Returns the
@@ -247,7 +249,6 @@ def build_world(
     base_world_sdf: str,
     output_world_sdf: str,
     objects: list[WorldObject] | None = None,
-    project_dir: str | None = None,
     model_includes: list[ModelInclude] | None = None,
 ) -> dict[str, object]:
     """Add objects to an SDF world copy and validate it with Gazebo.
@@ -278,7 +279,6 @@ def run_simulation_test(
     drone_model: defaults.DroneModel | None = None,
     test_kind: defaults.TestKind = defaults.SIMULATION_TEST_KIND,
     headed: bool | None = None,
-    project_dir: str | None = None,
     aaa_scenario_id: str | None = None,
     evaluation_id: str | None = None,
     background: bool | None = None,
@@ -339,7 +339,7 @@ def run_simulation_test(
 
 @simulation_mcp.tool(icons=SIMULATION_ICONS, annotations=ToolAnnotations(read_only_hint=True))
 async def simulation_status(
-    job_id: str, project_dir: str | None = None,
+    job_id: str, project_dir: str,
     wait_seconds: Annotated[int, Field(ge=0, le=30)] = 0, after_revision: str | None = None,
 ) -> dict[str, object]:
     """Read a background simulation job's live phase or final evidence.
@@ -361,7 +361,7 @@ def log_workflow_event(
     event: Literal[
         "begin", "finish", "phase_started", "phase_finished", "phase_skipped", "wait_started", "wait_finished",
     ],
-    project_dir: str | None = None,
+    project_dir: str,
     evaluation_id: str | None = None,
     phase: Literal["planning", "ros_coding", "simulation", "aaa"] | None = None,
     interval_id: str | None = None,
@@ -400,7 +400,7 @@ def log_workflow_event(
 
 
 @mcp.tool(icons=PLANNING_ICONS)
-async def finalize_runs(project_dir: str | None = None) -> dict[str, object]:
+async def finalize_runs(project_dir: str) -> dict[str, object]:
     """Archive the runs and jobs a finished task no longer needs.
 
     Call this once the acceptance checklist is closed. For each scenario or
